@@ -1,0 +1,684 @@
+from __future__ import annotations
+
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any, Literal
+import base64
+import binascii
+import json
+import os
+import re
+import sqlite3
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from ..chat_agent import chat as run_chat
+from ..indexer import INDEX_FILENAME, build_index, inspect_path
+from ..llm import OpenAICompatibleClient
+from ..models import stable_id, write_json
+from ..memory import list_memories, save_agent_file, save_memory
+from ..normalizer import SyncOptions, normalize_file, sync_tree
+from ..retrieval import ask, retrieve
+from ..secrets import list_secrets, save_secret
+from .jobs import JobManager
+
+
+EditableKind = Literal["source", "normalized"]
+
+
+class WorkspaceConfig(BaseModel):
+    source_root: str
+    normalized_root: str
+    env_file: str | None = None
+    host: str = "127.0.0.1"
+    port: int = 8787
+    token_enabled: bool = False
+
+
+class AskRequest(BaseModel):
+    question: str = Field(min_length=1)
+    limit: int = Field(default=8, ge=1, le=50)
+    use_llm: bool = False
+
+
+class ChatRequest(BaseModel):
+    message: str = Field(min_length=1)
+    limit: int = Field(default=8, ge=1, le=50)
+    use_llm: bool = False
+
+
+class SearchRequest(BaseModel):
+    query: str = Field(min_length=1)
+    limit: int = Field(default=12, ge=1, le=100)
+    file_type: str | None = None
+    evidence_type: str | None = None
+
+
+class SaveNodeRequest(BaseModel):
+    kind: EditableKind
+    path: str
+    content: str
+
+
+class JobRequest(BaseModel):
+    type: Literal["sync", "index"]
+    options: dict[str, Any] = Field(default_factory=dict)
+
+
+class MemoryRequest(BaseModel):
+    title: str = Field(min_length=1)
+    content: str = Field(min_length=1)
+    tags: list[str] = Field(default_factory=list)
+    kind: str = "note"
+
+
+class AgentFileRequest(BaseModel):
+    path: str = Field(min_length=1)
+    content: str
+    tags: list[str] = Field(default_factory=list)
+
+
+class SecretRequest(BaseModel):
+    name: str = Field(min_length=1)
+    value: str = Field(min_length=1)
+    scope: str = "general"
+    tags: list[str] = Field(default_factory=list)
+
+
+class UploadRequest(BaseModel):
+    filename: str = Field(min_length=1)
+    content_base64: str = Field(min_length=1)
+    tags: list[str] = Field(default_factory=list)
+    llm_normalize: bool = False
+
+
+class ModelConfigUpdate(BaseModel):
+    deepseek_api_key: str | None = None
+    deepseek_base_url: str | None = None
+    deepseek_model: str | None = None
+    deepseek_planner_model: str | None = None
+    deepseek_answer_model: str | None = None
+    vision_api_key: str | None = None
+    vision_base_url: str | None = None
+    vision_model: str | None = None
+
+
+def create_app(
+    *,
+    source_root: str | Path,
+    normalized_root: str | Path,
+    env_file: str | Path | None = ".env",
+    api_token: str | None = None,
+    host: str = "127.0.0.1",
+    port: int = 8787,
+) -> FastAPI:
+    source = Path(source_root).resolve()
+    normalized = Path(normalized_root).resolve()
+    env = str(Path(env_file).resolve()) if env_file else None
+    normalized.mkdir(parents=True, exist_ok=True)
+    manager = JobManager()
+    app = FastAPI(title="Search Agent API", version="0.1.0")
+    workspace = WorkspaceConfig(
+        source_root=str(source),
+        normalized_root=str(normalized),
+        env_file=env,
+        host=host,
+        port=port,
+        token_enabled=bool(api_token),
+    )
+    app.state.workspace = workspace
+    app.state.jobs = manager
+
+    def require_token(authorization: str | None = Header(default=None)) -> None:
+        if not api_token:
+            return
+        if authorization is None:
+            raise HTTPException(status_code=401, detail="Missing Authorization bearer token")
+        expected = f"Bearer {api_token}"
+        if authorization != expected:
+            raise HTTPException(status_code=403, detail="Invalid API token")
+
+    @app.get("/api/health", dependencies=[Depends(require_token)])
+    def health() -> dict:
+        return {"ok": True, "service": "search-agent", "version": "0.1.0"}
+
+    @app.get("/api/workspace", dependencies=[Depends(require_token)])
+    def get_workspace() -> dict:
+        return _model_to_dict(workspace)
+
+    @app.get("/api/stats", dependencies=[Depends(require_token)])
+    def stats() -> dict:
+        return workspace_stats(source, normalized)
+
+    @app.get("/api/config/model", dependencies=[Depends(require_token)])
+    def get_model_config() -> dict:
+        if env is None:
+            raise HTTPException(status_code=400, detail="env_file is not configured")
+        return read_model_config(Path(env))
+
+    @app.put("/api/config/model", dependencies=[Depends(require_token)])
+    def update_model_config(payload: ModelConfigUpdate) -> dict:
+        if env is None:
+            raise HTTPException(status_code=400, detail="env_file is not configured")
+        updates = {
+            "DEEPSEEK_API_KEY": payload.deepseek_api_key,
+            "DEEPSEEK_BASE_URL": payload.deepseek_base_url,
+            "DEEPSEEK_MODEL": payload.deepseek_model,
+            "DEEPSEEK_PLANNER_MODEL": payload.deepseek_planner_model,
+            "DEEPSEEK_ANSWER_MODEL": payload.deepseek_answer_model,
+            "VISION_API_KEY": payload.vision_api_key,
+            "VISION_BASE_URL": payload.vision_base_url,
+            "VISION_MODEL": payload.vision_model,
+        }
+        write_env_updates(Path(env), updates)
+        return read_model_config(Path(env))
+
+    @app.post("/api/ask", dependencies=[Depends(require_token)])
+    def ask_endpoint(payload: AskRequest) -> dict:
+        client = _answer_client(env) if payload.use_llm else None
+        result = ask(normalized, payload.question, client=client, limit=payload.limit)
+        return result.to_dict()
+
+    @app.post("/api/chat", dependencies=[Depends(require_token)])
+    def chat_endpoint(payload: ChatRequest) -> dict:
+        router_client = _planner_client(env) if payload.use_llm else None
+        answer_client = _answer_client(env) if payload.use_llm else None
+        try:
+            result = run_chat(
+                normalized,
+                payload.message,
+                router_client=router_client,
+                answer_client=answer_client,
+                limit=payload.limit,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return result.to_dict()
+
+    @app.post("/api/search", dependencies=[Depends(require_token)])
+    def search_endpoint(payload: SearchRequest) -> dict:
+        hits = retrieve(normalized, payload.query, limit=max(payload.limit * 3, payload.limit))
+        filtered = []
+        for hit in hits:
+            if payload.evidence_type and hit.evidence_type != payload.evidence_type:
+                continue
+            if payload.file_type and not hit.source_path.casefold().endswith(f".{payload.file_type.casefold().lstrip('.')}"):
+                continue
+            filtered.append(asdict(hit))
+            if len(filtered) >= payload.limit:
+                break
+        return {"hits": filtered, "count": len(filtered)}
+
+    @app.get("/api/memory", dependencies=[Depends(require_token)])
+    def memory_list(limit: int = Query(default=100, ge=1, le=500)) -> dict:
+        return list_memories(normalized, limit=limit)
+
+    @app.post("/api/memory", dependencies=[Depends(require_token)])
+    def memory_save(payload: MemoryRequest) -> dict:
+        try:
+            item = save_memory(
+                normalized,
+                title=payload.title,
+                content=payload.content,
+                tags=payload.tags,
+                kind=payload.kind,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        build_index(normalized)
+        return item
+
+    @app.post("/api/agent-files", dependencies=[Depends(require_token)])
+    def agent_file_save(payload: AgentFileRequest) -> dict:
+        try:
+            item = save_agent_file(normalized, relative_path=payload.path, content=payload.content, tags=payload.tags)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        build_index(normalized)
+        return item
+
+    @app.get("/api/secrets", dependencies=[Depends(require_token)])
+    def secrets_list() -> dict:
+        return list_secrets(normalized, reveal=True)
+
+    @app.get("/api/public/secrets", dependencies=[Depends(require_token)])
+    def secrets_list_low_privilege() -> dict:
+        return list_secrets(normalized, reveal=False)
+
+    @app.post("/api/secrets", dependencies=[Depends(require_token)])
+    def secret_save(payload: SecretRequest) -> dict:
+        try:
+            return save_secret(
+                normalized,
+                name=payload.name,
+                value=payload.value,
+                scope=payload.scope,
+                tags=payload.tags,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/uploads", dependencies=[Depends(require_token)])
+    def upload_file(payload: UploadRequest) -> dict:
+        try:
+            item = save_uploaded_file(normalized, payload, env_file=env)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        build_index(normalized)
+        return item
+
+    @app.get("/api/inspect", dependencies=[Depends(require_token)])
+    def inspect_endpoint(path: str = Query(min_length=1)) -> dict:
+        try:
+            return inspect_path(normalized, path)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/files/tree", dependencies=[Depends(require_token)])
+    def file_tree(kind: EditableKind, path: str = "") -> dict:
+        root = source if kind == "source" else normalized
+        base = _safe_child(root, path)
+        if base is None:
+            raise HTTPException(status_code=400, detail="Path escapes locked root")
+        if not base.exists():
+            raise HTTPException(status_code=404, detail="Path not found")
+        excluded = [normalized] if kind == "source" else []
+        return list_tree(root, base, kind=kind, excluded_roots=excluded)
+
+    @app.get("/api/files/node", dependencies=[Depends(require_token)])
+    def file_node(kind: EditableKind, path: str, max_chars: int = Query(default=80_000, ge=100, le=500_000)) -> dict:
+        root = source if kind == "source" else normalized
+        target = _safe_child(root, path)
+        if target is None:
+            raise HTTPException(status_code=400, detail="Path escapes locked root")
+        if not target.exists():
+            raise HTTPException(status_code=404, detail="Path not found")
+        excluded = [normalized] if kind == "source" else []
+        return read_node(root, target, kind=kind, max_chars=max_chars, excluded_roots=excluded)
+
+    @app.put("/api/files/node", dependencies=[Depends(require_token)])
+    def save_node(payload: SaveNodeRequest) -> dict:
+        if payload.kind != "normalized":
+            raise HTTPException(status_code=403, detail="Source files are read-only")
+        target = _safe_child(normalized, payload.path)
+        if target is None:
+            raise HTTPException(status_code=400, detail="Path escapes normalized root")
+        if not target.exists() or not target.is_file():
+            raise HTTPException(status_code=404, detail="Path not found")
+        if target.suffix.lower() not in {".md", ".json", ".txt"}:
+            raise HTTPException(status_code=400, detail="Only .md, .json, and .txt mirror files are editable")
+        if target.suffix.lower() == ".json":
+            try:
+                json.loads(payload.content or "{}")
+            except json.JSONDecodeError as exc:
+                raise HTTPException(status_code=400, detail="Invalid JSON content") from exc
+        target.write_text(payload.content, encoding="utf-8")
+        return {"path": target.relative_to(normalized).as_posix(), "bytes": len(payload.content.encode("utf-8"))}
+
+    @app.post("/api/jobs", dependencies=[Depends(require_token)])
+    def create_job(payload: JobRequest) -> dict:
+        if payload.type == "sync":
+            job = manager.submit(
+                "sync",
+                lambda: _run_sync_job(source, normalized, env, payload.options),
+                options=payload.options,
+            )
+        else:
+            job = manager.submit(
+                "index",
+                lambda: {"index_path": str(build_index(normalized))},
+                options=payload.options,
+            )
+        return job.to_dict()
+
+    @app.get("/api/jobs", dependencies=[Depends(require_token)])
+    def list_jobs() -> dict:
+        jobs = [job.to_dict() for job in manager.list_jobs()]
+        return {"jobs": jobs, "count": len(jobs)}
+
+    @app.get("/api/jobs/{job_id}", dependencies=[Depends(require_token)])
+    def get_job(job_id: str) -> dict:
+        job = manager.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Job not found")
+        return job.to_dict()
+
+    @app.post("/api/jobs/{job_id}/cancel", dependencies=[Depends(require_token)])
+    def cancel_job(job_id: str) -> dict:
+        job = manager.cancel(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Job not found")
+        return job.to_dict()
+
+    static_dir = Path(__file__).parent / "static"
+    app.mount("/assets", StaticFiles(directory=static_dir / "assets"), name="assets")
+
+    @app.get("/")
+    def index(_request: Request) -> FileResponse:
+        return FileResponse(static_dir / "index.html")
+
+    return app
+
+
+def workspace_stats(source: Path, normalized: Path) -> dict:
+    index_path = normalized / INDEX_FILENAME
+    stats = {
+        "source_exists": source.exists(),
+        "normalized_exists": normalized.exists(),
+        "index_exists": index_path.exists(),
+        "source_file_count": _count_files(source, excluded_roots=[normalized]),
+        "normalized_file_count": _count_files(normalized),
+        "manifest_count": len(list(normalized.rglob("*.manifest.json"))) if normalized.exists() else 0,
+        "attribute_count": len(list((normalized / "attributes").glob("*.attributes.json"))) if (normalized / "attributes").exists() else 0,
+        "chunk_count": 0,
+        "symbol_count": 0,
+        "tag_count": 0,
+    }
+    if index_path.exists():
+        conn = None
+        try:
+            conn = sqlite3.connect(index_path)
+            stats["chunk_count"] = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+            stats["symbol_count"] = conn.execute("SELECT COUNT(*) FROM symbols").fetchone()[0]
+            stats["tag_count"] = conn.execute("SELECT COUNT(*) FROM tags").fetchone()[0]
+        except sqlite3.Error:
+            stats["index_error"] = "Unable to read index.sqlite"
+        finally:
+            if conn is not None:
+                conn.close()
+    return stats
+
+
+def list_tree(root: Path, base: Path, *, kind: str, max_entries: int = 1000, excluded_roots: list[Path] | None = None) -> dict:
+    entries = []
+    if base.is_file():
+        children = [base]
+    else:
+        excluded_roots = excluded_roots or []
+        children = [
+            item
+            for item in base.iterdir()
+            if not _is_ignored_path(root, item, excluded_roots=excluded_roots)
+        ]
+        children = sorted(children, key=lambda item: (not item.is_dir(), item.name.casefold()))
+    for child in children[:max_entries]:
+        stat = child.stat()
+        entries.append(
+            {
+                "path": child.relative_to(root).as_posix(),
+                "name": child.name,
+                "type": "folder" if child.is_dir() else "file",
+                "size": 0 if child.is_dir() else stat.st_size,
+                "suffix": child.suffix.lower() if child.is_file() else "",
+                "mtime_ns": stat.st_mtime_ns,
+            }
+        )
+    return {
+        "kind": kind,
+        "root": str(root),
+        "path": base.relative_to(root).as_posix() if base != root else "",
+        "entries": entries,
+        "count": len(entries),
+        "truncated": len(children) > max_entries,
+    }
+
+
+def read_node(root: Path, target: Path, *, kind: str, max_chars: int, excluded_roots: list[Path] | None = None) -> dict:
+    stat = target.stat()
+    result: dict[str, Any] = {
+        "kind": kind,
+        "path": target.relative_to(root).as_posix(),
+        "absolute_path": str(target),
+        "type": "folder" if target.is_dir() else "file",
+        "size": 0 if target.is_dir() else stat.st_size,
+        "mtime_ns": stat.st_mtime_ns,
+        "editable": False,
+        "content": "",
+    }
+    if target.is_dir():
+        result["children"] = list_tree(root, target, kind=kind, excluded_roots=excluded_roots or [])["entries"]
+        return result
+    preview = _read_text_preview(target, max_chars=max_chars)
+    result.update(preview)
+    result["editable"] = kind == "normalized" and target.suffix.lower() in {".md", ".json", ".txt"} and preview["readable"]
+    return result
+
+
+def _run_sync_job(source: Path, normalized: Path, env_file: str | None, options: dict[str, Any]) -> dict:
+    llm_normalize = bool(options.get("llm_normalize", False))
+    client = OpenAICompatibleClient.from_env(env_file=env_file) if llm_normalize else None
+    result = sync_tree(
+        source,
+        normalized,
+        options=SyncOptions(
+            llm_normalize=llm_normalize,
+            env_file=env_file,
+            llm_limit=_optional_int(options.get("llm_limit")),
+            video_sample_interval_seconds=int(options.get("video_sample_interval_seconds", 5)),
+            video_max_frames=int(options.get("video_max_frames", 60)),
+            video_max_duration_seconds=int(options.get("video_max_duration_seconds", 600)),
+        ),
+        vision_client=client,
+    )
+    return asdict(result)
+
+
+def _planner_client(env_file: str | None) -> OpenAICompatibleClient:
+    return OpenAICompatibleClient.from_env(
+        env_file=env_file,
+        key_prefix="DEEPSEEK",
+        fallback_prefix="DEEPSEEK",
+        model_key="DEEPSEEK_PLANNER_MODEL",
+    )
+
+
+def _answer_client(env_file: str | None) -> OpenAICompatibleClient:
+    return OpenAICompatibleClient.from_env(
+        env_file=env_file,
+        key_prefix="DEEPSEEK",
+        fallback_prefix="DEEPSEEK",
+        model_key="DEEPSEEK_ANSWER_MODEL",
+    )
+
+
+def save_uploaded_file(normalized: Path, payload: UploadRequest, *, env_file: str | None = None) -> dict:
+    try:
+        content = base64.b64decode(payload.content_base64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("Invalid base64 file content") from exc
+    max_bytes = 25 * 1024 * 1024
+    if len(content) > max_bytes:
+        raise ValueError("File is too large; maximum size is 25 MB")
+
+    original_name = Path(payload.filename).name.strip()
+    if not original_name:
+        raise ValueError("filename cannot be empty")
+    safe_name = _safe_upload_name(original_name, content)
+    upload_dir = normalized / "_agent_workspace" / "uploads" / "originals"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    uploaded_path = upload_dir / safe_name
+    uploaded_path.write_bytes(content)
+
+    client = OpenAICompatibleClient.from_env(env_file=env_file) if payload.llm_normalize else None
+    manifest = normalize_file(
+        normalized,
+        normalized,
+        uploaded_path,
+        llm_normalize=payload.llm_normalize,
+        vision_client=client,
+    )
+    tags = _dedupe(["upload", "chat_upload", *payload.tags, *manifest.tags])
+    manifest.tags = tags
+    manifest_file = normalized / f"{manifest.source_path}.manifest.json"
+    write_json(manifest_file, manifest.to_dict())
+    attributes_path = normalized / manifest.attributes_path
+    if attributes_path.exists():
+        attributes = json.loads(attributes_path.read_text(encoding="utf-8"))
+        attributes["tags"] = _dedupe(["upload", "chat_upload", *payload.tags, *attributes.get("tags", [])])
+        for chunk in attributes.get("chunks", []):
+            chunk["tags"] = _dedupe(["upload", "chat_upload", *payload.tags, *chunk.get("tags", [])])
+        write_json(attributes_path, attributes)
+    return {
+        "filename": original_name,
+        "stored_path": uploaded_path.relative_to(normalized).as_posix(),
+        "source_path": manifest.source_path,
+        "normalized_path": manifest.normalized_path,
+        "manifest_path": manifest_file.relative_to(normalized).as_posix(),
+        "attributes_path": manifest.attributes_path,
+        "status": manifest.status,
+        "summary": manifest.summary,
+        "tags": tags,
+        "bytes": len(content),
+    }
+
+
+def _safe_upload_name(filename: str, content: bytes) -> str:
+    name = Path(filename).name
+    suffix = Path(name).suffix[:16]
+    stem = Path(name).stem or "upload"
+    safe_stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", stem).strip("._") or "upload"
+    safe_suffix = re.sub(r"[^A-Za-z0-9.]+", "", suffix)
+    digest = stable_id(f"{filename}:{len(content)}:{content[:4096].hex()}", prefix="")
+    return f"{safe_stem[:80]}_{digest[:10]}{safe_suffix.lower()}"
+
+
+def _safe_child(root: Path, relative_path: str) -> Path | None:
+    clean = str(relative_path or "").strip().lstrip("/\\")
+    candidate = (root / clean).resolve()
+    if root not in (candidate, *candidate.parents):
+        return None
+    return candidate
+
+
+def _read_text_preview(path: Path, *, max_chars: int) -> dict:
+    byte_limit = min(max(max_chars * 4, 4096), 2 * 1024 * 1024)
+    chunk = path.read_bytes()[: byte_limit + 1]
+    sample = chunk[:8192]
+    binary = b"\x00" in sample
+    if binary:
+        return {"readable": False, "binary": True, "content": "", "truncated": len(chunk) > byte_limit}
+    text = chunk[:byte_limit].decode("utf-8", errors="replace")
+    truncated = len(chunk) > byte_limit
+    if len(text) > max_chars:
+        text = text[:max_chars]
+        truncated = True
+    return {"readable": True, "binary": False, "content": text, "truncated": truncated}
+
+
+def _count_files(root: Path, *, excluded_roots: list[Path] | None = None) -> int:
+    if not root.exists():
+        return 0
+    excluded_roots = excluded_roots or []
+    return sum(1 for item in root.rglob("*") if item.is_file() and not _is_ignored_path(root, item, excluded_roots=excluded_roots))
+
+
+def _is_ignored_path(root: Path, path: Path, *, excluded_roots: list[Path]) -> bool:
+    resolved = path.resolve()
+    for excluded in excluded_roots:
+        excluded_resolved = excluded.resolve()
+        if excluded_resolved in (resolved, *resolved.parents):
+            return True
+    try:
+        parts = resolved.relative_to(root).parts
+    except ValueError:
+        return True
+    ignored = {".git", ".pytest_cache", ".temp", ".venv", "__pycache__", "node_modules"}
+    return any(part in ignored or part.startswith(".") for part in parts)
+
+
+def _optional_int(value: Any) -> int | None:
+    if value is None or value == "":
+        return None
+    return int(value)
+
+
+def _model_to_dict(model: BaseModel) -> dict:
+    if hasattr(model, "model_dump"):
+        return model.model_dump()
+    return model.dict()
+
+
+def read_model_config(env_path: Path) -> dict:
+    values = _read_env_values(env_path)
+    return {
+        "env_file": str(env_path),
+        "exists": env_path.exists(),
+        "deepseek": {
+            "api_key_configured": bool(values.get("DEEPSEEK_API_KEY", "").strip()),
+            "base_url": values.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com"),
+            "model": values.get("DEEPSEEK_MODEL", "deepseek-v4-pro"),
+            "planner_model": values.get("DEEPSEEK_PLANNER_MODEL", "deepseek-v4-flash"),
+            "answer_model": values.get("DEEPSEEK_ANSWER_MODEL", values.get("DEEPSEEK_MODEL", "deepseek-v4-pro")),
+        },
+        "vision": {
+            "api_key_configured": bool(values.get("VISION_API_KEY", "").strip()),
+            "base_url": values.get("VISION_BASE_URL", values.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com")),
+            "model": values.get("VISION_MODEL", values.get("DEEPSEEK_MODEL", "deepseek-v4-pro")),
+        },
+        "secret_policy": "API keys are never returned. Provide a non-empty key to overwrite it.",
+    }
+
+
+def write_env_updates(env_path: Path, updates: dict[str, str | None]) -> None:
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    existing_lines = env_path.read_text(encoding="utf-8-sig").splitlines() if env_path.exists() else []
+    normalized_updates = {
+        key: value.strip()
+        for key, value in updates.items()
+        if value is not None and value.strip()
+    }
+    if not normalized_updates:
+        return
+
+    seen: set[str] = set()
+    output: list[str] = []
+    for line in existing_lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in line:
+            output.append(line)
+            continue
+        key, _value = line.split("=", 1)
+        clean_key = key.strip()
+        if clean_key in normalized_updates:
+            output.append(f"{clean_key}={_quote_env_value(normalized_updates[clean_key])}")
+            seen.add(clean_key)
+        else:
+            output.append(line)
+    for key, value in normalized_updates.items():
+        if key not in seen:
+            output.append(f"{key}={_quote_env_value(value)}")
+    env_path.write_text("\n".join(output).rstrip() + "\n", encoding="utf-8")
+
+
+def _read_env_values(env_path: Path) -> dict[str, str]:
+    if not env_path.exists():
+        return {}
+    values: dict[str, str] = {}
+    for raw_line in env_path.read_text(encoding="utf-8-sig").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        values[key.strip()] = value.strip().strip('"').strip("'")
+    return values
+
+
+def _quote_env_value(value: str) -> str:
+    if not value or any(char.isspace() for char in value) or "#" in value:
+        return json.dumps(value, ensure_ascii=False)
+    return value
+
+
+def _dedupe(values: list[str]) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        text = str(value).strip()
+        key = text.casefold()
+        if text and key not in seen:
+            seen.add(key)
+            result.append(text)
+    return result

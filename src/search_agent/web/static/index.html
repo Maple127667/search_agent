@@ -1,0 +1,305 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Search Agent 工作台</title>
+  <link rel="stylesheet" href="/assets/app.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">SA</div>
+        <div>
+          <h1>Search Agent</h1>
+          <p>归一化检索工作台</p>
+        </div>
+      </div>
+      <nav class="nav">
+        <button data-tab="dashboard" class="active"><span>概览</span></button>
+        <button data-tab="ask"><span>聊天</span></button>
+        <button data-tab="search"><span>检索</span></button>
+        <button data-tab="files"><span>文件</span></button>
+        <button data-tab="memory"><span>记忆</span></button>
+        <button data-tab="inspect"><span>证据</span></button>
+        <button data-tab="jobs"><span>任务</span></button>
+        <button data-tab="settings"><span>设置</span></button>
+      </nav>
+      <div class="side-card">
+        <span class="eyebrow">接口模式</span>
+        <strong>REST / OpenAPI</strong>
+        <p>主入口是统一聊天 API，控制台保留检索、文件、任务等高级面板。</p>
+      </div>
+    </aside>
+
+    <div class="workspace">
+      <header class="topbar">
+        <div>
+          <span class="eyebrow" id="pageEyebrow">概览</span>
+          <h2 id="pageTitle">知识库状态</h2>
+        </div>
+        <div class="token-box">
+          <span id="connectionState" class="status-pill warn">未连接</span>
+          <input id="apiTokenTop" type="password" placeholder="API Token" autocomplete="off" />
+          <button id="saveTokenTop" class="button secondary">连接</button>
+        </div>
+      </header>
+
+      <main>
+        <section id="dashboard" class="pane active" data-title="知识库状态" data-eyebrow="概览">
+          <div class="action-bar">
+            <button id="refreshDashboard" class="button">刷新状态</button>
+            <button id="startSync" class="button strong">启动同步</button>
+            <label class="switch"><input id="syncLlm" type="checkbox" /><span>LLM 归一化</span></label>
+            <button id="startIndex" class="button secondary">重建索引</button>
+          </div>
+          <div id="metrics" class="metrics"></div>
+          <div class="layout two-columns">
+            <article class="panel">
+              <div class="panel-title">
+                <h3>工作区</h3>
+                <span>启动时锁定</span>
+              </div>
+              <div id="workspaceSummary" class="summary-list"></div>
+            </article>
+            <article class="panel">
+              <div class="panel-title">
+                <h3>最近任务</h3>
+                <span>后台队列</span>
+              </div>
+              <div id="recentJobs" class="job-stack"></div>
+            </article>
+          </div>
+          <pre id="dashboardOutput" class="json-panel compact"></pre>
+        </section>
+
+        <section id="ask" class="pane" data-title="统一聊天入口" data-eyebrow="聊天">
+          <div class="layout ask-layout">
+            <article class="panel composer">
+              <div class="panel-title">
+                <h3>主入口</h3>
+                <span>自动分流到工具</span>
+              </div>
+              <textarea id="question" placeholder="可以直接说：帮我记一下 IMU 安装方向 / 搜索校准证据 / 把 reports/summary.md 保存起来 / 我的 apikey 是 sk-... / 发给我 IMU 相关文件"></textarea>
+              <div id="dropZone" class="drop-zone">
+                <input id="fileInput" type="file" multiple />
+                <strong>拖入文件到这里</strong>
+                <span>先暂存为附件；点击发送后，文件和文本会一起进入 Agent inbox。</span>
+                <button id="pickFiles" class="button secondary" type="button">选择文件</button>
+              </div>
+              <div id="uploadStatus" class="upload-status"></div>
+              <div class="form-row">
+                <label>证据数量 <input id="askLimit" type="number" min="1" max="50" value="8" /></label>
+                <label class="switch"><input id="askUseLlm" type="checkbox" /><span>使用 LLM 分流与回答</span></label>
+              </div>
+              <button id="askButton" class="button strong full">发送</button>
+            </article>
+            <article class="panel answer-panel">
+              <div class="panel-title">
+                <h3>Agent 输出</h3>
+                <span id="answerMeta">等待消息</span>
+              </div>
+              <div id="answerOutput" class="answer-box muted">输入一句话，Agent 会判断是存储、检索、问答还是返回文件位置。</div>
+            </article>
+          </div>
+          <article class="panel chat-route-panel">
+            <div class="panel-title"><h3>分流与工具调用</h3><span>Router / Tools</span></div>
+            <div id="toolCallOutput" class="tool-call-list"></div>
+          </article>
+          <div class="layout two-columns">
+            <article class="panel">
+              <div class="panel-title"><h3>引用来源</h3><span>Citations</span></div>
+              <div id="citationOutput" class="evidence-list"></div>
+            </article>
+            <article class="panel">
+              <div class="panel-title"><h3>命中证据</h3><span>Hits</span></div>
+              <div id="hitOutput" class="evidence-list"></div>
+            </article>
+          </div>
+        </section>
+
+        <section id="search" class="pane" data-title="多路证据检索" data-eyebrow="检索">
+          <article class="panel">
+            <div class="search-grid">
+              <input id="searchQuery" class="wide-input" placeholder="检索 query / tag / symbol / OCR" />
+              <input id="searchEvidence" placeholder="证据类型" />
+              <input id="searchFileType" placeholder="文件类型" />
+              <input id="searchLimit" type="number" min="1" max="100" value="12" />
+              <button id="searchButton" class="button strong">搜索</button>
+            </div>
+          </article>
+          <div id="searchOutput" class="result-grid"></div>
+        </section>
+
+        <section id="files" class="pane" data-title="文件树与镜像编辑" data-eyebrow="文件">
+          <article class="panel">
+            <div class="action-bar">
+              <select id="treeKind">
+                <option value="source">源文件树</option>
+                <option value="normalized">镜像库</option>
+              </select>
+              <input id="treePath" placeholder="子目录路径，可空" />
+              <button id="loadTree" class="button">加载文件树</button>
+              <button id="saveNode" class="button strong" disabled>保存镜像文件</button>
+            </div>
+          </article>
+          <div class="file-layout">
+            <aside id="treeList" class="file-list"></aside>
+            <section class="panel file-detail">
+              <div class="panel-title"><h3>节点详情</h3><span id="nodeEditHint">source 只读，镜像文本可编辑</span></div>
+              <pre id="nodeMeta" class="json-panel compact"></pre>
+              <textarea id="nodeEditor" spellcheck="false" placeholder="选择镜像库中的 .md / .json / .txt 文件后可编辑"></textarea>
+            </section>
+          </div>
+        </section>
+
+        <section id="memory" class="pane" data-title="Agent 记忆与主动保存" data-eyebrow="记忆">
+          <div class="layout two-columns">
+            <article class="panel composer">
+              <div class="panel-title"><h3>保存记忆</h3><span>写入镜像库并进入索引</span></div>
+              <label class="field-label">标题</label>
+              <input id="memoryTitle" placeholder="例如：IMU 安装偏好" />
+              <label class="field-label">类型</label>
+              <input id="memoryKind" placeholder="note / preference / decision" value="note" />
+              <label class="field-label">标签，逗号分隔</label>
+              <input id="memoryTags" placeholder="IMU, 安装, 决策" />
+              <label class="field-label">内容</label>
+              <textarea id="memoryContent" placeholder="写下需要 agent 长期记住的事实、偏好、决策或工作记录。"></textarea>
+              <button id="saveMemory" class="button strong full">保存为记忆</button>
+            </article>
+            <article class="panel composer">
+              <div class="panel-title"><h3>保存文件</h3><span>仅允许 _agent_workspace/files</span></div>
+              <label class="field-label">文件路径</label>
+              <input id="agentFilePath" placeholder="notes/plan.md 或 reports/result.json" />
+              <label class="field-label">标签，逗号分隔</label>
+              <input id="agentFileTags" placeholder="计划, 输出, 总结" />
+              <label class="field-label">内容</label>
+              <textarea id="agentFileContent" placeholder="agent 生成的计划、总结、结构化结果等。"></textarea>
+              <button id="saveAgentFile" class="button strong full">保存为 Agent 文件</button>
+            </article>
+          </div>
+          <div class="layout two-columns">
+            <article class="panel">
+              <div class="panel-title"><h3>记忆列表</h3><span>最新在前</span></div>
+              <div class="action-bar"><button id="refreshMemory" class="button">刷新记忆</button></div>
+              <div id="memoryList" class="evidence-list"></div>
+            </article>
+            <article class="panel">
+              <div class="panel-title"><h3>保存结果</h3><span>标准 API 返回</span></div>
+              <pre id="memoryOutput" class="json-panel compact"></pre>
+            </article>
+          </div>
+          <article class="panel model-config-panel">
+            <div class="panel-title"><h3>保存敏感信息</h3><span>不进入检索索引，不回显明文</span></div>
+            <div class="model-grid">
+              <div class="config-group">
+                <label class="field-label">名称</label>
+                <input id="secretName" placeholder="例如：我的 OpenAI API Key" />
+                <label class="field-label">范围</label>
+                <input id="secretScope" placeholder="general / openai / deepseek" value="general" />
+                <label class="field-label">标签，逗号分隔</label>
+                <input id="secretTags" placeholder="api, openai, personal" />
+                <label class="field-label">密钥 / Token</label>
+                <input id="secretValue" type="password" placeholder="sk-..." autocomplete="off" />
+                <button id="saveSecret" class="button strong full">保存到敏感信息库</button>
+              </div>
+              <div class="config-group">
+                <div class="panel-title"><h3>敏感信息列表</h3><span>当前 Web 为高权限视图</span></div>
+                <button id="refreshSecrets" class="button secondary">刷新敏感信息</button>
+                <p class="hint">低权限接口保留为 <code>/api/public/secrets</code>，只返回遮蔽值。</p>
+                <div id="secretList" class="evidence-list"></div>
+              </div>
+            </div>
+          </article>
+        </section>
+
+        <section id="inspect" class="pane" data-title="证据结构查看" data-eyebrow="证据">
+          <article class="panel">
+            <div class="search-grid inspect-grid">
+              <input id="inspectPath" class="wide-input" placeholder="source path / normalized path / manifest path" />
+              <button id="inspectButton" class="button strong">查看证据</button>
+            </div>
+          </article>
+          <div id="inspectOutput" class="inspect-view"></div>
+        </section>
+
+        <section id="jobs" class="pane" data-title="后台任务" data-eyebrow="任务">
+          <article class="panel">
+            <div class="action-bar">
+              <button id="refreshJobs" class="button">刷新任务</button>
+              <button id="quickSync" class="button strong">快速同步</button>
+              <button id="quickIndex" class="button secondary">快速建索引</button>
+            </div>
+          </article>
+          <div class="layout jobs-layout">
+            <div id="jobList" class="job-list"></div>
+            <pre id="jobDetail" class="json-panel"></pre>
+          </div>
+        </section>
+
+        <section id="settings" class="pane" data-title="接口与访问设置" data-eyebrow="设置">
+          <div class="layout two-columns">
+            <article class="panel">
+              <div class="panel-title"><h3>访问令牌</h3><span>仅保存在当前浏览器</span></div>
+              <label class="field-label">API Token</label>
+              <div class="token-form">
+                <input id="apiToken" type="password" placeholder="如果服务启动时设置了 token，在这里输入" autocomplete="off" />
+                <button id="saveToken" class="button strong">保存</button>
+              </div>
+              <p class="hint">静态前端不会硬编码令牌。保存后，请求会附带 Authorization Bearer。</p>
+            </article>
+            <article class="panel">
+              <div class="panel-title"><h3>开放接口</h3><span>标准 API</span></div>
+              <div class="link-grid">
+                <a href="/docs" target="_blank">OpenAPI 文档</a>
+                <a href="/openapi.json" target="_blank">openapi.json</a>
+              </div>
+              <button id="refreshSettings" class="button secondary">刷新工作区配置</button>
+            </article>
+          </div>
+          <article class="panel model-config-panel">
+            <div class="panel-title"><h3>模型配置</h3><span>写入服务启动时锁定的 .env</span></div>
+            <div id="modelConfigStatus" class="hint">API Key 不会回显；只有填写新 key 才会覆盖。</div>
+            <div class="model-grid">
+              <div class="config-group">
+                <h4>DeepSeek / 文本问答</h4>
+                <label class="field-label">API Key 状态</label>
+                <div id="deepseekKeyState" class="key-state">未读取</div>
+                <label class="field-label">新 API Key</label>
+                <input id="deepseekApiKey" type="password" placeholder="留空则不修改" autocomplete="off" />
+                <label class="field-label">Base URL</label>
+                <input id="deepseekBaseUrl" placeholder="https://api.deepseek.com" />
+                <label class="field-label">默认模型</label>
+                <input id="deepseekModel" placeholder="deepseek-v4-pro" />
+                <label class="field-label">规划模型</label>
+                <input id="deepseekPlannerModel" placeholder="deepseek-v4-flash" />
+                <label class="field-label">回答模型</label>
+                <input id="deepseekAnswerModel" placeholder="deepseek-v4-pro" />
+              </div>
+              <div class="config-group">
+                <h4>Vision / 图片视频归一化</h4>
+                <label class="field-label">API Key 状态</label>
+                <div id="visionKeyState" class="key-state">未读取</div>
+                <label class="field-label">新 API Key</label>
+                <input id="visionApiKey" type="password" placeholder="留空则不修改" autocomplete="off" />
+                <label class="field-label">Base URL</label>
+                <input id="visionBaseUrl" placeholder="可留空回退 DeepSeek Base URL" />
+                <label class="field-label">视觉模型</label>
+                <input id="visionModel" placeholder="可留空回退 DeepSeek 模型" />
+                <div class="config-actions">
+                  <button id="loadModelConfig" class="button secondary">读取模型配置</button>
+                  <button id="saveModelConfig" class="button strong">保存模型配置</button>
+                </div>
+              </div>
+            </div>
+          </article>
+          <pre id="settingsOutput" class="json-panel compact"></pre>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>

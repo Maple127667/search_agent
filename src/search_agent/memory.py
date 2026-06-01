@@ -1,0 +1,225 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+import json
+import re
+
+from .models import Attributes, Chunk, FileStatus, Manifest, stable_id, utc_now, write_json
+from .secrets import looks_like_secret
+
+
+AGENT_ROOT = "_agent_workspace"
+MEMORY_DIR = f"{AGENT_ROOT}/memory"
+FILES_DIR = f"{AGENT_ROOT}/files"
+
+
+def save_memory(
+    normalized_root: str | Path,
+    *,
+    title: str,
+    content: str,
+    tags: list[str] | None = None,
+    kind: str = "note",
+) -> dict:
+    root = Path(normalized_root).resolve()
+    title = title.strip() or "未命名记忆"
+    content = content.strip()
+    if not content:
+        raise ValueError("memory content cannot be empty")
+    if looks_like_secret(f"{title}\n{content}"):
+        raise ValueError("content looks like a secret; save it in the secrets store instead of indexed memory")
+    memory_id = stable_id(f"{utc_now()}:{title}:{content[:120]}", prefix="mem_")
+    relative_md = f"{MEMORY_DIR}/{memory_id}.md"
+    all_tags = _dedupe(["memory", kind, *(tags or [])])
+    markdown = _memory_markdown(title=title, content=content, tags=all_tags, kind=kind)
+    _write_indexed_artifact(
+        root,
+        relative_md=relative_md,
+        title=title,
+        content=markdown,
+        summary=_summary(content),
+        tags=all_tags,
+        file_type="memory",
+        source_kind="agent_memory",
+    )
+    log_path = root / MEMORY_DIR / "memories.jsonl"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    item = {
+        "memory_id": memory_id,
+        "title": title,
+        "kind": kind,
+        "tags": all_tags,
+        "path": relative_md,
+        "summary": _summary(content),
+        "created_at": utc_now(),
+    }
+    with log_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(item, ensure_ascii=False) + "\n")
+    return item
+
+
+def save_agent_file(
+    normalized_root: str | Path,
+    *,
+    relative_path: str,
+    content: str,
+    tags: list[str] | None = None,
+) -> dict:
+    root = Path(normalized_root).resolve()
+    clean = _safe_agent_file_path(relative_path)
+    target_relative = f"{FILES_DIR}/{clean}"
+    suffix = Path(clean).suffix.lower()
+    if suffix not in {".md", ".json", ".txt"}:
+        raise ValueError("agent files must use .md, .json, or .txt")
+    if looks_like_secret(content):
+        raise ValueError("content looks like a secret; save it in the secrets store instead of an indexed agent file")
+    if suffix == ".json":
+        json.loads(content or "{}")
+    all_tags = _dedupe(["agent_file", *(tags or [])])
+    _write_indexed_artifact(
+        root,
+        relative_md=target_relative,
+        title=Path(clean).name,
+        content=content,
+        summary=_summary(content),
+        tags=all_tags,
+        file_type=suffix.lstrip(".") or "agent_file",
+        source_kind="agent_file",
+    )
+    return {
+        "path": target_relative,
+        "tags": all_tags,
+        "summary": _summary(content),
+        "updated_at": utc_now(),
+    }
+
+
+def list_memories(normalized_root: str | Path, *, limit: int = 100) -> dict:
+    root = Path(normalized_root).resolve()
+    log_path = root / MEMORY_DIR / "memories.jsonl"
+    items: list[dict[str, Any]] = []
+    if log_path.exists():
+        for line in log_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                items.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    items = list(reversed(items))[:limit]
+    return {"items": items, "count": len(items), "memory_log": str(log_path)}
+
+
+def _write_indexed_artifact(
+    root: Path,
+    *,
+    relative_md: str,
+    title: str,
+    content: str,
+    summary: str,
+    tags: list[str],
+    file_type: str,
+    source_kind: str,
+) -> None:
+    md_path = root / relative_md
+    md_path.parent.mkdir(parents=True, exist_ok=True)
+    md_path.write_text(content.rstrip() + "\n", encoding="utf-8")
+    chunks = _chunks(relative_md, content, tags=tags)
+    attributes_path = _attributes_path(relative_md)
+    attributes = Attributes(
+        source_path=relative_md,
+        normalized_path=relative_md,
+        file_type=file_type,
+        status=FileStatus.ACTIVE.value,
+        summary=summary,
+        tags=tags,
+        chunks=chunks,
+    )
+    manifest = Manifest(
+        source_path=relative_md,
+        normalized_path=relative_md,
+        file_type=file_type,
+        status=FileStatus.ACTIVE.value,
+        summary=summary,
+        tags=tags,
+        attributes_path=attributes_path,
+        chunk_ids=[chunk.chunk_id for chunk in chunks],
+    )
+    write_json(root / attributes_path, attributes.to_dict())
+    write_json(root / f"{relative_md}.manifest.json", {**manifest.to_dict(), "source_kind": source_kind})
+
+
+def _memory_markdown(*, title: str, content: str, tags: list[str], kind: str) -> str:
+    return "\n".join(
+        [
+            f"# {title}",
+            "",
+            f"- kind: `{kind}`",
+            f"- created_at: `{utc_now()}`",
+            f"- tags: {', '.join(f'`{tag}`' for tag in tags)}",
+            "",
+            "## 内容",
+            "",
+            content,
+        ]
+    )
+
+
+def _chunks(relative_path: str, text: str, *, tags: list[str], max_chars: int = 2200) -> list[Chunk]:
+    parts: list[Chunk] = []
+    lines = text.splitlines()
+    buffer: list[str] = []
+    start = 1
+    for index, line in enumerate(lines, start=1):
+        if not buffer:
+            start = index
+        buffer.append(line)
+        if sum(len(item) + 1 for item in buffer) >= max_chars:
+            parts.append(_chunk(relative_path, start, index, "\n".join(buffer), tags))
+            buffer = []
+    if buffer:
+        parts.append(_chunk(relative_path, start, len(lines), "\n".join(buffer), tags))
+    return parts
+
+
+def _chunk(relative_path: str, start: int, end: int, text: str, tags: list[str]) -> Chunk:
+    return Chunk(
+        chunk_id=stable_id(f"{relative_path}:{start}:{end}:{text[:100]}", prefix="chk_"),
+        source_path=relative_path,
+        normalized_path=relative_path,
+        span=f"L{start}-L{end}",
+        text=text,
+        summary=_summary(text),
+        tags=tags,
+        evidence_type="memory",
+    )
+
+
+def _attributes_path(relative_md: str) -> str:
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "__", relative_md).strip("._")
+    return f"attributes/{safe}.attributes.json"
+
+
+def _safe_agent_file_path(relative_path: str) -> str:
+    clean = str(relative_path or "").strip().replace("\\", "/").lstrip("/")
+    if not clean or ".." in Path(clean).parts:
+        raise ValueError("invalid agent file path")
+    return clean
+
+
+def _summary(text: str, limit: int = 180) -> str:
+    collapsed = " ".join(str(text).split())
+    return collapsed[:limit] if collapsed else "Empty content."
+
+
+def _dedupe(values: list[str]) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        text = str(value).strip()
+        key = text.casefold()
+        if text and key not in seen:
+            seen.add(key)
+            result.append(text)
+    return result

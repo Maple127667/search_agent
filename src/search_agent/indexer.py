@@ -1,0 +1,189 @@
+from __future__ import annotations
+
+from pathlib import Path
+import json
+import sqlite3
+
+from .models import Attributes, Manifest
+
+
+INDEX_FILENAME = "index.sqlite"
+
+
+def build_index(normalized_root: str | Path) -> Path:
+    root = Path(normalized_root).resolve()
+    db_path = root / INDEX_FILENAME
+    if db_path.exists():
+        db_path.unlink()
+    conn = sqlite3.connect(db_path)
+    try:
+        _create_schema(conn)
+        for manifest_path in sorted(root.rglob("*.manifest.json")):
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest = Manifest.from_dict(data)
+            attributes = _read_attributes(root, manifest)
+            _insert_file(conn, manifest, manifest_path.relative_to(root).as_posix(), attributes)
+            if attributes:
+                _insert_attributes(conn, manifest, attributes)
+        conn.commit()
+    finally:
+        conn.close()
+    return db_path
+
+
+def inspect_path(normalized_root: str | Path, path: str) -> dict:
+    root = Path(normalized_root).resolve()
+    query_path = path.replace("\\", "/").strip("/")
+    for manifest_path in sorted(root.rglob("*.manifest.json")):
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest = Manifest.from_dict(data)
+        if query_path in {manifest.source_path, manifest.normalized_path, manifest_path.relative_to(root).as_posix()}:
+            attributes = _read_attributes(root, manifest)
+            return {
+                "manifest": manifest.to_dict(),
+                "attributes": attributes.to_dict() if attributes else None,
+                "manifest_path": manifest_path.relative_to(root).as_posix(),
+            }
+    raise FileNotFoundError(path)
+
+
+def _create_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE files (
+            source_path TEXT PRIMARY KEY,
+            normalized_path TEXT NOT NULL,
+            manifest_path TEXT NOT NULL,
+            attributes_path TEXT,
+            file_type TEXT,
+            status TEXT,
+            summary TEXT,
+            size INTEGER,
+            mtime_ns INTEGER,
+            evidence_type TEXT
+        );
+
+        CREATE TABLE chunks (
+            chunk_id TEXT PRIMARY KEY,
+            source_path TEXT NOT NULL,
+            normalized_path TEXT NOT NULL,
+            span TEXT,
+            text TEXT,
+            summary TEXT,
+            evidence_type TEXT,
+            tags TEXT
+        );
+
+        CREATE VIRTUAL TABLE fts_chunks USING fts5(
+            chunk_id UNINDEXED,
+            source_path,
+            normalized_path,
+            text,
+            summary,
+            tags,
+            tokenize = 'unicode61'
+        );
+
+        CREATE TABLE symbols (
+            source_path TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            kind TEXT DEFAULT 'symbol'
+        );
+
+        CREATE TABLE tags (
+            source_path TEXT NOT NULL,
+            tag TEXT NOT NULL
+        );
+
+        CREATE TABLE citations (
+            citation_id TEXT PRIMARY KEY,
+            source_path TEXT NOT NULL,
+            normalized_path TEXT NOT NULL,
+            span TEXT,
+            label TEXT
+        );
+
+        CREATE INDEX idx_chunks_source ON chunks(source_path);
+        CREATE INDEX idx_symbols_symbol ON symbols(symbol);
+        CREATE INDEX idx_tags_tag ON tags(tag);
+        """
+    )
+
+
+def _read_attributes(root: Path, manifest: Manifest) -> Attributes | None:
+    if not manifest.attributes_path:
+        return None
+    path = root / manifest.attributes_path
+    if not path.exists():
+        return None
+    return Attributes.from_dict(json.loads(path.read_text(encoding="utf-8")))
+
+
+def _insert_file(conn: sqlite3.Connection, manifest: Manifest, manifest_path: str, attributes: Attributes | None) -> None:
+    evidence_type = attributes.chunks[0].evidence_type if attributes and attributes.chunks else ""
+    conn.execute(
+        """
+        INSERT INTO files (
+            source_path, normalized_path, manifest_path, attributes_path, file_type, status,
+            summary, size, mtime_ns, evidence_type
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            manifest.source_path,
+            manifest.normalized_path,
+            manifest_path,
+            manifest.attributes_path,
+            manifest.file_type,
+            manifest.status,
+            manifest.summary,
+            manifest.size,
+            manifest.mtime_ns,
+            evidence_type,
+        ),
+    )
+    for tag in manifest.tags:
+        conn.execute("INSERT INTO tags (source_path, tag) VALUES (?, ?)", (manifest.source_path, tag))
+
+
+def _insert_attributes(conn: sqlite3.Connection, manifest: Manifest, attributes: Attributes) -> None:
+    for symbol in attributes.symbols:
+        conn.execute("INSERT INTO symbols (source_path, symbol, kind) VALUES (?, ?, 'symbol')", (manifest.source_path, symbol))
+    for item in attributes.imports:
+        conn.execute("INSERT INTO symbols (source_path, symbol, kind) VALUES (?, ?, 'import')", (manifest.source_path, item))
+    for item in attributes.config_keys:
+        conn.execute("INSERT INTO symbols (source_path, symbol, kind) VALUES (?, ?, 'config_key')", (manifest.source_path, item))
+    for tag in attributes.tags:
+        conn.execute("INSERT INTO tags (source_path, tag) VALUES (?, ?)", (manifest.source_path, tag))
+    for chunk in attributes.chunks:
+        tags = " ".join(chunk.tags)
+        conn.execute(
+            """
+            INSERT INTO chunks (
+                chunk_id, source_path, normalized_path, span, text, summary, evidence_type, tags
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                chunk.chunk_id,
+                chunk.source_path,
+                chunk.normalized_path,
+                chunk.span,
+                chunk.text,
+                chunk.summary,
+                chunk.evidence_type,
+                tags,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO fts_chunks (chunk_id, source_path, normalized_path, text, summary, tags)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (chunk.chunk_id, chunk.source_path, chunk.normalized_path, chunk.text, chunk.summary, tags),
+        )
+        conn.execute(
+            """
+            INSERT INTO citations (citation_id, source_path, normalized_path, span, label)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (chunk.chunk_id, chunk.source_path, chunk.normalized_path, chunk.span, f"{chunk.source_path} {chunk.span}"),
+        )
