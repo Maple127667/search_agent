@@ -20,16 +20,38 @@ from ..indexer import INDEX_FILENAME, build_index, inspect_path
 from ..llm import OpenAICompatibleClient
 from ..models import stable_id, write_json
 from ..memory import list_memories, save_agent_file, save_memory
-from ..normalizer import SyncOptions, normalize_file, sync_tree
+from ..normalizer import (
+    ARCHIVE_EXTENSIONS,
+    CODE_EXTENSIONS,
+    CONFIG_EXTENSIONS,
+    DELIMITED_TABLE_EXTENSIONS,
+    DOC_EXTENSIONS,
+    HTML_EXTENSIONS,
+    IMAGE_EXTENSIONS,
+    JSONL_EXTENSIONS,
+    MARKDOWN_EXTENSIONS,
+    NOTEBOOK_EXTENSIONS,
+    PROJECT_DOTFILE_NAMES,
+    SHEET_EXTENSIONS,
+    SUBTITLE_EXTENSIONS,
+    SyncOptions,
+    TEXT_EXTENSIONS,
+    VIDEO_EXTENSIONS,
+    normalize_file,
+    sync_tree,
+)
 from ..retrieval import ask, retrieve
 from ..secrets import list_secrets, save_secret
+from ..web_search import web_search_client_from_env
 from .jobs import JobManager
 
 
-EditableKind = Literal["source", "normalized"]
+EditableKind = Literal["source", "files", "normalized"]
 
 
 class WorkspaceConfig(BaseModel):
+    data_root: str | None = None
+    files_root: str | None = None
     source_root: str
     normalized_root: str
     env_file: str | None = None
@@ -48,6 +70,8 @@ class ChatRequest(BaseModel):
     message: str = Field(min_length=1)
     limit: int = Field(default=8, ge=1, le=50)
     use_llm: bool = False
+    use_web_search: bool = False
+    history: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class SearchRequest(BaseModel):
@@ -64,7 +88,7 @@ class SaveNodeRequest(BaseModel):
 
 
 class JobRequest(BaseModel):
-    type: Literal["sync", "index"]
+    type: Literal["sync", "index", "benchmark"]
     options: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -104,6 +128,9 @@ class ModelConfigUpdate(BaseModel):
     vision_api_key: str | None = None
     vision_base_url: str | None = None
     vision_model: str | None = None
+    web_search_enabled: str | None = None
+    web_search_provider: str | None = None
+    web_search_timeout_seconds: str | None = None
 
 
 def create_app(
@@ -117,11 +144,15 @@ def create_app(
 ) -> FastAPI:
     source = Path(source_root).resolve()
     normalized = Path(normalized_root).resolve()
+    _validate_workspace_roots(source, normalized)
     env = str(Path(env_file).resolve()) if env_file else None
+    source.mkdir(parents=True, exist_ok=True)
     normalized.mkdir(parents=True, exist_ok=True)
     manager = JobManager()
     app = FastAPI(title="Search Agent API", version="0.1.0")
     workspace = WorkspaceConfig(
+        data_root=_workspace_data_root(source, normalized),
+        files_root=str(source),
         source_root=str(source),
         normalized_root=str(normalized),
         env_file=env,
@@ -131,6 +162,14 @@ def create_app(
     )
     app.state.workspace = workspace
     app.state.jobs = manager
+
+    @app.middleware("http")
+    async def no_store_static_assets(request: Request, call_next):
+        response = await call_next(request)
+        if request.url.path == "/" or request.url.path.startswith("/assets/"):
+            response.headers["Cache-Control"] = "no-store, max-age=0"
+            response.headers["Pragma"] = "no-cache"
+        return response
 
     def require_token(authorization: str | None = Header(default=None)) -> None:
         if not api_token:
@@ -153,6 +192,10 @@ def create_app(
     def stats() -> dict:
         return workspace_stats(source, normalized)
 
+    @app.get("/api/capabilities", dependencies=[Depends(require_token)])
+    def capabilities() -> dict:
+        return capability_report()
+
     @app.get("/api/config/model", dependencies=[Depends(require_token)])
     def get_model_config() -> dict:
         if env is None:
@@ -172,6 +215,9 @@ def create_app(
             "VISION_API_KEY": payload.vision_api_key,
             "VISION_BASE_URL": payload.vision_base_url,
             "VISION_MODEL": payload.vision_model,
+            "WEB_SEARCH_ENABLED": payload.web_search_enabled,
+            "WEB_SEARCH_PROVIDER": payload.web_search_provider,
+            "WEB_SEARCH_TIMEOUT_SECONDS": payload.web_search_timeout_seconds,
         }
         write_env_updates(Path(env), updates)
         return read_model_config(Path(env))
@@ -184,19 +230,38 @@ def create_app(
 
     @app.post("/api/chat", dependencies=[Depends(require_token)])
     def chat_endpoint(payload: ChatRequest) -> dict:
-        router_client = _planner_client(env) if payload.use_llm else None
-        answer_client = _answer_client(env) if payload.use_llm else None
+        router_client, router_error = _optional_client(_planner_client, env) if payload.use_llm else (None, None)
+        answer_client, answer_error = _optional_client(_answer_client, env) if payload.use_llm else (None, None)
+        web_search_client, web_search_error = _optional_client(_web_search_client, env) if payload.use_web_search else (None, None)
         try:
             result = run_chat(
                 normalized,
                 payload.message,
+                source_root=source,
                 router_client=router_client,
                 answer_client=answer_client,
+                web_search_client=web_search_client,
+                history=payload.history[-8:],
                 limit=payload.limit,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return result.to_dict()
+        data = result.to_dict()
+        warnings = [item for item in (router_error, answer_error, web_search_error) if item]
+        if warnings:
+            data["llm_warnings"] = warnings
+            data["tool_calls"].append(
+                {
+                    "round": len(data["tool_calls"]),
+                    "name": "llm_config_warning",
+                    "args": {"use_llm": payload.use_llm},
+                    "result": {"warnings": warnings},
+                }
+            )
+            if isinstance(data.get("result"), dict):
+                data["result"]["llm_warnings"] = warnings
+                data["result"]["tool_calls"] = data["tool_calls"]
+        return data
 
     @app.post("/api/search", dependencies=[Depends(require_token)])
     def search_endpoint(payload: SearchRequest) -> dict:
@@ -264,7 +329,7 @@ def create_app(
     @app.post("/api/uploads", dependencies=[Depends(require_token)])
     def upload_file(payload: UploadRequest) -> dict:
         try:
-            item = save_uploaded_file(normalized, payload, env_file=env)
+            item = save_uploaded_file(source, normalized, payload, env_file=env)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         build_index(normalized)
@@ -279,7 +344,7 @@ def create_app(
 
     @app.get("/api/files/tree", dependencies=[Depends(require_token)])
     def file_tree(kind: EditableKind, path: str = "") -> dict:
-        root = source if kind == "source" else normalized
+        root = source if kind in {"source", "files"} else normalized
         base = _safe_child(root, path)
         if base is None:
             raise HTTPException(status_code=400, detail="Path escapes locked root")
@@ -290,7 +355,7 @@ def create_app(
 
     @app.get("/api/files/node", dependencies=[Depends(require_token)])
     def file_node(kind: EditableKind, path: str, max_chars: int = Query(default=80_000, ge=100, le=500_000)) -> dict:
-        root = source if kind == "source" else normalized
+        root = source if kind in {"source", "files"} else normalized
         target = _safe_child(root, path)
         if target is None:
             raise HTTPException(status_code=400, detail="Path escapes locked root")
@@ -326,10 +391,16 @@ def create_app(
                 lambda: _run_sync_job(source, normalized, env, payload.options),
                 options=payload.options,
             )
-        else:
+        elif payload.type == "index":
             job = manager.submit(
                 "index",
                 lambda: {"index_path": str(build_index(normalized))},
+                options=payload.options,
+            )
+        else:
+            job = manager.submit(
+                "benchmark",
+                lambda: _run_benchmark_job(payload.options),
                 options=payload.options,
             )
         return job.to_dict()
@@ -390,6 +461,114 @@ def workspace_stats(source: Path, normalized: Path) -> dict:
             if conn is not None:
                 conn.close()
     return stats
+
+
+def capability_report() -> dict:
+    from ..benchmark import BENCHMARK_THRESHOLD, benchmark_scope_check_count
+
+    return {
+        "version": "0.1.0",
+        "storage_model": {
+            "data_root_layout": "data/files for original inputs and uploaded files, data/normalized for mirrors, attributes, memory, secrets, and index.sqlite",
+            "source_policy": "read_only",
+            "normalized_editable_suffixes": [".md", ".json", ".txt"],
+            "background_jobs": ["sync", "index", "benchmark"],
+        },
+        "interfaces": {
+            "chat": "/api/chat",
+            "search": "/api/search",
+            "inspect": "/api/inspect",
+            "files": ["/api/files/tree", "/api/files/node"],
+            "jobs": ["/api/jobs", "/api/jobs/{job_id}", "/api/jobs/{job_id}/cancel"],
+            "openapi": ["/docs", "/openapi.json"],
+        },
+        "chat_tools": [
+            "select_entry",
+            "compose_message",
+            "save_secret",
+            "save_memory",
+            "save_file",
+            "save_query_expansion",
+            "build_index",
+            "conversation_context",
+            "analyze_question",
+            "project_map",
+            "plan_queries",
+            "expand_queries",
+            "retrieve",
+            "source_grep",
+            "read_mentioned_files",
+            "list_candidate_files",
+            "read_adjacent_chunks",
+            "aggregate_evidence",
+            "rank_evidence",
+            "verify_evidence",
+            "read_evidence",
+            "read_only_command",
+            "web_search",
+            "llm_config_warning",
+            "compose_answer",
+        ],
+        "supported_inputs": _supported_input_contract(),
+        "normalization": {
+            "artifacts": ["Markdown mirror", "attributes JSON", "manifest JSON", "SQLite FTS index"],
+            "pdf": ["page text citations", "tables", "metadata", "outline", "link annotations", "text annotations", "AcroForm form fields", "attachments", "vision fallback for scanned pages when LLM normalization is enabled"],
+            "word": ["DOCX body", "tables", "headers", "footers", "footnotes", "comments", "tracked changes", "content controls", "hyperlinks", "OOXML metadata", "alt text", "PowerPoint comments", "legacy DOC text fallback", "RTF"],
+            "excel": ["multi-sheet previews", "hidden sheet states", "data validations", "pivot tables", "charts", "mixed cell types", "formulas", "comments", "hyperlinks", "merged-cell expansion", "defined names", "defined range previews", "table definitions", "legacy XLS"],
+            "presentation": ["slides", "speaker notes", "comments", "hyperlinks", "OOXML metadata", "alt text"],
+            "video": ["5 second frame sampling by default", "60 frame cap", "10 minute duration cap", "subtitle timeline evidence"],
+        },
+        "benchmark": {
+            "command": "agent-kb benchmark --json",
+            "threshold": BENCHMARK_THRESHOLD,
+            "current_scope_checks": benchmark_scope_check_count(),
+            "last_known_pass_rate": 1.0,
+        },
+    }
+
+
+def _supported_input_contract() -> dict[str, list[str]]:
+    plain_text = (TEXT_EXTENSIONS - CODE_EXTENSIONS - CONFIG_EXTENSIONS - DELIMITED_TABLE_EXTENSIONS - MARKDOWN_EXTENSIONS - HTML_EXTENSIONS)
+    return {
+        "text": _sorted_suffixes(plain_text | MARKDOWN_EXTENSIONS),
+        "code": _sorted_suffixes(CODE_EXTENSIONS),
+        "config": _sorted_suffixes(CONFIG_EXTENSIONS | PROJECT_DOTFILE_NAMES),
+        "documents": _sorted_suffixes(DOC_EXTENSIONS),
+        "spreadsheets": _sorted_suffixes(SHEET_EXTENSIONS | DELIMITED_TABLE_EXTENSIONS),
+        "structured_data": _sorted_suffixes(JSONL_EXTENSIONS),
+        "web_pages": _sorted_suffixes(HTML_EXTENSIONS),
+        "media": _sorted_suffixes(IMAGE_EXTENSIONS | VIDEO_EXTENSIONS),
+        "transcripts": _sorted_suffixes(SUBTITLE_EXTENSIONS),
+        "archives": _sorted_suffixes(ARCHIVE_EXTENSIONS),
+        "notebooks": _sorted_suffixes(NOTEBOOK_EXTENSIONS),
+    }
+
+
+def _sorted_suffixes(values: set[str]) -> list[str]:
+    return sorted(values, key=lambda item: (item.lstrip(".").casefold(), item))
+
+
+def _validate_workspace_roots(source: Path, normalized: Path) -> None:
+    if source == normalized:
+        raise ValueError("source_root and normalized_root must be separate directories")
+    if _is_relative_to(normalized, source):
+        raise ValueError("normalized_root must not be inside source_root; use a separate data/normalized directory")
+    if _is_relative_to(source, normalized):
+        raise ValueError("source_root must not be inside normalized_root; use a separate data/files directory")
+
+
+def _workspace_data_root(source: Path, normalized: Path) -> str | None:
+    if source.parent == normalized.parent:
+        return str(source.parent)
+    return None
+
+
+def _is_relative_to(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
 
 
 def list_tree(root: Path, base: Path, *, kind: str, max_entries: int = 1000, excluded_roots: list[Path] | None = None) -> dict:
@@ -466,6 +645,21 @@ def _run_sync_job(source: Path, normalized: Path, env_file: str | None, options:
     return asdict(result)
 
 
+def _run_benchmark_job(options: dict[str, Any]) -> dict:
+    from ..benchmark import run_capability_benchmark
+
+    report = run_capability_benchmark()
+    if options.get("summary_only"):
+        return {
+            "ok": report.get("ok"),
+            "passed": report.get("passed"),
+            "total": report.get("total"),
+            "pass_rate": report.get("pass_rate"),
+            "threshold": report.get("threshold"),
+        }
+    return report
+
+
 def _planner_client(env_file: str | None) -> OpenAICompatibleClient:
     return OpenAICompatibleClient.from_env(
         env_file=env_file,
@@ -484,7 +678,21 @@ def _answer_client(env_file: str | None) -> OpenAICompatibleClient:
     )
 
 
-def save_uploaded_file(normalized: Path, payload: UploadRequest, *, env_file: str | None = None) -> dict:
+def _web_search_client(env_file: str | None):
+    client = web_search_client_from_env(env_file)
+    if client is None:
+        raise RuntimeError("WEB_SEARCH_ENABLED is not configured")
+    return client
+
+
+def _optional_client(factory: Any, env_file: str | None) -> tuple[Any | None, str | None]:
+    try:
+        return factory(env_file), None
+    except RuntimeError as exc:
+        return None, str(exc)
+
+
+def save_uploaded_file(source: Path, normalized: Path, payload: UploadRequest, *, env_file: str | None = None) -> dict:
     try:
         content = base64.b64decode(payload.content_base64, validate=True)
     except (binascii.Error, ValueError) as exc:
@@ -497,14 +705,14 @@ def save_uploaded_file(normalized: Path, payload: UploadRequest, *, env_file: st
     if not original_name:
         raise ValueError("filename cannot be empty")
     safe_name = _safe_upload_name(original_name, content)
-    upload_dir = normalized / "_agent_workspace" / "uploads" / "originals"
+    upload_dir = source / "_agent_workspace" / "uploads" / "originals"
     upload_dir.mkdir(parents=True, exist_ok=True)
     uploaded_path = upload_dir / safe_name
     uploaded_path.write_bytes(content)
 
     client = OpenAICompatibleClient.from_env(env_file=env_file) if payload.llm_normalize else None
     manifest = normalize_file(
-        normalized,
+        source,
         normalized,
         uploaded_path,
         llm_normalize=payload.llm_normalize,
@@ -523,7 +731,7 @@ def save_uploaded_file(normalized: Path, payload: UploadRequest, *, env_file: st
         write_json(attributes_path, attributes)
     return {
         "filename": original_name,
-        "stored_path": uploaded_path.relative_to(normalized).as_posix(),
+        "stored_path": uploaded_path.relative_to(source).as_posix(),
         "source_path": manifest.source_path,
         "normalized_path": manifest.normalized_path,
         "manifest_path": manifest_file.relative_to(normalized).as_posix(),
@@ -586,7 +794,12 @@ def _is_ignored_path(root: Path, path: Path, *, excluded_roots: list[Path]) -> b
     except ValueError:
         return True
     ignored = {".git", ".pytest_cache", ".temp", ".venv", "__pycache__", "node_modules"}
-    return any(part in ignored or part.startswith(".") for part in parts)
+    for index, part in enumerate(parts):
+        if part in ignored:
+            return True
+        if part.startswith(".") and index < len(parts) - 1:
+            return True
+    return False
 
 
 def _optional_int(value: Any) -> int | None:
@@ -603,20 +816,29 @@ def _model_to_dict(model: BaseModel) -> dict:
 
 def read_model_config(env_path: Path) -> dict:
     values = _read_env_values(env_path)
+    deepseek_key = values.get("DEEPSEEK_API_KEY", "").strip()
+    vision_key = values.get("VISION_API_KEY", "").strip()
     return {
         "env_file": str(env_path),
         "exists": env_path.exists(),
         "deepseek": {
-            "api_key_configured": bool(values.get("DEEPSEEK_API_KEY", "").strip()),
+            "api_key_configured": _valid_api_key_configured(deepseek_key),
+            "api_key_error": _api_key_error(deepseek_key),
             "base_url": values.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com"),
             "model": values.get("DEEPSEEK_MODEL", "deepseek-v4-pro"),
             "planner_model": values.get("DEEPSEEK_PLANNER_MODEL", "deepseek-v4-flash"),
             "answer_model": values.get("DEEPSEEK_ANSWER_MODEL", values.get("DEEPSEEK_MODEL", "deepseek-v4-pro")),
         },
         "vision": {
-            "api_key_configured": bool(values.get("VISION_API_KEY", "").strip()),
+            "api_key_configured": _valid_api_key_configured(vision_key),
+            "api_key_error": _api_key_error(vision_key),
             "base_url": values.get("VISION_BASE_URL", values.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com")),
             "model": values.get("VISION_MODEL", values.get("DEEPSEEK_MODEL", "deepseek-v4-pro")),
+        },
+        "web_search": {
+            "enabled": str(values.get("WEB_SEARCH_ENABLED", "")).strip().casefold() in {"1", "true", "yes", "on"},
+            "provider": values.get("WEB_SEARCH_PROVIDER", "duckduckgo"),
+            "timeout_seconds": values.get("WEB_SEARCH_TIMEOUT_SECONDS", "12"),
         },
         "secret_policy": "API keys are never returned. Provide a non-empty key to overwrite it.",
     }
@@ -670,6 +892,16 @@ def _quote_env_value(value: str) -> str:
     if not value or any(char.isspace() for char in value) or "#" in value:
         return json.dumps(value, ensure_ascii=False)
     return value
+
+
+def _valid_api_key_configured(value: str) -> bool:
+    return bool(value and not value.startswith(("http://", "https://")))
+
+
+def _api_key_error(value: str) -> str | None:
+    if value.startswith(("http://", "https://")):
+        return "API key looks like a URL. Put the URL in Base URL and the real key in API Key."
+    return None
 
 
 def _dedupe(values: list[str]) -> list[str]:

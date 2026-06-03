@@ -42,6 +42,8 @@ class OpenAICompatibleClient(ChatClient):
         api_key = env.get(f"{key_prefix}_API_KEY", "").strip() or env.get(f"{fallback_prefix}_API_KEY", "").strip()
         if not api_key:
             raise RuntimeError(f"{key_prefix}_API_KEY or {fallback_prefix}_API_KEY is not configured")
+        if api_key.startswith(("http://", "https://")):
+            raise RuntimeError(f"{key_prefix}_API_KEY or {fallback_prefix}_API_KEY looks like a URL, not an API key")
         base_url = (
             env.get(f"{key_prefix}_BASE_URL", "").strip()
             or env.get(f"{fallback_prefix}_BASE_URL", "https://api.deepseek.com").strip()

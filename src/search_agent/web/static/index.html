@@ -91,7 +91,8 @@
               <div id="uploadStatus" class="upload-status"></div>
               <div class="form-row">
                 <label>证据数量 <input id="askLimit" type="number" min="1" max="50" value="8" /></label>
-                <label class="switch"><input id="askUseLlm" type="checkbox" /><span>使用 LLM 分流与回答</span></label>
+                <label class="switch"><input id="askUseLlm" type="checkbox" /><span id="askUseLlmLabel">使用 LLM 分流与回答</span></label>
+                <label class="switch"><input id="askUseWeb" type="checkbox" /><span id="askUseWebLabel">启用 WebSearch 工具</span></label>
               </div>
               <button id="askButton" class="button strong full">发送</button>
             </article>
@@ -136,7 +137,7 @@
           <article class="panel">
             <div class="action-bar">
               <select id="treeKind">
-                <option value="source">源文件树</option>
+                <option value="files">data/files 文件树</option>
                 <option value="normalized">镜像库</option>
               </select>
               <input id="treePath" placeholder="子目录路径，可空" />
@@ -230,6 +231,7 @@
               <button id="refreshJobs" class="button">刷新任务</button>
               <button id="quickSync" class="button strong">快速同步</button>
               <button id="quickIndex" class="button secondary">快速建索引</button>
+              <button id="quickBenchmark" class="button secondary">运行能力验收</button>
             </div>
           </article>
           <div class="layout jobs-layout">
@@ -287,12 +289,30 @@
                 <input id="visionBaseUrl" placeholder="可留空回退 DeepSeek Base URL" />
                 <label class="field-label">视觉模型</label>
                 <input id="visionModel" placeholder="可留空回退 DeepSeek 模型" />
+                <h4>WebSearch / 外部公开资料</h4>
+                <label class="field-label">启用状态</label>
+                <input id="webSearchEnabled" placeholder="true / false" />
+                <label class="field-label">Provider</label>
+                <input id="webSearchProvider" placeholder="duckduckgo" />
+                <label class="field-label">Timeout 秒</label>
+                <input id="webSearchTimeout" placeholder="12" />
                 <div class="config-actions">
                   <button id="loadModelConfig" class="button secondary">读取模型配置</button>
                   <button id="saveModelConfig" class="button strong">保存模型配置</button>
                 </div>
               </div>
             </div>
+          </article>
+          <article class="panel model-config-panel">
+            <div class="panel-title">
+              <h3>能力契约</h3>
+              <span>外部客户端可通过 /api/capabilities 读取</span>
+            </div>
+            <div class="action-bar">
+              <button id="loadCapabilities" class="button secondary">读取能力契约</button>
+              <span id="capabilityStatus" class="hint">展示支持格式、工具链、写入边界和 benchmark 门槛。</span>
+            </div>
+            <div id="capabilityOutput" class="capability-grid"></div>
           </article>
           <pre id="settingsOutput" class="json-panel compact"></pre>
         </section>

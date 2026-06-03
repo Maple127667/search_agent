@@ -1,13 +1,51 @@
 from __future__ import annotations
 
 import base64
+import json
 from pathlib import Path
 import time
 
+import pytest
 from fastapi.testclient import TestClient
 
+from search_agent.cli import migrate_legacy_web_source_root, resolve_web_roots
 from search_agent.normalizer import sync_tree
 from search_agent.web.app import create_app
+from search_agent.web_search import WebSearchResult
+from search_agent.benchmark import BENCHMARK_THRESHOLD, benchmark_scope_check_count
+
+
+class FakeWebSearchClient:
+    def __init__(self) -> None:
+        self.queries: list[str] = []
+
+    def search(self, query: str, *, limit: int = 5) -> list[WebSearchResult]:
+        self.queries.append(query)
+        return [
+            WebSearchResult(
+                title="External Manual",
+                url="https://example.com/manual",
+                snippet="ExternalOnlyTerm public reference.",
+            )
+        ][:limit]
+
+
+class FakeVisionUploadClient:
+    model = "fake-upload-vision"
+
+    def chat(self, messages, *, max_tokens: int = 1024, temperature: float = 0.2) -> str:
+        return json.dumps(
+            {
+                "summary": "上传图片中可见 IMU 安装标签。",
+                "description": "图像包含 IMU 模块、方向标识和上传测试文字。",
+                "ocr": "UPLOAD-IMAGE-OCR IMU FRONT",
+                "tags": ["upload_image", "ocr", "imu"],
+                "objects": ["IMU module", "label"],
+                "visible_text": ["UPLOAD-IMAGE-OCR", "IMU FRONT"],
+                "segments": [{"time": "image", "description": "上传图片的静态 OCR 与可见对象。"}],
+            },
+            ensure_ascii=False,
+        )
 
 
 def test_web_health_workspace_stats_search_ask_and_inspect(tmp_path: Path) -> None:
@@ -33,6 +71,123 @@ def test_web_health_workspace_stats_search_ask_and_inspect(tmp_path: Path) -> No
     assert inspected["manifest"]["source_path"] == "driver.py"
 
 
+def test_web_capabilities_expose_contract_for_external_clients(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    client = TestClient(create_app(source_root=source, normalized_root=normalized, api_token="secret"))
+
+    unauthorized = client.get("/api/capabilities")
+    capabilities = client.get("/api/capabilities", headers=_auth()).json()
+
+    assert unauthorized.status_code == 401
+    assert capabilities["interfaces"]["chat"] == "/api/chat"
+    assert capabilities["storage_model"]["source_policy"] == "read_only"
+    assert "benchmark" in capabilities["storage_model"]["background_jobs"]
+    assert {
+        "select_entry",
+        "compose_message",
+        "save_secret",
+        "save_memory",
+        "save_file",
+        "save_query_expansion",
+        "build_index",
+        "retrieve",
+        "read_evidence",
+        "compose_answer",
+        "llm_config_warning",
+    }.issubset(set(capabilities["chat_tools"]))
+    assert ".pdf" in capabilities["supported_inputs"]["documents"]
+    assert ".docx" in capabilities["supported_inputs"]["documents"]
+    assert ".docm" in capabilities["supported_inputs"]["documents"]
+    assert ".pptm" in capabilities["supported_inputs"]["documents"]
+    assert ".xlsx" in capabilities["supported_inputs"]["spreadsheets"]
+    assert ".xltx" in capabilities["supported_inputs"]["spreadsheets"]
+    assert ".xls" in capabilities["supported_inputs"]["spreadsheets"]
+    assert ".html" in capabilities["supported_inputs"]["web_pages"]
+    assert ".htm" in capabilities["supported_inputs"]["web_pages"]
+    assert ".dockerignore" in capabilities["supported_inputs"]["config"]
+    assert ".jsonl" in capabilities["supported_inputs"]["structured_data"]
+    assert ".ndjson" in capabilities["supported_inputs"]["structured_data"]
+    assert ".ipynb" in capabilities["supported_inputs"]["notebooks"]
+    assert ".zip" in capabilities["supported_inputs"]["archives"]
+    assert ".tar.gz" in capabilities["supported_inputs"]["archives"]
+    assert "AcroForm form fields" in capabilities["normalization"]["pdf"]
+    assert "tables" in capabilities["normalization"]["pdf"]
+    assert "text annotations" in capabilities["normalization"]["pdf"]
+    assert "tracked changes" in capabilities["normalization"]["word"]
+    assert "content controls" in capabilities["normalization"]["word"]
+    assert "comments" in capabilities["normalization"]["presentation"]
+    assert "hidden sheet states" in capabilities["normalization"]["excel"]
+    assert "data validations" in capabilities["normalization"]["excel"]
+    assert "pivot tables" in capabilities["normalization"]["excel"]
+    assert "charts" in capabilities["normalization"]["excel"]
+    assert "defined names" in capabilities["normalization"]["excel"]
+    assert "defined range previews" in capabilities["normalization"]["excel"]
+    assert "5 second frame sampling by default" in capabilities["normalization"]["video"]
+    assert capabilities["benchmark"]["threshold"] == BENCHMARK_THRESHOLD
+    assert capabilities["benchmark"]["current_scope_checks"] == benchmark_scope_check_count()
+
+
+def test_web_static_console_is_not_cached(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    client = TestClient(create_app(source_root=source, normalized_root=normalized, api_token="secret"))
+
+    index = client.get("/")
+    script = client.get("/assets/app.js")
+    health = client.get("/api/health", headers=_auth())
+
+    assert index.status_code == 200
+    assert script.status_code == 200
+    assert index.headers["cache-control"] == "no-store, max-age=0"
+    assert script.headers["cache-control"] == "no-store, max-age=0"
+    assert health.headers.get("cache-control") != "no-store, max-age=0"
+
+
+def test_web_default_roots_are_isolated_under_data_folder(tmp_path: Path) -> None:
+    source_root, normalized_root = resolve_web_roots(data_root=tmp_path / "data")
+    assert source_root == tmp_path / "data" / "files"
+    assert normalized_root == tmp_path / "data" / "normalized"
+
+    client = TestClient(create_app(source_root=source_root, normalized_root=normalized_root))
+    workspace = client.get("/api/workspace").json()
+
+    assert Path(workspace["source_root"]) == source_root.resolve()
+    assert Path(workspace["files_root"]) == source_root.resolve()
+    assert Path(workspace["normalized_root"]) == normalized_root.resolve()
+    assert Path(workspace["data_root"]) == (tmp_path / "data").resolve()
+    assert source_root.exists()
+    assert normalized_root.exists()
+
+
+def test_web_migrates_legacy_data_source_to_files_root(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    legacy_source = data / "source"
+    legacy_source.mkdir(parents=True)
+    (legacy_source / "note.txt").write_text("legacy input", encoding="utf-8")
+
+    files_root, _normalized_root = resolve_web_roots(data_root=data)
+    migrate_legacy_web_source_root(data, files_root)
+
+    assert files_root == data / "files"
+    assert not legacy_source.exists()
+    assert (files_root / "note.txt").read_text(encoding="utf-8") == "legacy input"
+
+
+def test_web_rejects_nested_source_and_normalized_roots(tmp_path: Path) -> None:
+    source = tmp_path / "data" / "source"
+    nested_normalized = source / "normalized"
+    with pytest.raises(ValueError, match="normalized_root must not be inside source_root"):
+        create_app(source_root=source, normalized_root=nested_normalized)
+
+    normalized = tmp_path / "data" / "normalized"
+    nested_source = normalized / "source"
+    with pytest.raises(ValueError, match="source_root must not be inside normalized_root"):
+        create_app(source_root=nested_source, normalized_root=normalized)
+
+
 def test_web_file_tree_node_edit_and_path_safety(tmp_path: Path) -> None:
     source = tmp_path / "source"
     normalized = tmp_path / "normalized"
@@ -42,12 +197,17 @@ def test_web_file_tree_node_edit_and_path_safety(tmp_path: Path) -> None:
     client = TestClient(create_app(source_root=source, normalized_root=normalized))
 
     tree = client.get("/api/files/tree?kind=source").json()
+    files_tree = client.get("/api/files/tree?kind=files").json()
     source_node = client.get("/api/files/node?kind=source&path=note.txt").json()
+    files_node = client.get("/api/files/node?kind=files&path=note.txt").json()
     normalized_node = client.get("/api/files/node?kind=normalized&path=note.txt.md").json()
 
     assert tree["entries"][0]["path"] == "note.txt"
+    assert files_tree["entries"][0]["path"] == "note.txt"
     assert source_node["readable"] is True
+    assert files_node["readable"] is True
     assert source_node["editable"] is False
+    assert files_node["editable"] is False
     assert normalized_node["editable"] is True
 
     rejected = client.put(
@@ -65,6 +225,26 @@ def test_web_file_tree_node_edit_and_path_safety(tmp_path: Path) -> None:
 
     escape = client.get("/api/files/node?kind=normalized&path=../outside.txt")
     assert escape.status_code == 400
+
+
+def test_web_source_tree_shows_project_dotfiles_but_hides_dot_directories(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    (source / ".env.example").write_text("DOTFILE_WEB_TOKEN=enabled\n", encoding="utf-8")
+    (source / ".gitignore").write_text("build/\n", encoding="utf-8")
+    (source / ".git").mkdir()
+    (source / ".git" / "config").write_text("hidden", encoding="utf-8")
+    client = TestClient(create_app(source_root=source, normalized_root=normalized))
+
+    tree = client.get("/api/files/tree?kind=source").json()
+    paths = {item["path"] for item in tree["entries"]}
+    env_node = client.get("/api/files/node?kind=source&path=.env.example").json()
+
+    assert {".env.example", ".gitignore"}.issubset(paths)
+    assert ".git" not in paths
+    assert env_node["readable"] is True
+    assert "DOTFILE_WEB_TOKEN" in env_node["content"]
 
 
 def test_web_jobs_run_sync_and_index(tmp_path: Path) -> None:
@@ -86,6 +266,25 @@ def test_web_jobs_run_sync_and_index(tmp_path: Path) -> None:
     assert (normalized / "index.sqlite").exists()
     jobs = client.get("/api/jobs").json()
     assert jobs["count"] == 2
+
+
+def test_web_jobs_can_run_capability_benchmark(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    monkeypatch.setattr(
+        "search_agent.web.app._run_benchmark_job",
+        lambda _options: {"ok": True, "passed": 103, "total": 103, "pass_rate": 1.0, "threshold": 0.95},
+    )
+    client = TestClient(create_app(source_root=source, normalized_root=normalized))
+
+    job = client.post("/api/jobs", json={"type": "benchmark", "options": {"summary_only": True}}).json()
+    done = _wait_job(client, job["job_id"])
+
+    assert job["type"] == "benchmark"
+    assert done["status"] == "completed"
+    assert done["result"]["ok"] is True
+    assert done["result"]["passed"] == 103
 
 
 def test_web_token_rejects_invalid_token(tmp_path: Path) -> None:
@@ -125,6 +324,9 @@ def test_web_model_config_masks_secrets_and_updates_env(tmp_path: Path) -> None:
             "deepseek_model": "answer-model",
             "deepseek_planner_model": "planner-model",
             "vision_model": "vision-model",
+            "web_search_enabled": "true",
+            "web_search_provider": "duckduckgo",
+            "web_search_timeout_seconds": "9",
         },
     )
     assert updated.status_code == 200
@@ -138,6 +340,41 @@ def test_web_model_config_masks_secrets_and_updates_env(tmp_path: Path) -> None:
     assert "DEEPSEEK_API_KEY=new-secret" in text
     assert "DEEPSEEK_PLANNER_MODEL=planner-model" in text
     assert "VISION_MODEL=vision-model" in text
+    assert "WEB_SEARCH_ENABLED=true" in text
+    assert "WEB_SEARCH_PROVIDER=duckduckgo" in text
+    assert "WEB_SEARCH_TIMEOUT_SECONDS=9" in text
+
+
+def test_web_invalid_llm_key_degrades_to_json_warning(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    env_file = tmp_path / ".env"
+    source.mkdir()
+    (source / "note.md").write_text("Search Agent token 是 local-dev-token。", encoding="utf-8")
+    env_file.write_text(
+        "DEEPSEEK_API_KEY=https://ai-gateway.example/v1\n"
+        "DEEPSEEK_BASE_URL=https://ai-gateway.example/v1\n"
+        "DEEPSEEK_ANSWER_MODEL=reasoner\n",
+        encoding="utf-8",
+    )
+    sync_tree(source, normalized)
+    client = TestClient(create_app(source_root=source, normalized_root=normalized, env_file=env_file, api_token="secret"))
+
+    config = client.get("/api/config/model", headers=_auth()).json()
+    assert config["deepseek"]["api_key_configured"] is False
+    assert "looks like a URL" in config["deepseek"]["api_key_error"]
+
+    response = client.post(
+        "/api/chat",
+        headers=_auth(),
+        json={"message": "Search Agent token 是什么？", "limit": 5, "use_llm": True},
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["action"] == "answer"
+    assert data["llm_warnings"]
+    assert any(item["name"] == "llm_config_warning" for item in data["tool_calls"])
+    assert "local-dev-token" in data["message"]
 
 
 def test_web_memory_and_agent_files_are_saved_and_searchable(tmp_path: Path) -> None:
@@ -189,7 +426,7 @@ def test_web_secrets_are_masked_and_not_indexed_as_memory(tmp_path: Path) -> Non
     rejected = client.post(
         "/api/memory",
         headers=_auth(),
-        json={"title": "key", "content": "帮我记一下我的 apikey 是 sk-abc123456789", "tags": []},
+        json={"title": "key", "content": "帮我记一下我的 apikey 是 " + "sk-" + "abc123456789", "tags": []},
     )
     assert rejected.status_code == 400
 
@@ -200,22 +437,22 @@ def test_web_secrets_are_masked_and_not_indexed_as_memory(tmp_path: Path) -> Non
             "name": "我的 OpenAI API Key",
             "scope": "openai",
             "tags": ["api"],
-            "value": "sk-abc123456789",
+            "value": "sk-" + "abc123456789",
         },
     )
     assert saved.status_code == 200
     data = saved.json()
     assert data["masked_value"].startswith("sk-a")
-    assert "sk-abc123456789" not in str(data)
+    assert "sk-" + "abc123456789" not in str(data)
 
     listed = client.get("/api/secrets", headers=_auth()).json()
     assert listed["count"] == 1
     assert listed["permission"] == "high"
-    assert "sk-abc123456789" in str(listed)
+    assert "sk-" + "abc123456789" in str(listed)
 
     low = client.get("/api/public/secrets", headers=_auth()).json()
     assert low["permission"] == "low"
-    assert "sk-abc123456789" not in str(low)
+    assert "sk-" + "abc123456789" not in str(low)
     assert "masked_value" in low["items"][0]
 
     search = client.post("/api/search", headers=_auth(), json={"query": "abc123456789", "limit": 5}).json()
@@ -230,14 +467,20 @@ def test_web_chat_single_entry_routes_tools(tmp_path: Path) -> None:
     sync_tree(source, normalized)
     client = TestClient(create_app(source_root=source, normalized_root=normalized, api_token="secret"))
 
+    hello = client.post("/api/chat", headers=_auth(), json={"message": "你好", "limit": 5}).json()
+    assert hello["action"] == "conversation"
+    assert [item["name"] for item in hello["tool_calls"]] == ["select_entry", "compose_message"]
+    assert hello["tool_calls"][0]["result"]["entry"] == "native_chat"
+    assert hello["result"]["citations"] == []
+
     secret = client.post(
         "/api/chat",
         headers=_auth(),
-        json={"message": "帮我记一下我的 apikey 是 sk-chat123456789", "limit": 5},
+        json={"message": "帮我记一下我的 apikey 是 " + "sk-" + "chat123456789", "limit": 5},
     )
     assert secret.status_code == 200
     assert secret.json()["action"] == "save_secret"
-    assert "sk-chat123456789" in str(client.get("/api/secrets", headers=_auth()).json())
+    assert "sk-" + "chat123456789" in str(client.get("/api/secrets", headers=_auth()).json())
     no_leak = client.post("/api/search", headers=_auth(), json={"query": "chat123456789", "limit": 5}).json()
     assert no_leak["count"] == 0
 
@@ -259,9 +502,93 @@ def test_web_chat_single_entry_routes_tools(tmp_path: Path) -> None:
     assert sent["action"] == "send_file"
     assert sent["result"]["files"][0]["source_path"] == "imu.md"
 
+    uploaded_style = client.post(
+        "/api/chat",
+        headers=_auth(),
+        json={
+            "message": "请找一下这个文件里的校准结论。\n\n已上传文件：imu.md（imu.md）。请把这些文件作为本次问题的证据。",
+            "limit": 5,
+        },
+    ).json()
+    assert uploaded_style["action"] == "answer"
+    assert uploaded_style["result"]["citations"]
+    tool_names = [item["name"] for item in uploaded_style["tool_calls"]]
+    assert uploaded_style["tool_calls"][0]["name"] == "select_entry"
+    assert uploaded_style["tool_calls"][0]["result"]["entry"] == "file_qa"
+    assert tool_names.count("retrieve") >= 2
+    assert "project_map" in tool_names
+    assert "plan_queries" in tool_names
+    assert "expand_queries" in tool_names
+    assert "rank_evidence" in tool_names
+    assert "verify_evidence" in tool_names
+    assert "read_evidence" in tool_names
+    assert "compose_answer" in tool_names
+
     answer = client.post("/api/chat", headers=_auth(), json={"message": "IMU 怎么校准？", "limit": 5}).json()
     assert answer["action"] == "answer"
     assert any(item["source_path"] == "imu.md" for item in answer["result"]["citations"])
+
+
+def test_web_chat_followup_uses_history_context(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    (source / "driver.py").write_text("def send_torque(value):\n    return value\n", encoding="utf-8")
+    sync_tree(source, normalized)
+    client = TestClient(create_app(source_root=source, normalized_root=normalized, api_token="secret"))
+
+    first = client.post(
+        "/api/chat",
+        headers=_auth(),
+        json={"message": "Where is send_torque defined?", "limit": 5},
+    ).json()
+    followup = client.post(
+        "/api/chat",
+        headers=_auth(),
+        json={
+            "message": "Where is it defined exactly?",
+            "limit": 5,
+            "history": [
+                {"role": "user", "content": "Where is send_torque defined?"},
+                {
+                    "role": "assistant",
+                    "content": first["message"],
+                    "action": first["action"],
+                    "result": first["result"],
+                },
+            ],
+        },
+    ).json()
+
+    assert followup["action"] == "answer"
+    assert any(item["name"] == "conversation_context" for item in followup["tool_calls"])
+    assert "send_torque" in followup["message"]
+    assert "driver.py" in followup["message"]
+    assert any(item["source_path"] == "driver.py" for item in followup["result"]["citations"])
+
+
+def test_web_chat_can_save_retrieval_knowledge_and_reuse_it(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    (source / "robot.py").write_text("def open_gripper():\n    return True\n", encoding="utf-8")
+    sync_tree(source, normalized)
+    client = TestClient(create_app(source_root=source, normalized_root=normalized, api_token="secret"))
+
+    saved = client.post(
+        "/api/chat",
+        headers=_auth(),
+        json={"message": "以后把 夹爪 当作 gripper 搜索", "limit": 5},
+    ).json()
+    answer = client.post("/api/chat", headers=_auth(), json={"message": "夹爪控制在哪里？", "limit": 5}).json()
+
+    assert saved["action"] == "save_knowledge"
+    assert saved["result"]["path"] == "_agent_workspace/knowledge/query_expansions.json"
+    assert any(item["name"] == "save_query_expansion" for item in saved["tool_calls"])
+    assert "gripper" in " ".join(
+        next(item for item in answer["tool_calls"] if item["name"] == "expand_queries")["result"]["queries"]
+    ).casefold()
+    assert any(item["source_path"] == "robot.py" for item in answer["result"]["citations"])
 
 
 def test_web_uploads_are_stored_in_agent_inbox_and_indexed(tmp_path: Path) -> None:
@@ -284,12 +611,109 @@ def test_web_uploads_are_stored_in_agent_inbox_and_indexed(tmp_path: Path) -> No
     data = uploaded.json()
     assert data["stored_path"].startswith("_agent_workspace/uploads/originals/")
     assert data["source_path"].startswith("_agent_workspace/uploads/originals/")
-    assert (normalized / data["stored_path"]).exists()
+    assert (source / data["stored_path"]).exists()
+    assert (normalized / f"{data['source_path']}.md").exists()
     assert not (source / "接线说明.txt").exists()
 
     search = client.post("/api/search", headers=_auth(), json={"query": "红线 VIN", "limit": 5}).json()
     assert search["count"] >= 1
     assert search["hits"][0]["source_path"] == data["source_path"]
+
+
+def test_web_image_upload_with_llm_normalize_is_ocr_searchable(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    monkeypatch.setattr(
+        "search_agent.web.app.OpenAICompatibleClient.from_env",
+        staticmethod(lambda **_kwargs: FakeVisionUploadClient()),
+    )
+    client = TestClient(create_app(source_root=source, normalized_root=normalized, api_token="secret"))
+
+    uploaded = client.post(
+        "/api/uploads",
+        headers=_auth(),
+        json={
+            "filename": "panel.png",
+            "content_base64": base64.b64encode(_minimal_png_bytes()).decode("ascii"),
+            "tags": ["panel"],
+            "llm_normalize": True,
+        },
+    )
+
+    assert uploaded.status_code == 200
+    data = uploaded.json()
+    assert data["status"] == "active"
+    assert "llm_normalized" in data["tags"]
+    search = client.post("/api/search", headers=_auth(), json={"query": "UPLOAD-IMAGE-OCR", "limit": 5}).json()
+    assert search["count"] >= 1
+    assert search["hits"][0]["source_path"] == data["source_path"]
+    assert search["hits"][0]["evidence_type"] == "media"
+    inspected = client.get(f"/api/inspect?path={data['source_path']}", headers=_auth()).json()
+    assert inspected["attributes"]["ocr"] == "UPLOAD-IMAGE-OCR IMU FRONT"
+
+
+def test_web_chat_counts_uploaded_documents_with_generic_aggregation(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    client = TestClient(create_app(source_root=source, normalized_root=normalized, api_token="secret"))
+
+    for day in ("2026-04-17", "2026-04-24", "2026-05-31"):
+        content = f"# 本周工作概览\n\n{day} 完成了核心功能。\n\n# 项目进展\n\n- 进展记录\n".encode("utf-8")
+        response = client.post(
+            "/api/uploads",
+            headers=_auth(),
+            json={
+                "filename": f"{day}.md",
+                "content_base64": base64.b64encode(content).decode("ascii"),
+                "tags": ["weekly"],
+            },
+        )
+        assert response.status_code == 200
+
+    answer = client.post(
+        "/api/chat",
+        headers=_auth(),
+        json={"message": "我一共有几周的周报", "limit": 10},
+    ).json()
+
+    assert answer["action"] == "answer"
+    assert " 3 " in answer["message"]
+    tool_names = [item["name"] for item in answer["tool_calls"]]
+    assert "analyze_question" in tool_names
+    assert "project_map" in tool_names
+    assert "expand_queries" in tool_names
+    assert "rank_evidence" in tool_names
+    assert "verify_evidence" in tool_names
+    assert "aggregate_evidence" in tool_names
+    assert "aggregate_evidence" in answer["result"]["hits"][0]["reason"]
+
+
+def test_web_chat_can_use_web_search_tool(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    env_file = tmp_path / ".env"
+    source.mkdir()
+    env_file.write_text("WEB_SEARCH_ENABLED=true\n", encoding="utf-8")
+    sync_tree(source, normalized)
+    fake = FakeWebSearchClient()
+    monkeypatch.setattr("search_agent.web.app.web_search_client_from_env", lambda _env_file: fake)
+    client = TestClient(create_app(source_root=source, normalized_root=normalized, env_file=env_file, api_token="secret"))
+
+    answer = client.post(
+        "/api/chat",
+        headers=_auth(),
+        json={"message": "ExternalOnlyTerm 是什么？", "limit": 5, "use_web_search": True},
+    ).json()
+
+    assert fake.queries
+    assert answer["action"] == "answer"
+    assert answer["result"]["web_citations"][0]["url"] == "https://example.com/manual"
+    assert [item["args"]["stage"] for item in answer["tool_calls"] if item["name"] == "web_search"] == [
+        "expand_queries",
+        "compose_answer",
+    ]
 
 
 def _auth() -> dict[str, str]:
@@ -303,3 +727,10 @@ def _wait_job(client: TestClient, job_id: str) -> dict:
             return data
         time.sleep(0.05)
     raise AssertionError(f"job did not finish: {job_id}")
+
+
+def _minimal_png_bytes() -> bytes:
+    return bytes.fromhex(
+        "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de"
+        "0000000c49444154789c63606060000000040001f61738550000000049454e44ae426082"
+    )

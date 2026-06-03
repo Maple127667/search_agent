@@ -12,6 +12,7 @@ from .secrets import looks_like_secret
 AGENT_ROOT = "_agent_workspace"
 MEMORY_DIR = f"{AGENT_ROOT}/memory"
 FILES_DIR = f"{AGENT_ROOT}/files"
+KNOWLEDGE_DIR = f"{AGENT_ROOT}/knowledge"
 
 
 def save_memory(
@@ -95,6 +96,64 @@ def save_agent_file(
     }
 
 
+def save_query_expansion(
+    normalized_root: str | Path,
+    *,
+    triggers: list[str],
+    terms: list[str],
+    note: str = "",
+) -> dict:
+    root = Path(normalized_root).resolve()
+    clean_triggers = _dedupe(triggers)
+    clean_terms = _dedupe(terms)
+    if not clean_triggers or not clean_terms:
+        raise ValueError("query expansion requires triggers and terms")
+    combined = "\n".join([*clean_triggers, *clean_terms, note])
+    if looks_like_secret(combined):
+        raise ValueError("query expansion looks like a secret; save it in the secrets store instead")
+
+    relative_path = f"{KNOWLEDGE_DIR}/query_expansions.json"
+    path = root / relative_path
+    data = _read_query_expansion_file(path)
+    rules = data.setdefault("query_expansions", [])
+    existing = {
+        (
+            tuple(str(item).casefold() for item in _string_list(rule.get("triggers"))),
+            tuple(str(item).casefold() for item in _string_list(rule.get("terms"))),
+        )
+        for rule in rules
+        if isinstance(rule, dict)
+    }
+    key = (tuple(item.casefold() for item in clean_triggers), tuple(item.casefold() for item in clean_terms))
+    if key not in existing:
+        rules.append(
+            {
+                "triggers": clean_triggers,
+                "terms": clean_terms,
+                "note": note.strip(),
+                "created_at": utc_now(),
+            }
+        )
+    content = json.dumps(data, ensure_ascii=False, indent=2)
+    _write_indexed_artifact(
+        root,
+        relative_md=relative_path,
+        title="Query expansion knowledge",
+        content=content,
+        summary=f"{', '.join(clean_triggers)} -> {', '.join(clean_terms)}",
+        tags=["knowledge", "query_expansion", "retrieval"],
+        file_type="json",
+        source_kind="agent_knowledge",
+    )
+    return {
+        "path": relative_path,
+        "triggers": clean_triggers,
+        "terms": clean_terms,
+        "rule_count": len(rules),
+        "updated_at": utc_now(),
+    }
+
+
 def list_memories(normalized_root: str | Path, *, limit: int = 100) -> dict:
     root = Path(normalized_root).resolve()
     log_path = root / MEMORY_DIR / "memories.jsonl"
@@ -109,6 +168,21 @@ def list_memories(normalized_root: str | Path, *, limit: int = 100) -> dict:
                 continue
     items = list(reversed(items))[:limit]
     return {"items": items, "count": len(items), "memory_log": str(log_path)}
+
+
+def _read_query_expansion_file(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {"query_expansions": []}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {"query_expansions": []}
+    if not isinstance(data, dict):
+        return {"query_expansions": []}
+    entries = data.get("query_expansions")
+    if not isinstance(entries, list):
+        data["query_expansions"] = []
+    return data
 
 
 def _write_indexed_artifact(
@@ -206,6 +280,14 @@ def _safe_agent_file_path(relative_path: str) -> str:
     if not clean or ".." in Path(clean).parts:
         raise ValueError("invalid agent file path")
     return clean
+
+
+def _string_list(value: Any) -> list[str]:
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list):
+        return []
+    return [str(item).strip() for item in value if str(item).strip()]
 
 
 def _summary(text: str, limit: int = 180) -> str:

@@ -22,6 +22,19 @@ EVIDENCE_PRIORITY = {
     "": 0,
 }
 
+STRUCTURED_SPAN_PRIORITY = {
+    "metadata": 18,
+    "comments": 18,
+    "tracked_changes": 18,
+    "content_controls": 18,
+    "workbook_structure": 16,
+    "tables": 16,
+    "alt_text": 14,
+    "form_fields": 14,
+    "annotations": 14,
+    "outline": 12,
+}
+
 
 @dataclass(frozen=True, slots=True)
 class Citation:
@@ -180,12 +193,13 @@ def _metadata_search(
 
 def _row_to_hit(row: sqlite3.Row, *, reason: str, bonus: float) -> SearchHit:
     evidence = str(row["evidence_type"] or "")
-    score = bonus + EVIDENCE_PRIORITY.get(evidence, 0)
+    span = str(row["span"] or "")
+    score = bonus + EVIDENCE_PRIORITY.get(evidence, 0) + STRUCTURED_SPAN_PRIORITY.get(span, 0)
     return SearchHit(
         chunk_id=str(row["chunk_id"]),
         source_path=str(row["source_path"]),
         normalized_path=str(row["normalized_path"]),
-        span=str(row["span"] or ""),
+        span=span,
         text=str(row["text"] or ""),
         summary=str(row["summary"] or ""),
         tags=[item for item in str(row["tags"] or "").split() if item],
@@ -243,6 +257,7 @@ def _fallback_answer(question: str, hits: list[SearchHit]) -> str:
 def _query_terms(query: str) -> list[str]:
     terms = re.findall(r"[A-Za-z0-9_./:-]{2,}|[\u4e00-\u9fff]{2,}", query.casefold())
     stop = {"what", "where", "which", "how", "the", "and", "是否", "什么", "哪里", "如何"}
+    stop.update({"is", "are", "define", "defined", "definition", "file", "give", "line"})
     result: list[str] = []
     for term in terms:
         if term not in stop and term not in result:
@@ -262,7 +277,16 @@ def _fts_query(terms: list[str]) -> str:
 
 def _term_bonus(query: str, text: str) -> float:
     folded = text.casefold()
-    return sum(4 for term in _query_terms(query) if term in folded)
+    terms = _query_terms(query)
+    matched = [term for term in terms if term in folded]
+    bonus = len(matched) * 6
+    normalized_query = " ".join(str(query).casefold().split())
+    normalized_text = " ".join(folded.split())
+    if len(normalized_query) >= 4 and normalized_query in normalized_text:
+        bonus += 60
+    if terms and len(matched) == len(terms):
+        bonus += 40
+    return bonus
 
 
 def _dedupe_citations(citations: list[Citation]) -> list[Citation]:

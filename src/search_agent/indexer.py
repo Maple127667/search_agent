@@ -87,7 +87,8 @@ def _create_schema(conn: sqlite3.Connection) -> None:
         CREATE TABLE symbols (
             source_path TEXT NOT NULL,
             symbol TEXT NOT NULL,
-            kind TEXT DEFAULT 'symbol'
+            kind TEXT DEFAULT 'symbol',
+            line INTEGER DEFAULT 0
         );
 
         CREATE TABLE tags (
@@ -146,12 +147,27 @@ def _insert_file(conn: sqlite3.Connection, manifest: Manifest, manifest_path: st
 
 
 def _insert_attributes(conn: sqlite3.Connection, manifest: Manifest, attributes: Attributes) -> None:
+    inserted: set[tuple[str, str]] = set()
+    for item in attributes.symbol_details:
+        symbol = str(item.get("name") or "")
+        kind = str(item.get("kind") or "symbol")
+        line = int(item.get("line") or 0)
+        if not symbol:
+            continue
+        inserted.add((kind, symbol))
+        conn.execute(
+            "INSERT INTO symbols (source_path, symbol, kind, line) VALUES (?, ?, ?, ?)",
+            (manifest.source_path, symbol, kind, line),
+        )
     for symbol in attributes.symbols:
-        conn.execute("INSERT INTO symbols (source_path, symbol, kind) VALUES (?, ?, 'symbol')", (manifest.source_path, symbol))
+        if ("symbol", symbol) not in inserted:
+            conn.execute("INSERT INTO symbols (source_path, symbol, kind, line) VALUES (?, ?, 'symbol', 0)", (manifest.source_path, symbol))
     for item in attributes.imports:
-        conn.execute("INSERT INTO symbols (source_path, symbol, kind) VALUES (?, ?, 'import')", (manifest.source_path, item))
+        if ("import", item) not in inserted:
+            conn.execute("INSERT INTO symbols (source_path, symbol, kind, line) VALUES (?, ?, 'import', 0)", (manifest.source_path, item))
     for item in attributes.config_keys:
-        conn.execute("INSERT INTO symbols (source_path, symbol, kind) VALUES (?, ?, 'config_key')", (manifest.source_path, item))
+        if ("config_key", item) not in inserted:
+            conn.execute("INSERT INTO symbols (source_path, symbol, kind, line) VALUES (?, ?, 'config_key', 0)", (manifest.source_path, item))
     for tag in attributes.tags:
         conn.execute("INSERT INTO tags (source_path, tag) VALUES (?, ?)", (manifest.source_path, tag))
     for chunk in attributes.chunks:

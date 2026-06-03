@@ -3,6 +3,8 @@ let currentNode = null;
 let latestWorkspace = null;
 let latestStats = null;
 let pendingFiles = [];
+let llmDefaultApplied = false;
+let chatHistory = [];
 
 const $ = id => document.getElementById(id);
 
@@ -26,8 +28,13 @@ function headers() {
 async function api(path, options = {}) {
   const res = await fetch(path, { ...options, headers: { ...headers(), ...(options.headers || {}) } });
   const text = await res.text();
-  const data = text ? JSON.parse(text) : {};
-  if (!res.ok) throw new Error(data.detail || data.error || res.statusText);
+  let data = {};
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch (_err) {
+    data = { detail: text || res.statusText };
+  }
+  if (!res.ok) throw new Error(data.detail || data.error || text || res.statusText);
   setConnection("ok", "已连接");
   return data;
 }
@@ -71,6 +78,7 @@ document.querySelectorAll(".nav button").forEach(button => {
     const [eyebrow, title] = tabLabels[button.dataset.tab] || ["", ""];
     $("pageEyebrow").textContent = eyebrow;
     $("pageTitle").textContent = title;
+    if (button.dataset.tab === "jobs") refreshJobs();
   });
 });
 
@@ -84,6 +92,7 @@ async function refreshDashboard() {
     renderWorkspace(workspace, stats);
     renderRecentJobs(jobs.jobs || []);
     showJson(out, { workspace, stats, recent_jobs: (jobs.jobs || []).slice(0, 5) });
+    await applyLlmDefault();
   } catch (err) {
     setConnection(err.message && err.message.includes("Authorization") ? "warn" : "error", "需要令牌");
     renderEmpty($("metrics"), "输入 API Token 后连接工作区。");
@@ -91,9 +100,31 @@ async function refreshDashboard() {
   }
 }
 
+async function applyLlmDefault() {
+  if (llmDefaultApplied) return;
+  try {
+    const config = await api("/api/config/model");
+    const enabled = Boolean(config.deepseek?.api_key_configured);
+    $("askUseLlm").checked = enabled;
+    $("askUseLlmLabel").textContent = enabled
+      ? `使用 LLM 分流与回答（已启用：${config.deepseek.answer_model || config.deepseek.model || "answer"}）`
+      : `使用 LLM 分流与回答（${config.deepseek?.api_key_error || "未配置 API Key"}）`;
+    if ($("askUseWeb")) {
+      $("askUseWeb").checked = Boolean(config.web_search?.enabled);
+      $("askUseWebLabel").textContent = config.web_search?.enabled
+        ? `启用 WebSearch 工具（${config.web_search.provider || "duckduckgo"}）`
+        : "启用 WebSearch 工具（未启用）";
+    }
+    llmDefaultApplied = true;
+  } catch (_err) {
+    $("askUseLlmLabel").textContent = "使用 LLM 分流与回答（配置未读取）";
+    if ($("askUseWebLabel")) $("askUseWebLabel").textContent = "启用 WebSearch 工具（配置未读取）";
+  }
+}
+
 function renderMetrics(stats, jobs) {
   const items = [
-    ["源文件", stats.source_file_count, "source"],
+    ["data/files 文件", stats.source_file_count, "files"],
     ["镜像文件", stats.normalized_file_count, "normalized"],
     ["证据块", stats.chunk_count, "chunks"],
     ["后台任务", jobs.count, "jobs"]
@@ -109,8 +140,9 @@ function renderMetrics(stats, jobs) {
 
 function renderWorkspace(workspace, stats) {
   const rows = [
-    ["源文件树", workspace.source_root],
-    ["镜像库", workspace.normalized_root],
+    ["data 数据根目录", workspace.data_root || "自定义分离目录"],
+    ["data/files 文件树", workspace.files_root || workspace.source_root],
+    ["data/normalized 镜像库", workspace.normalized_root],
     ["环境文件", workspace.env_file || "未配置"],
     ["索引状态", stats.index_exists ? "index.sqlite 已存在" : "尚未建立索引"],
     ["访问保护", workspace.token_enabled ? "已启用 Token" : "本地无 Token"]
@@ -250,10 +282,15 @@ async function askQuestion() {
       body: JSON.stringify({
         message,
         limit: Number($("askLimit").value || 8),
-        use_llm: $("askUseLlm").checked
+        use_llm: $("askUseLlm").checked,
+        use_web_search: $("askUseWeb")?.checked || false,
+        history: chatHistory.slice(-8)
       })
     });
     const result = data.result || {};
+    chatHistory.push({ role: "user", content: message });
+    chatHistory.push({ role: "assistant", content: data.message || "", action: data.action, result });
+    chatHistory = chatHistory.slice(-12);
     out.textContent = data.message || "";
     $("answerMeta").textContent = `${actionLabel(data.action)} · ${(result.citations || []).length} 条引用 · ${(result.hits || []).length} 条命中`;
     renderToolCalls(data.tool_calls || [], data.action, result);
@@ -272,13 +309,24 @@ async function askQuestion() {
 
 function actionLabel(action) {
   return ({
+    conversation: "原生对话",
     answer: "问答",
     search: "检索",
     send_file: "发送文件",
     save_memory: "保存记忆",
     save_file: "保存文件",
+    save_knowledge: "保存检索知识",
+    save_query_expansion: "保存检索扩展",
     save_secret: "保存敏感信息",
-    upload_file: "上传文件"
+    upload_file: "上传文件",
+    select_entry: "选择入口",
+    compose_message: "原生回答",
+    llm_config_warning: "模型配置提示",
+    plan_queries: "规划查询",
+    retrieve: "检索证据",
+    read_evidence: "读取证据",
+    compose_answer: "组织答案",
+    build_index: "重建索引"
   })[action] || action || "未知";
 }
 
@@ -290,8 +338,8 @@ function renderToolCalls(items, action, result) {
   }
   target.innerHTML = items.map(item => `
     <div class="tool-call-card">
-      <span class="chip blue">${escapeHtml(actionLabel(item.name))}</span>
-      <code>${escapeHtml(JSON.stringify(item.args || {}, null, 2))}</code>
+      <span class="chip blue">#${escapeHtml(item.round ?? "-")} ${escapeHtml(actionLabel(item.name))}</span>
+      <code>${escapeHtml(JSON.stringify(item, null, 2))}</code>
     </div>
   `).join("");
   if (action && action.startsWith("save_")) {
@@ -582,7 +630,7 @@ async function refreshJobs() {
     list.innerHTML = "";
     for (const job of data.jobs || []) {
       const btn = document.createElement("button");
-      btn.innerHTML = `<strong>${escapeHtml(job.type)}</strong> ${escapeHtml(job.status)}<br><span>${escapeHtml(job.job_id)}</span>`;
+      btn.innerHTML = jobListItem(job);
       btn.onclick = async () => showJson($("jobDetail"), await api(`/api/jobs/${job.job_id}`));
       list.appendChild(btn);
     }
@@ -592,24 +640,106 @@ async function refreshJobs() {
   }
 }
 
+function jobListItem(job) {
+  const statusClass = job.status === "completed" ? "chip" : job.status === "failed" ? "chip amber" : "chip blue";
+  const summary = jobSummary(job);
+  return `
+    <span class="job-list-title">
+      <strong>${escapeHtml(job.type)}</strong>
+      <span class="${statusClass}">${escapeHtml(job.status)}</span>
+    </span>
+    <span class="job-list-id">${escapeHtml(job.job_id)}</span>
+    ${summary ? `<span class="job-list-summary">${summary}</span>` : ""}
+  `;
+}
+
+function jobSummary(job) {
+  const result = job.result || {};
+  if (job.type === "benchmark" && result.total) {
+    const passRate = Math.round(Number(result.pass_rate || 0) * 100);
+    const threshold = Math.round(Number(result.threshold || 0) * 100);
+    const okClass = result.ok ? "chip" : "chip amber";
+    return `
+      <span class="${okClass}">${result.ok ? "通过" : "未通过"}</span>
+      <span>${Number(result.passed || 0)}/${Number(result.total || 0)} 项</span>
+      <span>通过率 ${passRate}%</span>
+      <span>门槛 ${threshold}%</span>
+    `;
+  }
+  if (job.type === "sync" && result.manifest_count !== undefined) {
+    return `<span>${Number(result.manifest_count || 0)} 个文件</span><span>${escapeHtml(result.index_path || "")}</span>`;
+  }
+  if (job.type === "index" && result.index_path) {
+    return `<span>${escapeHtml(result.index_path)}</span>`;
+  }
+  if (job.error) {
+    return `<span class="error-text inline-error">${escapeHtml(brief(job.error, 120))}</span>`;
+  }
+  return "";
+}
+
 async function refreshSettings() {
   const out = $("settingsOutput");
   try {
     const workspace = await api("/api/workspace");
     showJson(out, workspace);
-    await loadModelConfig();
+    await Promise.all([loadModelConfig(), loadCapabilities()]);
   } catch (err) {
     showError(out, err);
   }
+}
+
+async function loadCapabilities() {
+  const target = $("capabilityOutput");
+  const status = $("capabilityStatus");
+  if (!target || !status) return;
+  try {
+    const data = await api("/api/capabilities");
+    status.textContent = `能力契约已读取：benchmark ${data.benchmark?.current_scope_checks || "-"} 项，门槛 ${Math.round((data.benchmark?.threshold || 0) * 100)}%。`;
+    renderCapabilities(data);
+  } catch (err) {
+    status.textContent = "能力契约读取失败。";
+    target.innerHTML = `<div class="error-text">${escapeHtml(err.message || err)}</div>`;
+  }
+}
+
+function renderCapabilities(data) {
+  const groups = data.supported_inputs || {};
+  const groupCards = Object.entries(groups).map(([name, values]) => `
+    <div class="capability-card">
+      <h4>${escapeHtml(name)}</h4>
+      <div class="chip-row">${renderChips(values || [], "gray")}</div>
+    </div>
+  `).join("");
+  const tools = (data.chat_tools || []).slice(0, 18);
+  $("capabilityOutput").innerHTML = `
+    <div class="capability-card highlight">
+      <h4>服务契约</h4>
+      <p>主入口 <code>${escapeHtml(data.interfaces?.chat || "/api/chat")}</code>，源文件策略 <code>${escapeHtml(data.storage_model?.source_policy || "")}</code>。</p>
+      <p>Benchmark：<strong>${escapeHtml(data.benchmark?.current_scope_checks || "-")}</strong> 项，门槛 <strong>${Math.round((data.benchmark?.threshold || 0) * 100)}%</strong>，最近通过率 <strong>${Math.round((data.benchmark?.last_known_pass_rate || 0) * 100)}%</strong>。</p>
+    </div>
+    ${groupCards}
+    <div class="capability-card wide">
+      <h4>多轮工具链</h4>
+      <div class="chip-row">${renderChips(tools, "blue")}</div>
+    </div>
+    <div class="capability-card wide">
+      <h4>归一化重点</h4>
+      <p><strong>PDF：</strong>${escapeHtml((data.normalization?.pdf || []).join("、"))}</p>
+      <p><strong>Word：</strong>${escapeHtml((data.normalization?.word || []).join("、"))}</p>
+      <p><strong>Excel：</strong>${escapeHtml((data.normalization?.excel || []).join("、"))}</p>
+      <p><strong>Video：</strong>${escapeHtml((data.normalization?.video || []).join("、"))}</p>
+    </div>
+  `;
 }
 
 async function loadModelConfig() {
   const out = $("settingsOutput");
   try {
     const config = await api("/api/config/model");
-    $("deepseekKeyState").textContent = config.deepseek.api_key_configured ? "已配置" : "未配置";
+    $("deepseekKeyState").textContent = config.deepseek.api_key_configured ? "已配置" : (config.deepseek.api_key_error || "未配置");
     $("deepseekKeyState").className = `key-state ${config.deepseek.api_key_configured ? "ok" : "warn"}`;
-    $("visionKeyState").textContent = config.vision.api_key_configured ? "已配置" : "未配置";
+    $("visionKeyState").textContent = config.vision.api_key_configured ? "已配置" : (config.vision.api_key_error || "未配置");
     $("visionKeyState").className = `key-state ${config.vision.api_key_configured ? "ok" : "warn"}`;
     $("deepseekBaseUrl").value = config.deepseek.base_url || "";
     $("deepseekModel").value = config.deepseek.model || "";
@@ -617,8 +747,22 @@ async function loadModelConfig() {
     $("deepseekAnswerModel").value = config.deepseek.answer_model || "";
     $("visionBaseUrl").value = config.vision.base_url || "";
     $("visionModel").value = config.vision.model || "";
+    $("webSearchEnabled").value = config.web_search?.enabled ? "true" : "false";
+    $("webSearchProvider").value = config.web_search?.provider || "duckduckgo";
+    $("webSearchTimeout").value = config.web_search?.timeout_seconds || "12";
     $("deepseekApiKey").value = "";
     $("visionApiKey").value = "";
+    if (config.deepseek.api_key_configured) {
+      $("askUseLlm").checked = true;
+      $("askUseLlmLabel").textContent = `使用 LLM 分流与回答（已启用：${config.deepseek.answer_model || config.deepseek.model || "answer"}）`;
+      llmDefaultApplied = true;
+    }
+    if ($("askUseWeb")) {
+      $("askUseWeb").checked = Boolean(config.web_search?.enabled);
+      $("askUseWebLabel").textContent = config.web_search?.enabled
+        ? `启用 WebSearch 工具（${config.web_search.provider || "duckduckgo"}）`
+        : "启用 WebSearch 工具（未启用）";
+    }
     $("modelConfigStatus").textContent = `配置文件：${config.env_file}。API Key 不会回显；填写新 key 才会覆盖。`;
     showJson(out, config);
   } catch (err) {
@@ -636,7 +780,10 @@ async function saveModelConfig() {
     deepseek_answer_model: $("deepseekAnswerModel").value || null,
     vision_api_key: $("visionApiKey").value || null,
     vision_base_url: $("visionBaseUrl").value || null,
-    vision_model: $("visionModel").value || null
+    vision_model: $("visionModel").value || null,
+    web_search_enabled: $("webSearchEnabled").value || null,
+    web_search_provider: $("webSearchProvider").value || null,
+    web_search_timeout_seconds: $("webSearchTimeout").value || null
   };
   try {
     const config = await api("/api/config/model", { method: "PUT", body: JSON.stringify(payload) });
@@ -661,6 +808,7 @@ $("startSync").onclick = () => submitJob("sync", { llm_normalize: $("syncLlm").c
 $("startIndex").onclick = () => submitJob("index").then(refreshDashboard);
 $("quickSync").onclick = () => submitJob("sync", {}).then(refreshDashboard);
 $("quickIndex").onclick = () => submitJob("index", {}).then(refreshDashboard);
+$("quickBenchmark").onclick = () => submitJob("benchmark", { summary_only: false }).then(refreshDashboard);
 $("askButton").onclick = askQuestion;
 $("pickFiles").onclick = () => $("fileInput").click();
 $("fileInput").onchange = event => uploadFiles(event.target.files);
@@ -679,6 +827,7 @@ $("saveToken").onclick = () => saveTokenFrom($("apiToken").value);
 $("saveTokenTop").onclick = () => saveTokenFrom($("apiTokenTop").value);
 $("loadModelConfig").onclick = loadModelConfig;
 $("saveModelConfig").onclick = saveModelConfig;
+$("loadCapabilities").onclick = loadCapabilities;
 
 $("apiToken").value = token;
 $("apiTokenTop").value = token;

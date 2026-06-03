@@ -196,6 +196,10 @@ textarea { width: 100%; min-height: 180px; resize: vertical; line-height: 1.55; 
   background: transparent; color: var(--ink); text-align: left; cursor: pointer;
 }
 .file-list button:hover, .job-list button:hover { background: var(--teal-weak); }
+.job-list-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.job-list-id { display: block; color: var(--muted); font-size: 12px; margin-top: 4px; word-break: break-all; }
+.job-list-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; font-size: 12px; color: var(--muted); }
+.inline-error { display: inline-block; min-height: auto; padding: 4px 7px; }
 .file-detail { min-height: 520px; }
 #nodeEditor {
   min-height: 360px; font-family: Consolas, "Cascadia Mono", monospace; font-size: 12px;
@@ -209,6 +213,17 @@ textarea { width: 100%; min-height: 180px; resize: vertical; line-height: 1.55; 
 }
 .model-config-panel { margin-top: 14px; }
 .model-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
+.capability-grid {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 14px;
+}
+.capability-card {
+  border: 1px solid var(--line-soft); border-radius: 8px; padding: 13px; background: var(--panel-soft);
+}
+.capability-card h4 { margin: 0 0 9px; font-size: 14px; }
+.capability-card p { margin: 7px 0 0; color: var(--ink); line-height: 1.55; font-size: 13px; }
+.capability-card code { color: var(--code); word-break: break-word; }
+.capability-card.highlight { background: var(--teal-weak); border-color: #99d6d0; }
+.capability-card.wide { grid-column: span 3; }
 .config-group {
   border: 1px solid var(--line-soft); border-radius: 8px; padding: 14px; background: var(--panel-soft);
   display: grid; gap: 8px;
@@ -242,6 +257,8 @@ textarea { width: 100%; min-height: 180px; resize: vertical; line-height: 1.55; 
     grid-template-columns: 1fr;
   }
   .model-grid { grid-template-columns: 1fr; }
+  .capability-grid { grid-template-columns: 1fr; }
+  .capability-card.wide { grid-column: auto; }
   .token-box, .action-bar { width: 100%; }
   .token-box input { flex: 1; min-width: 0; }
   .nav { grid-template-columns: repeat(2, minmax(0, 1fr)); }

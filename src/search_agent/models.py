@@ -112,6 +112,7 @@ class Attributes:
     symbols: list[str] = field(default_factory=list)
     imports: list[str] = field(default_factory=list)
     config_keys: list[str] = field(default_factory=list)
+    symbol_details: list[dict[str, Any]] = field(default_factory=list)
     ocr: str = ""
     objects: list[str] = field(default_factory=list)
     visible_text: list[str] = field(default_factory=list)
@@ -139,6 +140,15 @@ class Attributes:
             symbols=[str(item) for item in data.get("symbols", [])],
             imports=[str(item) for item in data.get("imports", [])],
             config_keys=[str(item) for item in data.get("config_keys", [])],
+            symbol_details=[
+                {
+                    "name": str(item.get("name", "")),
+                    "kind": str(item.get("kind", "symbol")),
+                    "line": int(item.get("line", 0) or 0),
+                }
+                for item in data.get("symbol_details", [])
+                if isinstance(item, dict) and item.get("name")
+            ],
             ocr=str(data.get("ocr", "")),
             objects=[str(item) for item in data.get("objects", [])],
             visible_text=[str(item) for item in data.get("visible_text", [])],

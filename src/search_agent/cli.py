@@ -6,11 +6,42 @@ import json
 from pathlib import Path
 import sys
 
+from .benchmark import run_capability_benchmark
 from .chat_agent import chat
 from .indexer import build_index, inspect_path
 from .llm import OpenAICompatibleClient
 from .normalizer import SyncOptions, sync_tree
 from .retrieval import ask
+
+
+DEFAULT_DATA_ROOT = Path("data")
+DEFAULT_FILES_ROOT = DEFAULT_DATA_ROOT / "files"
+DEFAULT_SOURCE_ROOT = DEFAULT_FILES_ROOT
+DEFAULT_NORMALIZED_ROOT = DEFAULT_DATA_ROOT / "normalized"
+
+
+def resolve_web_roots(
+    *,
+    data_root: str | Path = DEFAULT_DATA_ROOT,
+    source_root: str | Path | None = None,
+    normalized_root: str | Path | None = None,
+) -> tuple[Path, Path]:
+    data = Path(data_root)
+    return (
+        Path(source_root) if source_root else data / "files",
+        Path(normalized_root) if normalized_root else data / "normalized",
+    )
+
+
+def migrate_legacy_web_source_root(data_root: str | Path, files_root: str | Path, *, source_root_was_explicit: bool = False) -> None:
+    if source_root_was_explicit:
+        return
+    data = Path(data_root)
+    legacy = data / "source"
+    files = Path(files_root)
+    if not legacy.exists() or files.exists():
+        return
+    legacy.rename(files)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -44,6 +75,7 @@ def main(argv: list[str] | None = None) -> int:
     chat_parser = subparsers.add_parser("chat")
     chat_parser.add_argument("normalized")
     chat_parser.add_argument("message")
+    chat_parser.add_argument("--source-root")
     chat_parser.add_argument("--env-file")
     chat_parser.add_argument("--limit", type=int, default=8)
     chat_parser.add_argument("--use-llm", action="store_true")
@@ -56,10 +88,15 @@ def main(argv: list[str] | None = None) -> int:
     web_parser = subparsers.add_parser("web")
     web_parser.add_argument("--host", default="127.0.0.1")
     web_parser.add_argument("--port", type=int, default=8787)
-    web_parser.add_argument("--source-root", required=True)
-    web_parser.add_argument("--normalized-root", required=True)
+    web_parser.add_argument("--data-root", default=str(DEFAULT_DATA_ROOT))
+    web_parser.add_argument("--source-root")
+    web_parser.add_argument("--normalized-root")
     web_parser.add_argument("--env-file", default=".env")
     web_parser.add_argument("--api-token")
+
+    benchmark_parser = subparsers.add_parser("benchmark")
+    benchmark_parser.add_argument("--work-dir")
+    benchmark_parser.add_argument("--json", action="store_true")
 
     args = parser.parse_args(argv)
 
@@ -122,7 +159,14 @@ def main(argv: list[str] | None = None) -> int:
                 fallback_prefix="DEEPSEEK",
                 model_key="DEEPSEEK_ANSWER_MODEL",
             )
-        result = chat(args.normalized, args.message, router_client=router_client, answer_client=answer_client, limit=args.limit)
+        result = chat(
+            args.normalized,
+            args.message,
+            source_root=args.source_root,
+            router_client=router_client,
+            answer_client=answer_client,
+            limit=args.limit,
+        )
         if args.json:
             print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
         else:
@@ -138,9 +182,17 @@ def main(argv: list[str] | None = None) -> int:
 
         from .web.app import create_app
 
-        app = create_app(
+        source_root, normalized_root = resolve_web_roots(
+            data_root=args.data_root,
             source_root=args.source_root,
             normalized_root=args.normalized_root,
+        )
+        migrate_legacy_web_source_root(args.data_root, source_root, source_root_was_explicit=bool(args.source_root))
+        source_root.mkdir(parents=True, exist_ok=True)
+        normalized_root.mkdir(parents=True, exist_ok=True)
+        app = create_app(
+            source_root=source_root,
+            normalized_root=normalized_root,
             env_file=args.env_file,
             api_token=args.api_token,
             host=args.host,
@@ -148,6 +200,21 @@ def main(argv: list[str] | None = None) -> int:
         )
         uvicorn.run(app, host=args.host, port=args.port)
         return 0
+
+    if args.command == "benchmark":
+        report = run_capability_benchmark(args.work_dir)
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            status = "PASS" if report["ok"] else "FAIL"
+            print(f"{status}: {report['passed']}/{report['total']} ({report['pass_rate']:.1%})")
+            for item in report["results"]:
+                mark = "OK" if item["passed"] else "FAIL"
+                line = f"- {mark} {item['name']}"
+                if item.get("error"):
+                    line += f": {item['error']}"
+                print(line)
+        return 0 if report["ok"] else 1
 
     return 2
 
