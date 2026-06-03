@@ -6,6 +6,11 @@ let pendingFiles = [];
 let llmDefaultApplied = false;
 let chatHistory = [];
 let workspaceRootValue = "";
+const treeExpanded = new Set([""]);
+const localProcesses = new Map();
+let latestJobs = [];
+let processPollTimer = null;
+let processCenterOpen = false;
 
 const $ = id => document.getElementById(id);
 
@@ -89,6 +94,8 @@ async function applyWorkspaceRoot() {
   });
   latestWorkspace = updated;
   syncWorkspaceRootControls(updated);
+  treeExpanded.clear();
+  treeExpanded.add("");
   await refreshDashboard();
   await loadTree();
   if ($("autoSyncWorkspaceRoot")?.checked) {
@@ -192,10 +199,12 @@ async function refreshDashboard() {
     const [workspace, stats, jobs] = await Promise.all([api("/api/workspace"), api("/api/stats"), api("/api/jobs")]);
     latestWorkspace = workspace;
     latestStats = stats;
+    latestJobs = jobs.jobs || [];
     syncWorkspaceRootControls(workspace);
     renderMetrics(stats, jobs);
     renderWorkspace(workspace, stats);
     renderRecentJobs(jobs.jobs || []);
+    renderProcessCenter();
     showJson(out, { workspace, stats, recent_jobs: (jobs.jobs || []).slice(0, 5) });
     await applyLlmDefault();
   } catch (err) {
@@ -310,7 +319,156 @@ function renderStatusList(target, items) {
 
 async function submitJob(type, options = {}) {
   const job = await api("/api/jobs", { method: "POST", body: JSON.stringify({ type, options }) });
+  latestJobs = [job, ...latestJobs.filter(item => item.job_id !== job.job_id)];
+  renderProcessCenter();
+  startProcessPolling();
   return job;
+}
+
+function startLocalProcess(type, title, detail = "") {
+  const id = `${type}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  localProcesses.set(id, {
+    id,
+    type,
+    title,
+    detail,
+    status: "running",
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  });
+  renderProcessCenter();
+  return id;
+}
+
+function updateLocalProcess(id, detail, status = "running") {
+  const item = localProcesses.get(id);
+  if (!item) return;
+  item.detail = detail || item.detail;
+  item.status = status;
+  item.updated_at = new Date().toISOString();
+  renderProcessCenter();
+}
+
+function finishLocalProcess(id, detail = "", status = "completed") {
+  updateLocalProcess(id, detail, status);
+  window.setTimeout(() => {
+    const item = localProcesses.get(id);
+    if (item && item.status !== "running") {
+      localProcesses.delete(id);
+      renderProcessCenter();
+    }
+  }, 12000);
+}
+
+async function refreshProcessCenterData() {
+  try {
+    const data = await api("/api/jobs");
+    latestJobs = data.jobs || [];
+    renderProcessCenter();
+    if (hasActiveProcesses()) startProcessPolling();
+  } catch (_err) {
+    renderProcessCenter();
+  }
+}
+
+function startProcessPolling() {
+  if (processPollTimer) return;
+  processPollTimer = window.setInterval(async () => {
+    await refreshProcessCenterData();
+    if (!hasActiveProcesses()) {
+      window.clearInterval(processPollTimer);
+      processPollTimer = null;
+    }
+  }, 2500);
+}
+
+function hasActiveProcesses() {
+  return [...localProcesses.values()].some(item => item.status === "running")
+    || latestJobs.some(job => isActiveJob(job));
+}
+
+function isActiveJob(job) {
+  return !["completed", "failed", "cancelled"].includes(String(job.status || ""));
+}
+
+function renderProcessCenter() {
+  const bubble = $("processBubble");
+  const list = $("processList");
+  if (!bubble || !list) return;
+  const locals = [...localProcesses.values()].sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
+  const jobs = latestJobs.slice().sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")));
+  const activeCount = locals.filter(item => item.status === "running").length + jobs.filter(isActiveJob).length;
+  $("processBubbleMeta").textContent = activeCount ? `${activeCount} 个进行中` : "空闲";
+  bubble.classList.toggle("active", activeCount > 0);
+  document.body.classList.toggle("process-active", activeCount > 0);
+
+  const items = [
+    ...locals.map(processCard),
+    ...jobs.slice(0, 8).map(jobProcessCard),
+  ];
+  list.innerHTML = items.length ? items.join("") : `<div class="empty-state compact-empty">暂无进程。回答、同步、归一化和索引任务会显示在这里。</div>`;
+}
+
+function processCard(item) {
+  return `
+    <article class="process-card ${escapeHtml(item.status)}">
+      <div class="process-card-head">
+        <span class="process-type">${escapeHtml(processTypeLabel(item.type))}</span>
+        <strong>${escapeHtml(item.title)}</strong>
+        <span class="process-status">${escapeHtml(processStatusLabel(item.status))}</span>
+      </div>
+      <p>${escapeHtml(item.detail || "")}</p>
+      <small>${escapeHtml(formatTime(item.updated_at || item.created_at))}</small>
+    </article>
+  `;
+}
+
+function jobProcessCard(job) {
+  const summary = stripHtml(jobSummary(job));
+  return `
+    <article class="process-card ${escapeHtml(job.status || "")}">
+      <div class="process-card-head">
+        <span class="process-type">${escapeHtml(processTypeLabel(job.type))}</span>
+        <strong>${escapeHtml(job.type)} · ${escapeHtml(String(job.job_id || "").slice(0, 8))}</strong>
+        <span class="process-status">${escapeHtml(processStatusLabel(job.status))}</span>
+      </div>
+      <p>${escapeHtml(summary || job.error || "等待任务输出。")}</p>
+      <small>${escapeHtml(formatTime(job.started_at || job.created_at))}</small>
+    </article>
+  `;
+}
+
+function processTypeLabel(type) {
+  return ({
+    chat: "回答",
+    sync: "归一化",
+    index: "索引",
+    benchmark: "测试",
+  })[type] || type || "任务";
+}
+
+function processStatusLabel(status) {
+  return ({
+    running: "进行中",
+    queued: "排队中",
+    completed: "完成",
+    failed: "失败",
+    cancelled: "取消",
+    cancel_requested: "取消中",
+  })[status] || status || "未知";
+}
+
+function formatTime(value) {
+  if (!value) return "-";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value);
+  return date.toLocaleString("zh-CN", { hour12: false });
+}
+
+function stripHtml(value) {
+  const node = document.createElement("div");
+  node.innerHTML = String(value || "");
+  return node.textContent || "";
 }
 
 async function uploadFiles(fileList) {
@@ -367,22 +525,23 @@ function fileToBase64(file) {
 }
 
 async function askQuestion() {
+  const processId = startLocalProcess("chat", "回答中", "正在判断意图并准备工具调用。");
   const out = $("answerOutput");
   out.className = "answer-box";
   out.textContent = "正在判断意图并调用工具...";
   $("answerMeta").textContent = "处理中";
   $("answerDetailSummary").textContent = "正在构建证据链";
-  $("detailAnswerOutput").textContent = "正在等待完整回复...";
   renderEmpty($("toolCallOutput"), "正在分流...");
   renderEmpty($("evidenceChainOutput"), "正在组织证据链...");
   try {
+    updateLocalProcess(processId, pendingFiles.length ? `正在读取 ${pendingFiles.length} 个附件。` : "正在提交聊天请求。");
     const attachments = await preparePendingAttachments();
     const message = $("question").value.trim() || (attachments.length ? "请总结这些附件。" : "");
+    updateLocalProcess(processId, "后端正在分流意图并调用工具。");
     const data = await api("/api/chat", {
       method: "POST",
       body: JSON.stringify({
         message,
-        limit: Number($("askLimit").value || 8),
         use_llm: $("askUseLlm").checked,
         use_web_search: $("askUseWeb")?.checked || false,
         attachments,
@@ -402,10 +561,9 @@ async function askQuestion() {
     chatHistory.push({ role: "user", content: message });
     chatHistory.push({ role: "assistant", content: data.message || "", action: data.action, result });
     chatHistory = chatHistory.slice(-12);
-    out.textContent = result.short_answer || data.message || "";
+    out.textContent = result.answer || data.message || "";
     $("answerMeta").textContent = `${actionLabel(data.action)} · ${(result.citations || []).length} 条引用 · ${(result.hits || []).length} 条命中`;
     $("answerDetailSummary").textContent = `${(result.evidence_chain?.steps || []).length} 个步骤 · ${(result.citations || []).length} 条引用 · ${(result.hits || []).length} 条命中`;
-    renderDetailAnswer(result.detail_answer || result.answer || data.message || "");
     renderEvidenceChain(result.evidence_chain || {}, data.tool_calls || []);
     renderToolCalls(data.tool_calls || [], data.action, result);
     renderCitations(result.citations || []);
@@ -414,15 +572,11 @@ async function askQuestion() {
     } else {
       renderHits($("hitOutput"), result.hits || []);
     }
+    finishLocalProcess(processId, `${actionLabel(data.action)}完成：${(result.citations || []).length} 条引用，${(result.hits || []).length} 条命中。`);
   } catch (err) {
     showError(out, err);
+    finishLocalProcess(processId, err.message || String(err), "failed");
   }
-}
-
-function renderDetailAnswer(text) {
-  const target = $("detailAnswerOutput");
-  target.className = "answer-detail-text";
-  target.textContent = text || "暂无完整回复。";
 }
 
 function renderEvidenceChain(chain, toolCalls) {
@@ -577,55 +731,90 @@ async function loadTree() {
   const list = $("treeList");
   list.innerHTML = `<div class="empty-state">正在加载文件树...</div>`;
   try {
-    const kind = $("treeKind").value;
-    const path = $("treePath").value || "";
-    const data = await api(`/api/files/tree?kind=${encodeURIComponent(kind)}&path=${encodeURIComponent(path)}`);
-    if (!(data.entries || []).length) {
-      renderEmpty(list, "当前目录没有文件。");
-      return;
-    }
+    const data = await api("/api/files/tree?kind=files");
+    if (!(data.entries || []).length) return renderEmpty(list, "当前目录没有文件。");
     list.innerHTML = "";
-    if (path) {
-      const up = document.createElement("button");
-      up.className = "tree-item tree-item-up";
-      up.innerHTML = `
-        <span class="tree-icon">↑</span>
-        <span class="tree-main">
-          <strong>上一级</strong>
-          <small>${escapeHtml(parentPath(path) || "根目录")}</small>
-        </span>
-      `;
-      up.onclick = () => {
-        $("treePath").value = parentPath(path);
-        loadTree();
-      };
-      list.appendChild(up);
-    }
-    for (const entry of data.entries || []) {
-      const btn = document.createElement("button");
-      const isFolder = entry.type === "folder";
-      btn.className = `tree-item ${isFolder ? "folder" : "file"}`;
-      btn.innerHTML = `
-        <span class="tree-icon">${isFolder ? "DIR" : "FILE"}</span>
-        <span class="tree-main">
-          <strong>${escapeHtml(baseName(entry.path))}</strong>
-          <small>${escapeHtml(entry.path)}</small>
-        </span>
-        <span class="tree-meta">${escapeHtml(isFolder ? "目录" : formatBytes(entry.size, entry.suffix))}</span>
-      `;
-      btn.onclick = () => {
-        if (isFolder) {
-          $("treePath").value = entry.path;
-          loadTree();
-          return;
-        }
-        loadNode(kind, entry.path);
-      };
-      list.appendChild(btn);
-    }
+    renderTreeRows(list, data.entries || [], 0);
   } catch (err) {
     list.innerHTML = `<div class="error-text">${escapeHtml(err.message || err)}</div>`;
   }
+}
+
+async function loadTreeChildren(path, container, depth) {
+  container.innerHTML = `<div class="tree-loading" style="--tree-depth:${depth}">正在读取...</div>`;
+  try {
+    const data = await api(`/api/files/tree?kind=files&path=${encodeURIComponent(path)}`);
+    container.innerHTML = "";
+    if (!(data.entries || []).length) {
+      container.innerHTML = `<div class="tree-loading" style="--tree-depth:${depth}">空目录</div>`;
+      return;
+    }
+    renderTreeRows(container, data.entries || [], depth);
+  } catch (err) {
+    container.innerHTML = `<div class="tree-loading error-text" style="--tree-depth:${depth}">${escapeHtml(err.message || err)}</div>`;
+  }
+}
+
+function renderTreeRows(container, entries, depth) {
+  for (const entry of entries) {
+    const isFolder = entry.type === "folder";
+    const row = document.createElement("div");
+    row.className = `tree-row ${isFolder ? "folder" : "file"}`;
+    row.style.setProperty("--tree-depth", depth);
+
+    const btn = document.createElement("button");
+    btn.className = "tree-item";
+    btn.type = "button";
+    const status = treeNormalizationState(entry);
+    btn.innerHTML = `
+      <span class="tree-caret">${isFolder ? (treeExpanded.has(entry.path) ? "⌄" : "›") : ""}</span>
+      <span class="tree-icon">${fileGlyph(entry, isFolder)}</span>
+      <span class="tree-name">${escapeHtml(entry.name || baseName(entry.path))}</span>
+      ${isFolder ? "" : `<span class="tree-status ${escapeHtml(status.status)}" title="${escapeHtml(status.label)}" aria-label="${escapeHtml(status.label)}"></span>`}
+      <span class="tree-meta">${isFolder ? "" : escapeHtml(formatBytes(entry.size, entry.suffix))}</span>
+    `;
+    row.appendChild(btn);
+
+    const children = document.createElement("div");
+    children.className = "tree-children";
+    row.appendChild(children);
+
+    btn.onclick = () => {
+      if (!isFolder) {
+        loadNode(entry.path);
+        return;
+      }
+      const expanded = treeExpanded.has(entry.path);
+      if (expanded) {
+        treeExpanded.delete(entry.path);
+        children.innerHTML = "";
+        btn.querySelector(".tree-caret").textContent = "›";
+        return;
+      }
+      treeExpanded.add(entry.path);
+      btn.querySelector(".tree-caret").textContent = "⌄";
+      loadTreeChildren(entry.path, children, depth + 1);
+    };
+    container.appendChild(row);
+
+    if (isFolder && treeExpanded.has(entry.path)) {
+      loadTreeChildren(entry.path, children, depth + 1);
+    }
+  }
+}
+
+function treeNormalizationState(entry) {
+  const raw = String(entry.normalization_status || "missing");
+  if (isSyncJobActive() && raw === "missing") {
+    return { status: "normalizing", label: "正在归一化" };
+  }
+  if (raw === "normalized") return { status: "normalized", label: "已归一化" };
+  if (raw === "failed") return { status: "failed", label: entry.normalization_error ? `归一化出现问题：${entry.normalization_error}` : "归一化出现问题" };
+  return { status: "missing", label: "未归一化" };
+}
+
+function isSyncJobActive() {
+  return latestJobs.some(job => job.type === "sync" && isActiveJob(job));
 }
 
 function baseName(path) {
@@ -651,22 +840,73 @@ function formatBytes(size, suffix = "") {
   return `${value >= 10 || unit === 0 ? Math.round(value) : value.toFixed(1)} ${units[unit]}${suffix ? ` · ${suffix}` : ""}`;
 }
 
-async function loadNode(kind, path) {
+function fileGlyph(entry, isFolder) {
+  if (isFolder) return "DIR";
+  const suffix = String(entry.suffix || "").toLowerCase();
+  if ([".py", ".js", ".ts", ".tsx", ".jsx", ".css", ".html", ".json"].includes(suffix)) return "{}";
+  if ([".md", ".txt", ".rst"].includes(suffix)) return "TXT";
+  if ([".png", ".jpg", ".jpeg", ".webp", ".gif"].includes(suffix)) return "IMG";
+  if ([".mp4", ".mov", ".avi", ".mkv"].includes(suffix)) return "VID";
+  if ([".xlsx", ".xls", ".csv", ".tsv"].includes(suffix)) return "TAB";
+  return "FILE";
+}
+
+function renderNodeOverview(data) {
+  const overview = data.overview || {};
+  const tags = overview.tags || [];
+  $("nodeOverview").innerHTML = `
+    <div class="node-summary-card">
+      <div>
+        <span class="eyebrow">文件概览</span>
+        <p>${escapeHtml(overview.summary || "这个文件还没有生成概览。可以先执行同步或 LLM 归一化。")}</p>
+      </div>
+      <div class="node-facts">
+        <span>${escapeHtml(overview.file_type || "unknown")}</span>
+        <span>${escapeHtml(overview.status || "unknown")}</span>
+        <span>${Number(overview.chunk_count || 0)} chunks</span>
+        <span>${Number(overview.symbol_count || 0)} symbols</span>
+      </div>
+      <div class="chip-row">${renderChips(tags, "gray") || '<span class="chip gray">无标签</span>'}</div>
+    </div>
+  `;
+}
+
+async function loadNode(path) {
   currentNode = null;
   $("nodeEditor").value = "";
+  $("nodeSourceEditor").value = "";
   $("saveNode").disabled = true;
+  $("deleteNode").disabled = true;
   $("nodeDetailTitle").textContent = baseName(path);
+  $("nodeOverview").innerHTML = "";
+  $("nodeAttributes").textContent = "";
   openNodeDetail();
   try {
-    const data = await api(`/api/files/node?kind=${encodeURIComponent(kind)}&path=${encodeURIComponent(path)}&max_chars=200000`);
+    const data = await api(`/api/files/merged-node?path=${encodeURIComponent(path)}&max_chars=200000`);
     currentNode = data;
-    const meta = { ...data };
-    delete meta.content;
+    renderNodeOverview(data);
+    const meta = {
+      path: data.path,
+      absolute_path: data.absolute_path,
+      type: data.type,
+      source: withoutContent(data.source_node),
+      manifest: data.manifest,
+      normalized: withoutContent(data.normalized_node),
+      attributes_file: withoutContent(data.attributes_node),
+      manifest_file: withoutContent(data.manifest_node),
+    };
     showJson($("nodeMeta"), meta);
-    $("nodeEditor").value = data.content || "";
+    showJson($("nodeAttributes"), data.attributes || { status: "missing", message: "尚未生成 attributes JSON。" });
+    const normalizedNode = data.normalized_node || {};
+    const sourceNode = data.source_node || {};
+    $("nodeEditor").value = normalizedNode.content || "";
+    $("nodeSourceEditor").value = sourceNode.content || "";
     $("nodeEditor").readOnly = !data.editable;
     $("saveNode").disabled = !data.editable;
-    $("nodeEditHint").textContent = data.editable ? "当前镜像文件可编辑" : "当前节点只读";
+    $("deleteNode").disabled = data.type !== "file";
+    $("nodeEditHint").textContent = data.editable
+      ? `当前可编辑镜像：${data.editable_path}`
+      : "源文件只读；该节点暂无可编辑镜像文本";
   } catch (err) {
     showError($("nodeMeta"), err);
   }
@@ -677,13 +917,38 @@ async function saveCurrentNode() {
   try {
     const data = await api("/api/files/node", {
       method: "PUT",
-      body: JSON.stringify({ kind: currentNode.kind, path: currentNode.path, content: $("nodeEditor").value })
+      body: JSON.stringify({ kind: currentNode.editable_kind, path: currentNode.editable_path, content: $("nodeEditor").value })
     });
     showJson($("nodeMeta"), data);
-    await loadNode(currentNode.kind, currentNode.path);
+    await loadNode(currentNode.path);
   } catch (err) {
     showError($("nodeMeta"), err);
   }
+}
+
+async function deleteCurrentNode() {
+  if (!currentNode || currentNode.type !== "file") return;
+  const ok = window.confirm(`确认删除这个文件吗？\n\n${currentNode.path}\n\n会同时清理对应的归一化镜像、manifest、attributes，并重建索引。`);
+  if (!ok) return;
+  const processId = startLocalProcess("index", "删除文件", `正在删除 ${currentNode.path}`);
+  try {
+    const data = await api(`/api/files/node?path=${encodeURIComponent(currentNode.path)}`, { method: "DELETE" });
+    finishLocalProcess(processId, `已删除 ${data.deleted_count || 0} 个相关文件。`);
+    closeNodeDetail();
+    await loadTree();
+    await refreshDashboard();
+  } catch (err) {
+    finishLocalProcess(processId, err.message || String(err), "failed");
+    showError($("nodeMeta"), err);
+  }
+}
+
+function withoutContent(node) {
+  if (!node) return null;
+  const copy = { ...node };
+  delete copy.content;
+  delete copy.children;
+  return copy;
 }
 
 function splitTags(value) {
@@ -879,6 +1144,14 @@ function saveTokenFrom(value) {
   refreshDashboard();
 }
 
+function toggleProcessCenter() {
+  processCenterOpen = !processCenterOpen;
+  $("processPanel").classList.toggle("open", processCenterOpen);
+  $("processPanel").setAttribute("aria-hidden", processCenterOpen ? "false" : "true");
+  $("processBubble").setAttribute("aria-expanded", processCenterOpen ? "true" : "false");
+  if (processCenterOpen) refreshProcessCenterData();
+}
+
 $("refreshDashboard").onclick = refreshDashboard;
 $("startSync").onclick = () => submitJob("sync", { llm_normalize: $("syncLlm").checked }).then(refreshDashboard);
 $("startIndex").onclick = () => submitJob("index").then(refreshDashboard);
@@ -889,6 +1162,7 @@ $("applyWorkspaceRoot").onclick = applyWorkspaceRoot;
 $("resetWorkspaceRoot").onclick = resetWorkspaceRoot;
 $("loadTree").onclick = loadTree;
 $("saveNode").onclick = saveCurrentNode;
+$("deleteNode").onclick = deleteCurrentNode;
 $("closeNodeDetail").onclick = closeNodeDetail;
 $("nodeDetailBackdrop").onclick = closeNodeDetail;
 $("refreshSettings").onclick = refreshSettings;
@@ -905,6 +1179,8 @@ $("saveTokenTop").onclick = () => saveTokenFrom($("apiTokenTop").value);
 $("loadModelConfig").onclick = loadModelConfig;
 $("saveModelConfig").onclick = saveModelConfig;
 $("loadCapabilities").onclick = loadCapabilities;
+$("processBubble").onclick = toggleProcessCenter;
+$("refreshProcessCenter").onclick = refreshProcessCenterData;
 
 document.addEventListener("keydown", event => {
   if (event.key === "Escape" && $("filesPanel").classList.contains("open")) {
@@ -919,13 +1195,18 @@ document.addEventListener("keydown", event => {
   if (event.key === "Escape" && $("settingsDrawer").classList.contains("open")) {
     closeSettingsDrawer();
   }
+  if (event.key === "Escape" && processCenterOpen) {
+    toggleProcessCenter();
+  }
 });
 
 $("apiToken").value = token;
 $("apiTokenTop").value = token;
 renderWorkspaceRootPreview();
+renderProcessCenter();
 if (!token) setConnection("warn", "需要令牌");
 refreshDashboard();
+refreshProcessCenterData();
 
 const dropZone = $("dropZone");
 for (const eventName of ["dragenter", "dragover"]) {

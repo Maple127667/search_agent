@@ -66,7 +66,6 @@
               </div>
               <div id="uploadStatus" class="upload-status"></div>
               <div class="form-row">
-                <label>证据数量 <input id="askLimit" type="number" min="1" max="50" value="8" /></label>
                 <label class="switch"><input id="askUseLlm" type="checkbox" /><span id="askUseLlmLabel">使用 LLM 分流与回答</span></label>
                 <label class="switch"><input id="askUseWeb" type="checkbox" /><span id="askUseWebLabel">启用 WebSearch 工具</span></label>
               </div>
@@ -82,14 +81,10 @@
           </div>
           <details id="answerDetailPanel" class="answer-detail-panel">
             <summary>
-              <span>详细回复与证据链</span>
+              <span>证据链与工具调用</span>
               <strong id="answerDetailSummary">等待回答</strong>
             </summary>
             <div class="detail-stack">
-              <article class="panel">
-                <div class="panel-title"><h3>完整回复</h3><span>Detail answer</span></div>
-                <div id="detailAnswerOutput" class="answer-detail-text muted">暂无完整回复。</div>
-              </article>
               <article class="panel">
                 <div class="panel-title"><h3>证据链</h3><span>Evidence chain</span></div>
                 <div id="evidenceChainOutput" class="evidence-chain"></div>
@@ -126,14 +121,16 @@
           </header>
 
           <article class="panel files-tree-panel">
-            <div class="panel-title"><h3>文件树</h3><span>点击文件查看详情，点击目录进入下级</span></div>
-            <div class="action-bar">
-              <select id="treeKind">
-                <option value="files">data/files 文件树</option>
-                <option value="normalized">镜像库</option>
-              </select>
-              <input id="treePath" placeholder="子目录路径，可空" />
-              <button id="loadTree" class="button">加载文件树</button>
+            <div class="panel-title"><h3>文件树</h3><span>源文件、镜像与属性合并在同一个节点里</span></div>
+            <div class="tree-toolbar">
+              <span id="treeRootLabel">SEARCH_AGENT</span>
+              <span class="tree-legend" aria-label="文件归一化状态图例">
+                <i class="tree-status normalized"></i>已归一化
+                <i class="tree-status normalizing"></i>进行中
+                <i class="tree-status missing"></i>未归一化
+                <i class="tree-status failed"></i>异常
+              </span>
+              <button id="loadTree" class="button secondary">刷新</button>
             </div>
             <aside id="treeList" class="file-list"></aside>
           </article>
@@ -163,11 +160,31 @@
             </div>
             <button id="closeNodeDetail" class="icon-button" type="button" aria-label="关闭节点详情">×</button>
           </header>
-          <pre id="nodeMeta" class="json-panel compact"></pre>
-          <textarea id="nodeEditor" spellcheck="false" placeholder="选择镜像库中的 .md / .json / .txt 文件后可编辑"></textarea>
+          <div id="nodeOverview" class="node-overview"></div>
+          <div class="node-detail-grid">
+            <section>
+              <h3>文件属性</h3>
+              <pre id="nodeMeta" class="json-panel compact"></pre>
+            </section>
+            <section>
+              <h3>归一化数据</h3>
+              <textarea id="nodeEditor" spellcheck="false" placeholder="归一化 Markdown / JSON / TXT 会显示在这里"></textarea>
+            </section>
+            <section>
+              <h3>原数据</h3>
+              <textarea id="nodeSourceEditor" spellcheck="false" readonly placeholder="原始文件可读时会显示在这里"></textarea>
+            </section>
+            <section>
+              <h3>属性 JSON</h3>
+              <pre id="nodeAttributes" class="json-panel compact"></pre>
+            </section>
+          </div>
           <footer class="node-detail-footer">
-            <span id="nodeEditHint">source 只读，镜像文本可编辑</span>
-            <button id="saveNode" class="button strong" disabled>保存镜像文件</button>
+            <span id="nodeEditHint">源文件只读；可编辑的是归一化镜像文本</span>
+            <div class="node-actions">
+              <button id="deleteNode" class="button danger" disabled>删除文件</button>
+              <button id="saveNode" class="button strong" disabled>保存镜像文件</button>
+            </div>
           </footer>
         </aside>
 
@@ -290,6 +307,24 @@
           </article>
           <pre id="settingsOutput" class="json-panel compact"></pre>
         </aside>
+
+        <section id="processCenter" class="process-center" aria-label="进程中心">
+          <button id="processBubble" class="process-bubble" type="button" aria-expanded="false">
+            <span class="process-dot"></span>
+            <strong id="processBubbleTitle">进程中心</strong>
+            <small id="processBubbleMeta">空闲</small>
+          </button>
+          <aside id="processPanel" class="process-panel" aria-hidden="true">
+            <header>
+              <div>
+                <span class="eyebrow">进程中心</span>
+                <h2>当前任务</h2>
+              </div>
+              <button id="refreshProcessCenter" class="button secondary" type="button">刷新</button>
+            </header>
+            <div id="processList" class="process-list"></div>
+          </aside>
+        </section>
       </main>
     </div>
   </div>

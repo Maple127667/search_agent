@@ -121,6 +121,31 @@ class FakeStoragePlannerClient:
         return "{}"
 
 
+class StrategicRetrievalClient:
+    def __init__(self) -> None:
+        self.messages = []
+
+    def chat(self, messages, *, max_tokens=1024, temperature=0.2):
+        self.messages.append(messages)
+        system = messages[0]["content"]
+        if "分析用户问题要怎样检索文件库" in system:
+            return json.dumps(
+                {
+                    "intent": "summary",
+                    "subject": "周报",
+                    "unit": "篇",
+                    "needs_inventory": False,
+                    "coverage_mode": "cross_file",
+                    "evidence_goal": "覆盖每份候选周报后再综合回答。",
+                    "stop_when": "候选周报 source 都至少有一条结构化或正文证据。",
+                },
+                ensure_ascii=False,
+            )
+        if "为文件知识库问答生成" in system:
+            return json.dumps({"queries": ["总结所有周报", "周报", "weekly report"]}, ensure_ascii=False)
+        return "三篇周报分别涉及播放器架构、稳定性检索链路、视频动作/模型工作。已按每份周报综合。"
+
+
 def test_sync_normalizes_text_code_image_video_and_spreadsheet(tmp_path: Path, monkeypatch) -> None:
     source = tmp_path / "source"
     normalized = tmp_path / "normalized"
@@ -1814,6 +1839,48 @@ def test_count_question_counts_week_markers_inside_report_file(tmp_path: Path) -
     assert [item["label"] for item in aggregate["items"]] == ["2026-W01", "2026-W02", "第3周"]
     assert "3 周" in result.message
     assert "`weekly_report.md`" in result.message
+
+
+def test_cross_file_summary_uses_dynamic_coverage_not_fixed_evidence_count(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    (source / "周报_2026-04-17.md").write_text(
+        "# 周报 2026-04-17\n\n完成播放器架构、素材导入和基础状态管理。\n",
+        encoding="utf-8",
+    )
+    (source / "周报_2026-04-24.md").write_text(
+        "# 周报 2026-04-24\n\n修复稳定性问题，整理检索链路和错误日志。\n",
+        encoding="utf-8",
+    )
+    (source / "周报_2026-05-31.md").write_text(
+        "# 周报 2026-05-31\n\n"
+        + "\n".join(
+            [
+                "推进 Video2Motion、GMR 模型、动作数据归一化和 Web 控制台联调。"
+                for _ in range(12)
+            ]
+        ),
+        encoding="utf-8",
+    )
+    sync_tree(source, normalized)
+
+    client = StrategicRetrievalClient()
+    result = chat(normalized, "目前所有周报的综合大概是干了些什么", source_root=source, answer_client=client, limit=2)
+
+    coverage_checks = [item for item in result.tool_calls if item["name"] == "coverage_check"]
+    assert coverage_checks
+    assert coverage_checks[-1]["result"]["needs_cross_file_coverage"] is True
+    assert coverage_checks[-1]["result"]["sufficient"] is True
+    cited_sources = {citation["source_path"] for citation in result.result["citations"]}
+    assert {
+        "周报_2026-04-17.md",
+        "周报_2026-04-24.md",
+        "周报_2026-05-31.md",
+    }.issubset(cited_sources)
+    ranking = next(item for item in result.tool_calls if item["name"] == "rank_evidence")["result"]
+    assert ranking["policy_mode"] == "cross_file_coverage"
+    assert ranking["selected_limit"] > 2
 
 
 def test_file_inventory_question_lists_python_files(tmp_path: Path) -> None:

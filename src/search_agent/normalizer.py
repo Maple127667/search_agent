@@ -672,23 +672,7 @@ def _notebook_outputs_text(value: Any) -> str:
 
 
 def _read_text_with_metadata(source_file: Path) -> TextReadResult:
-    raw = source_file.read_bytes()
-    sample = raw[:4096]
-    if sample.startswith(b"\xff\xfe"):
-        encoding = "utf-16le"
-    elif sample.startswith(b"\xfe\xff"):
-        encoding = "utf-16be"
-    elif sample.startswith(b"\xef\xbb\xbf"):
-        encoding = "utf-8-sig"
-    elif _looks_like_utf16le(sample):
-        encoding = "utf-16le"
-    elif _looks_like_utf16be(sample):
-        encoding = "utf-16be"
-    else:
-        encoding = "utf-8"
-    text = raw.decode(encoding, errors="replace")
-    line_endings = _detect_line_endings(text[:4096])
-    return TextReadResult(text=text.replace("\r\n", "\n"), encoding=encoding, line_endings=line_endings)
+    return _decode_text_bytes(source_file.read_bytes())
 
 
 def _detect_line_endings(text: str) -> str:
@@ -3620,7 +3604,15 @@ def _decode_text_bytes(raw: bytes) -> TextReadResult:
         encoding = "utf-16be"
     else:
         encoding = "utf-8"
-    text = raw.decode(encoding, errors="replace")
+    try:
+        text = raw.decode(encoding, errors="strict")
+    except UnicodeDecodeError:
+        try:
+            encoding = "gb18030"
+            text = raw.decode(encoding, errors="strict")
+        except UnicodeDecodeError:
+            encoding = "utf-8"
+            text = raw.decode(encoding, errors="replace")
     return TextReadResult(text=text.replace("\r\n", "\n"), encoding=encoding, line_endings=_detect_line_endings(text[:4096]))
 
 

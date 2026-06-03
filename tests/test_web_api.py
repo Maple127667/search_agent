@@ -194,6 +194,8 @@ def test_web_file_tree_node_edit_and_path_safety(tmp_path: Path) -> None:
     source.mkdir()
     (source / "note.txt").write_text("original source", encoding="utf-8")
     sync_tree(source, normalized)
+    (source / "note.txt.manifest.json").write_text("{}", encoding="utf-8")
+    (source / "note.txt.md").write_text("# generated mirror sidecar\n", encoding="utf-8")
     client = TestClient(create_app(source_root=source, normalized_root=normalized))
 
     tree = client.get("/api/files/tree?kind=source").json()
@@ -201,14 +203,28 @@ def test_web_file_tree_node_edit_and_path_safety(tmp_path: Path) -> None:
     source_node = client.get("/api/files/node?kind=source&path=note.txt").json()
     files_node = client.get("/api/files/node?kind=files&path=note.txt").json()
     normalized_node = client.get("/api/files/node?kind=normalized&path=note.txt.md").json()
+    merged_node = client.get("/api/files/merged-node?path=note.txt").json()
 
     assert tree["entries"][0]["path"] == "note.txt"
     assert files_tree["entries"][0]["path"] == "note.txt"
+    assert [entry["path"] for entry in tree["entries"]] == ["note.txt"]
+    assert [entry["path"] for entry in files_tree["entries"]] == ["note.txt"]
+    assert files_tree["entries"][0]["normalization_status"] == "normalized"
+    assert files_tree["entries"][0]["normalization_label"] == "已归一化"
+    assert files_tree["entries"][0]["normalized_path"] == "note.txt.md"
     assert source_node["readable"] is True
     assert files_node["readable"] is True
     assert source_node["editable"] is False
     assert files_node["editable"] is False
     assert normalized_node["editable"] is True
+    assert merged_node["path"] == "note.txt"
+    assert merged_node["source_node"]["content"] == "original source"
+    assert merged_node["manifest"]["source_path"] == "note.txt"
+    assert merged_node["normalized_node"]["path"] == "note.txt.md"
+    assert merged_node["normalized_node"]["editable"] is True
+    assert merged_node["attributes"]["source_path"] == "note.txt"
+    assert merged_node["editable_kind"] == "normalized"
+    assert merged_node["editable_path"] == "note.txt.md"
 
     rejected = client.put(
         "/api/files/node",
@@ -225,6 +241,24 @@ def test_web_file_tree_node_edit_and_path_safety(tmp_path: Path) -> None:
 
     escape = client.get("/api/files/node?kind=normalized&path=../outside.txt")
     assert escape.status_code == 400
+
+    delete_folder = client.delete("/api/files/node?path=.")
+    assert delete_folder.status_code == 400
+
+    deleted = client.delete("/api/files/node?path=note.txt")
+    assert deleted.status_code == 200
+    deleted_data = deleted.json()
+    assert deleted_data["path"] == "note.txt"
+    assert deleted_data["deleted_count"] >= 4
+    assert not (source / "note.txt").exists()
+    assert not (source / "note.txt.manifest.json").exists()
+    assert not (source / "note.txt.md").exists()
+    assert not (normalized / "note.txt.md").exists()
+    assert not (normalized / "note.txt.manifest.json").exists()
+    assert not (normalized / "attributes" / "note.txt.attributes.json").exists()
+    assert client.get("/api/inspect?path=note.txt").status_code == 404
+    search = client.post("/api/search", json={"query": "original source", "limit": 5}).json()
+    assert search["count"] == 0
 
 
 def test_web_source_tree_shows_project_dotfiles_but_hides_dot_directories(tmp_path: Path) -> None:
@@ -245,6 +279,31 @@ def test_web_source_tree_shows_project_dotfiles_but_hides_dot_directories(tmp_pa
     assert ".git" not in paths
     assert env_node["readable"] is True
     assert "DOTFILE_WEB_TOKEN" in env_node["content"]
+
+
+def test_web_file_tree_reports_normalization_statuses(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    (source / "ok.txt").write_text("ok", encoding="utf-8")
+    (source / "broken.txt").write_text("broken", encoding="utf-8")
+    (source / "raw.txt").write_text("raw", encoding="utf-8")
+    sync_tree(source, normalized)
+    manifest_path = normalized / "broken.txt.manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["status"] = "failed"
+    manifest["error"] = "test failure"
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    (normalized / "raw.txt.manifest.json").unlink()
+
+    client = TestClient(create_app(source_root=source, normalized_root=normalized))
+    tree = client.get("/api/files/tree?kind=files").json()
+    statuses = {entry["path"]: entry for entry in tree["entries"]}
+
+    assert statuses["ok.txt"]["normalization_status"] == "normalized"
+    assert statuses["broken.txt"]["normalization_status"] == "failed"
+    assert statuses["broken.txt"]["normalization_error"] == "test failure"
+    assert statuses["raw.txt"]["normalization_status"] == "missing"
 
 
 def test_web_jobs_run_sync_and_index(tmp_path: Path) -> None:
@@ -375,6 +434,36 @@ def test_web_invalid_llm_key_degrades_to_json_warning(tmp_path: Path) -> None:
     assert data["llm_warnings"]
     assert any(item["name"] == "llm_config_warning" for item in data["tool_calls"])
     assert "local-dev-token" in data["message"]
+
+
+def test_web_trace_logs_capture_chat_and_search_for_agent_debugging(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    (source / "imu.md").write_text("IMU 校准流程和安装方向检查。", encoding="utf-8")
+    sync_tree(source, normalized)
+    client = TestClient(create_app(source_root=source, normalized_root=normalized, api_token="secret"))
+
+    chat_response = client.post("/api/chat", headers=_auth(), json={"message": "IMU 怎么校准？", "limit": 5})
+    search_response = client.post("/api/search", headers=_auth(), json={"query": "IMU 校准", "limit": 5})
+    traces = client.get("/api/logs/traces?limit=5", headers=_auth()).json()
+
+    assert chat_response.status_code == 200
+    assert search_response.status_code == 200
+    assert traces["count"] >= 2
+    assert traces["path"].endswith("_agent_workspace\\logs\\chat_traces.jsonl") or traces["path"].endswith("_agent_workspace/logs/chat_traces.jsonl")
+    kinds = [item["kind"] for item in traces["items"]]
+    assert "chat" in kinds
+    assert "search" in kinds
+    chat_trace = next(item for item in traces["items"] if item["kind"] == "chat")
+    search_trace = next(item for item in traces["items"] if item["kind"] == "search")
+    assert chat_trace["request"]["message"] == "IMU 怎么校准？"
+    assert chat_trace["summary"]["tool_sequence"]
+    assert chat_trace["response"]["tool_calls"]
+    assert chat_trace["summary"]["hit_count"] >= 1
+    assert search_trace["request"]["query"] == "IMU 校准"
+    assert search_trace["response"]["hits"][0]["source_path"] == "imu.md"
+    assert (normalized / "_agent_workspace" / "logs" / "chat_traces.jsonl").exists()
 
 
 def test_web_memory_and_agent_files_are_saved_and_searchable(tmp_path: Path) -> None:
@@ -545,8 +634,9 @@ def test_web_chat_single_entry_routes_tools(tmp_path: Path) -> None:
     assert [item["name"] for item in hello["tool_calls"]] == ["select_entry", "compose_message"]
     assert hello["tool_calls"][0]["result"]["entry"] == "native_chat"
     assert hello["result"]["citations"] == []
-    assert hello["result"]["short_answer"]
-    assert hello["result"]["detail_answer"] == hello["result"]["answer"]
+    assert hello["result"]["answer"]
+    assert "short_answer" not in hello["result"]
+    assert "detail_answer" not in hello["result"]
 
     secret = client.post(
         "/api/chat",
@@ -602,8 +692,9 @@ def test_web_chat_single_entry_routes_tools(tmp_path: Path) -> None:
     answer = client.post("/api/chat", headers=_auth(), json={"message": "IMU 怎么校准？", "limit": 5}).json()
     assert answer["action"] == "answer"
     assert any(item["source_path"] == "imu.md" for item in answer["result"]["citations"])
-    assert answer["result"]["short_answer"]
-    assert answer["result"]["detail_answer"] == answer["result"]["answer"]
+    assert answer["result"]["answer"]
+    assert "short_answer" not in answer["result"]
+    assert "detail_answer" not in answer["result"]
     assert "steps" in answer["result"]["evidence_chain"]
 
 
@@ -769,11 +860,87 @@ def test_web_uploads_are_stored_in_agent_inbox_and_indexed(tmp_path: Path) -> No
     data = uploaded.json()
     assert data["stored_path"].startswith("_agent_workspace/uploads/originals/")
     assert data["source_path"].startswith("_agent_workspace/uploads/originals/")
+    assert data["stored_path"].endswith("/接线说明.txt")
+    assert data["source_path"].endswith("/接线说明.txt")
     assert (source / data["stored_path"]).exists()
     assert (normalized / f"{data['source_path']}.md").exists()
     assert not (source / "接线说明.txt").exists()
 
     search = client.post("/api/search", headers=_auth(), json={"query": "红线 VIN", "limit": 5}).json()
+    assert search["count"] >= 1
+    assert search["hits"][0]["source_path"] == data["source_path"]
+
+
+def test_web_upload_preserves_original_filename_and_dedupes_conflicts(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    client = TestClient(create_app(source_root=source, normalized_root=normalized, api_token="secret"))
+
+    first = client.post(
+        "/api/uploads",
+        headers=_auth(),
+        json={
+            "filename": "周报_2026-04-17.md",
+            "content_base64": base64.b64encode("第一版周报".encode("utf-8")).decode("ascii"),
+            "storage_directory": "周报资料",
+        },
+    ).json()
+    duplicate = client.post(
+        "/api/uploads",
+        headers=_auth(),
+        json={
+            "filename": "周报_2026-04-17.md",
+            "content_base64": base64.b64encode("第一版周报".encode("utf-8")).decode("ascii"),
+            "storage_directory": "周报资料",
+        },
+    ).json()
+    conflict = client.post(
+        "/api/uploads",
+        headers=_auth(),
+        json={
+            "filename": "周报_2026-04-17.md",
+            "content_base64": base64.b64encode("第二版周报".encode("utf-8")).decode("ascii"),
+            "storage_directory": "周报资料",
+        },
+    ).json()
+
+    assert first["stored_path"].endswith("/周报资料/周报_2026-04-17.md")
+    assert first["stored_path"] == duplicate["stored_path"]
+    assert conflict["stored_path"].startswith("_agent_workspace/uploads/originals/周报资料/周报_2026-04-17_")
+    assert conflict["stored_path"].endswith(".md")
+
+
+def test_web_uploads_preserve_gb18030_chinese_text(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    client = TestClient(create_app(source_root=source, normalized_root=normalized, api_token="secret"))
+
+    text = "中文上传验收：红线接 VIN，黑线接 GND，备注是周报资料。"
+    response = client.post(
+        "/api/uploads",
+        headers=_auth(),
+        json={
+            "filename": "中文说明_gbk.txt",
+            "content_base64": base64.b64encode(text.encode("gb18030")).decode("ascii"),
+            "tags": ["中文", "编码"],
+        },
+    )
+
+    assert response.status_code == 200
+    data = response.json()
+    inspected = client.get(f"/api/inspect?path={data['source_path']}", headers=_auth()).json()
+    attrs = inspected["attributes"]
+    assert "encoding:gb18030" in attrs["tags"]
+    assert any("中文上传验收" in chunk["text"] for chunk in attrs["chunks"])
+
+    merged = client.get(f"/api/files/merged-node?path={data['source_path']}", headers=_auth()).json()
+    assert "中文上传验收" in merged["source_node"]["content"]
+    assert merged["source_node"]["encoding"] == "gb18030"
+    assert "中文上传验收" in merged["normalized_node"]["content"]
+
+    search = client.post("/api/search", headers=_auth(), json={"query": "中文上传验收 黑线 GND", "limit": 5}).json()
     assert search["count"] >= 1
     assert search["hits"][0]["source_path"] == data["source_path"]
 

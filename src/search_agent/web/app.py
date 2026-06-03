@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sqlite3
+import time
 from threading import RLock
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
@@ -345,16 +346,27 @@ def create_app(
     @app.post("/api/ask", dependencies=[Depends(require_token)])
     def ask_endpoint(payload: AskRequest) -> dict:
         _source, normalized = current_roots()
+        started = time.perf_counter()
         client = _answer_client(env) if payload.use_llm else None
         result = ask(normalized, payload.question, client=client, limit=payload.limit)
-        return result.to_dict()
+        data = result.to_dict()
+        write_trace_log(
+            normalized,
+            kind="ask",
+            request={"question": payload.question, "limit": payload.limit, "use_llm": payload.use_llm},
+            response=data,
+            elapsed_ms=_elapsed_ms(started),
+        )
+        return data
 
     @app.post("/api/chat", dependencies=[Depends(require_token)])
     def chat_endpoint(payload: ChatRequest) -> dict:
+        started = time.perf_counter()
         router_client, router_error = _optional_client(_planner_client, env) if payload.use_llm else (None, None)
         answer_client, answer_error = _optional_client(_answer_client, env) if payload.use_llm else (None, None)
         web_search_client, web_search_error = _optional_client(_web_search_client, env) if payload.use_web_search else (None, None)
         source, normalized = current_roots()
+        uploaded: list[dict] = []
         try:
             message = payload.message.strip()
             request_context = _merge_context_items(
@@ -383,6 +395,14 @@ def create_app(
                 limit=payload.limit,
             )
         except ValueError as exc:
+            write_trace_log(
+                normalized,
+                kind="chat",
+                request=_chat_trace_request(payload),
+                response={},
+                elapsed_ms=_elapsed_ms(started),
+                error=str(exc),
+            )
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         data = result.to_dict()
         if uploaded:
@@ -423,11 +443,19 @@ def create_app(
                 ]
             )
             data["context"] = {"count": len(updated_context), "items": updated_context[-8:], "limit": 8}
+        write_trace_log(
+            normalized,
+            kind="chat",
+            request={**_chat_trace_request(payload), "attachments": uploaded},
+            response=data,
+            elapsed_ms=_elapsed_ms(started),
+        )
         return data
 
     @app.post("/api/search", dependencies=[Depends(require_token)])
     def search_endpoint(payload: SearchRequest) -> dict:
         _source, normalized = current_roots()
+        started = time.perf_counter()
         hits = retrieve(normalized, payload.query, limit=max(payload.limit * 3, payload.limit))
         filtered = []
         for hit in hits:
@@ -438,7 +466,21 @@ def create_app(
             filtered.append(asdict(hit))
             if len(filtered) >= payload.limit:
                 break
-        return {"hits": filtered, "count": len(filtered)}
+        data = {"hits": filtered, "count": len(filtered)}
+        write_trace_log(
+            normalized,
+            kind="search",
+            request=payload.model_dump(),
+            response=data,
+            elapsed_ms=_elapsed_ms(started),
+        )
+        return data
+
+    @app.get("/api/logs/traces", dependencies=[Depends(require_token)])
+    def recent_traces(limit: int = Query(default=20, ge=1, le=200)) -> dict:
+        _source, normalized = current_roots()
+        traces = read_trace_logs(normalized, limit=limit)
+        return {"items": traces, "count": len(traces), "path": str(trace_log_path(normalized))}
 
     @app.get("/api/memory", dependencies=[Depends(require_token)])
     def memory_list(limit: int = Query(default=100, ge=1, le=500)) -> dict:
@@ -529,7 +571,8 @@ def create_app(
         if not base.exists():
             raise HTTPException(status_code=404, detail="Path not found")
         excluded = [normalized] if kind == "source" else []
-        return list_tree(root, base, kind=kind, excluded_roots=excluded)
+        statuses = _normalization_statuses(normalized) if kind in {"source", "files"} else None
+        return list_tree(root, base, kind=kind, excluded_roots=excluded, normalization_statuses=statuses)
 
     @app.get("/api/files/node", dependencies=[Depends(require_token)])
     def file_node(kind: EditableKind, path: str, max_chars: int = Query(default=80_000, ge=100, le=500_000)) -> dict:
@@ -542,6 +585,16 @@ def create_app(
             raise HTTPException(status_code=404, detail="Path not found")
         excluded = [normalized] if kind == "source" else []
         return read_node(root, target, kind=kind, max_chars=max_chars, excluded_roots=excluded)
+
+    @app.get("/api/files/merged-node", dependencies=[Depends(require_token)])
+    def merged_file_node(path: str, max_chars: int = Query(default=80_000, ge=100, le=500_000)) -> dict:
+        source, normalized = current_roots()
+        target = _safe_child(source, path)
+        if target is None:
+            raise HTTPException(status_code=400, detail="Path escapes locked root")
+        if not target.exists():
+            raise HTTPException(status_code=404, detail="Path not found")
+        return read_merged_node(source, normalized, target, max_chars=max_chars)
 
     @app.put("/api/files/node", dependencies=[Depends(require_token)])
     def save_node(payload: SaveNodeRequest) -> dict:
@@ -562,6 +615,24 @@ def create_app(
                 raise HTTPException(status_code=400, detail="Invalid JSON content") from exc
         target.write_text(payload.content, encoding="utf-8")
         return {"path": target.relative_to(normalized).as_posix(), "bytes": len(payload.content.encode("utf-8"))}
+
+    @app.delete("/api/files/node", dependencies=[Depends(require_token)])
+    def delete_file_node(path: str = Query(min_length=1)) -> dict:
+        source, normalized = current_roots()
+        target = _safe_child(source, path)
+        if target is None:
+            raise HTTPException(status_code=400, detail="Path escapes locked root")
+        if not target.exists():
+            raise HTTPException(status_code=404, detail="Path not found")
+        if target.is_dir():
+            raise HTTPException(status_code=400, detail="Folder deletion is not supported")
+        try:
+            result = delete_source_file_with_mirror(source, normalized, target)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        normalized.mkdir(parents=True, exist_ok=True)
+        build_index(normalized)
+        return result
 
     @app.post("/api/jobs", dependencies=[Depends(require_token)])
     def create_job(payload: JobRequest) -> dict:
@@ -661,6 +732,7 @@ def capability_report() -> dict:
             "inspect": "/api/inspect",
             "files": ["/api/files/tree", "/api/files/node"],
             "jobs": ["/api/jobs", "/api/jobs/{job_id}", "/api/jobs/{job_id}/cancel"],
+            "logs": ["/api/logs/traces"],
             "context": ["/api/context", "/api/chat context", "/api/chat use_server_context"],
             "openapi": ["/docs", "/openapi.json"],
         },
@@ -797,7 +869,15 @@ def _is_relative_to(path: Path, root: Path) -> bool:
         return False
 
 
-def list_tree(root: Path, base: Path, *, kind: str, max_entries: int = 1000, excluded_roots: list[Path] | None = None) -> dict:
+def list_tree(
+    root: Path,
+    base: Path,
+    *,
+    kind: str,
+    max_entries: int = 1000,
+    excluded_roots: list[Path] | None = None,
+    normalization_statuses: dict[str, dict[str, Any]] | None = None,
+) -> dict:
     entries = []
     if base.is_file():
         children = [base]
@@ -807,20 +887,28 @@ def list_tree(root: Path, base: Path, *, kind: str, max_entries: int = 1000, exc
             item
             for item in base.iterdir()
             if not _is_ignored_path(root, item, excluded_roots=excluded_roots)
+            and not _is_folded_tree_sidecar(item)
         ]
         children = sorted(children, key=lambda item: (not item.is_dir(), item.name.casefold()))
     for child in children[:max_entries]:
         stat = child.stat()
-        entries.append(
-            {
-                "path": child.relative_to(root).as_posix(),
-                "name": child.name,
-                "type": "folder" if child.is_dir() else "file",
-                "size": 0 if child.is_dir() else stat.st_size,
-                "suffix": child.suffix.lower() if child.is_file() else "",
-                "mtime_ns": stat.st_mtime_ns,
-            }
-        )
+        relative_path = child.relative_to(root).as_posix()
+        entry = {
+            "path": relative_path,
+            "name": child.name,
+            "type": "folder" if child.is_dir() else "file",
+            "size": 0 if child.is_dir() else stat.st_size,
+            "suffix": child.suffix.lower() if child.is_file() else "",
+            "mtime_ns": stat.st_mtime_ns,
+        }
+        if child.is_file() and normalization_statuses is not None:
+            entry.update(
+                normalization_statuses.get(
+                    relative_path,
+                    {"normalization_status": "missing", "normalization_label": "未归一化"},
+                )
+            )
+        entries.append(entry)
     return {
         "kind": kind,
         "root": str(root),
@@ -850,6 +938,173 @@ def read_node(root: Path, target: Path, *, kind: str, max_chars: int, excluded_r
     result.update(preview)
     result["editable"] = kind == "normalized" and target.suffix.lower() in {".md", ".json", ".txt"} and preview["readable"]
     return result
+
+
+def _normalization_statuses(normalized_root: Path) -> dict[str, dict[str, Any]]:
+    statuses: dict[str, dict[str, Any]] = {}
+    if not normalized_root.exists():
+        return statuses
+    for manifest_path in sorted(normalized_root.rglob("*.manifest.json")):
+        try:
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        source_path = str(data.get("source_path") or "").replace("\\", "/").strip("/")
+        if not source_path:
+            continue
+        raw_status = str(data.get("status") or "").casefold()
+        error = data.get("error")
+        if raw_status == "active" and not error:
+            status = "normalized"
+            label = "已归一化"
+        elif raw_status in {"failed", "unsupported"} or error:
+            status = "failed"
+            label = "归一化出现问题"
+        else:
+            status = "missing"
+            label = "未归一化"
+        statuses[source_path] = {
+            "normalization_status": status,
+            "normalization_label": label,
+            "manifest_path": manifest_path.relative_to(normalized_root).as_posix(),
+            "normalized_path": str(data.get("normalized_path") or ""),
+            "attributes_path": str(data.get("attributes_path") or ""),
+            "normalization_error": str(error or ""),
+        }
+    return statuses
+
+
+def _is_folded_tree_sidecar(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    name = path.name
+    if name.endswith(".manifest.json"):
+        source_path = path.with_name(name.removesuffix(".manifest.json"))
+        return source_path.exists()
+    if name.endswith(".attributes.json"):
+        source_path = path.with_name(name.removesuffix(".attributes.json"))
+        return source_path.exists()
+    if name.endswith(".md"):
+        source_path = path.with_name(name.removesuffix(".md"))
+        manifest_path = path.with_name(f"{source_path.name}.manifest.json")
+        return source_path.exists() and manifest_path.exists()
+    return False
+
+
+def read_merged_node(source_root: Path, normalized_root: Path, target: Path, *, max_chars: int) -> dict:
+    source_node = read_node(source_root, target, kind="files", max_chars=max_chars)
+    result: dict[str, Any] = {
+        "kind": "merged",
+        "path": target.relative_to(source_root).as_posix(),
+        "absolute_path": str(target),
+        "type": source_node["type"],
+        "source_node": source_node,
+        "manifest": None,
+        "attributes": None,
+        "manifest_node": None,
+        "normalized_node": None,
+        "attributes_node": None,
+        "overview": {
+            "summary": "",
+            "tags": [],
+            "file_type": target.suffix.lower().lstrip("."),
+            "status": "not_normalized",
+            "chunk_count": 0,
+            "symbol_count": 0,
+            "segment_count": 0,
+        },
+        "editable": False,
+        "editable_kind": "",
+        "editable_path": "",
+    }
+    if target.is_dir():
+        result["overview"]["status"] = "folder"
+        return result
+
+    try:
+        inspected = inspect_path(normalized_root, result["path"])
+    except FileNotFoundError:
+        return result
+
+    manifest = inspected.get("manifest") or {}
+    attributes = inspected.get("attributes") or {}
+    result["manifest"] = manifest
+    result["attributes"] = attributes
+    result["overview"] = {
+        "summary": attributes.get("summary") or manifest.get("summary") or "",
+        "tags": attributes.get("tags") or manifest.get("tags") or [],
+        "file_type": manifest.get("file_type") or attributes.get("file_type") or result["overview"]["file_type"],
+        "status": manifest.get("status") or attributes.get("status") or "active",
+        "chunk_count": len(attributes.get("chunks") or manifest.get("chunk_ids") or []),
+        "symbol_count": len(attributes.get("symbols") or []),
+        "segment_count": len(attributes.get("segments") or []),
+        "normalized_path": manifest.get("normalized_path", ""),
+        "attributes_path": manifest.get("attributes_path", ""),
+        "manifest_path": inspected.get("manifest_path", ""),
+    }
+
+    for key, node_path in (
+        ("manifest_node", inspected.get("manifest_path", "")),
+        ("normalized_node", manifest.get("normalized_path", "")),
+        ("attributes_node", manifest.get("attributes_path", "")),
+    ):
+        if not node_path:
+            continue
+        node_target = _safe_child(normalized_root, str(node_path))
+        if node_target is None or not node_target.exists():
+            continue
+        result[key] = read_node(normalized_root, node_target, kind="normalized", max_chars=max_chars)
+
+    normalized_node = result.get("normalized_node") or {}
+    if normalized_node.get("editable"):
+        result["editable"] = True
+        result["editable_kind"] = "normalized"
+        result["editable_path"] = str(normalized_node.get("path") or "")
+    return result
+
+
+def delete_source_file_with_mirror(source_root: Path, normalized_root: Path, target: Path) -> dict:
+    if not target.is_file():
+        raise ValueError("Only files can be deleted")
+    relative_path = target.relative_to(source_root).as_posix()
+    candidates: list[Path] = [target]
+
+    for sidecar in (
+        target.with_name(f"{target.name}.manifest.json"),
+        target.with_name(f"{target.name}.attributes.json"),
+        target.with_name(f"{target.name}.md"),
+    ):
+        if sidecar.exists() and sidecar.is_file() and _is_relative_to(sidecar.resolve(), source_root.resolve()):
+            candidates.append(sidecar)
+
+    try:
+        inspected = inspect_path(normalized_root, relative_path)
+    except FileNotFoundError:
+        inspected = {}
+    manifest = inspected.get("manifest") if isinstance(inspected, dict) else {}
+    for rel in (
+        inspected.get("manifest_path") if isinstance(inspected, dict) else "",
+        manifest.get("normalized_path") if isinstance(manifest, dict) else "",
+        manifest.get("attributes_path") if isinstance(manifest, dict) else "",
+    ):
+        if not rel:
+            continue
+        candidate = _safe_child(normalized_root, str(rel))
+        if candidate is not None and candidate.exists() and candidate.is_file():
+            candidates.append(candidate)
+
+    deleted: list[str] = []
+    seen: set[Path] = set()
+    for candidate in candidates:
+        resolved = candidate.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if not candidate.exists():
+            continue
+        candidate.unlink()
+        deleted.append(str(candidate))
+    return {"path": relative_path, "deleted": deleted, "deleted_count": len(deleted)}
 
 
 def _run_sync_job(source: Path, normalized: Path, env_file: str | None, options: dict[str, Any]) -> dict:
@@ -884,6 +1139,204 @@ def _run_benchmark_job(options: dict[str, Any]) -> dict:
             "threshold": report.get("threshold"),
         }
     return report
+
+
+def trace_log_path(normalized: Path) -> Path:
+    return normalized / "_agent_workspace" / "logs" / "chat_traces.jsonl"
+
+
+def write_trace_log(
+    normalized: Path,
+    *,
+    kind: str,
+    request: dict[str, Any],
+    response: dict[str, Any],
+    elapsed_ms: int,
+    error: str | None = None,
+) -> None:
+    path = trace_log_path(normalized)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    item = {
+        "trace_id": stable_id(f"{time.time_ns()}:{kind}:{request}", prefix="trace_"),
+        "created_at": _utc_timestamp(),
+        "kind": kind,
+        "elapsed_ms": elapsed_ms,
+        "error": error or "",
+        "request": _compact_trace_value(request, max_text=1200),
+        "summary": _trace_summary(response, error=error),
+        "response": _compact_trace_response(response),
+    }
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(item, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+
+def read_trace_logs(normalized: Path, *, limit: int) -> list[dict[str, Any]]:
+    path = trace_log_path(normalized)
+    if not path.exists():
+        return []
+    lines = path.read_text(encoding="utf-8").splitlines()
+    items: list[dict[str, Any]] = []
+    for line in reversed(lines[-max(limit * 3, limit) :]):
+        if not line.strip():
+            continue
+        try:
+            items.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+        if len(items) >= limit:
+            break
+    return items
+
+
+def _trace_summary(response: dict[str, Any], *, error: str | None = None) -> dict[str, Any]:
+    result = response.get("result") if isinstance(response.get("result"), dict) else {}
+    hits = response.get("hits") or result.get("hits") or []
+    citations = response.get("citations") or result.get("citations") or []
+    tool_calls = response.get("tool_calls") or result.get("tool_calls") or []
+    query_plan = response.get("query_plan") or result.get("query_plan") or []
+    return {
+        "action": response.get("action", ""),
+        "message_preview": str(response.get("message") or response.get("answer") or result.get("answer") or "")[:500],
+        "error": error or "",
+        "hit_count": len(hits) if isinstance(hits, list) else 0,
+        "citation_count": len(citations) if isinstance(citations, list) else 0,
+        "tool_count": len(tool_calls) if isinstance(tool_calls, list) else 0,
+        "query_plan": query_plan[:20] if isinstance(query_plan, list) else [],
+        "top_hits": _compact_hits(hits, limit=8),
+        "citations": _compact_citations(citations, limit=8),
+        "tool_sequence": [
+            {
+                "round": call.get("round"),
+                "name": call.get("name"),
+                "args": _compact_trace_value(call.get("args", {}), max_text=500),
+                "result_summary": _tool_result_summary(call.get("result")),
+            }
+            for call in (tool_calls if isinstance(tool_calls, list) else [])[:30]
+            if isinstance(call, dict)
+        ],
+    }
+
+
+def _compact_trace_response(response: dict[str, Any]) -> dict[str, Any]:
+    result = response.get("result") if isinstance(response.get("result"), dict) else {}
+    hits = response.get("hits") or result.get("hits") or []
+    citations = response.get("citations") or result.get("citations") or []
+    tool_calls = response.get("tool_calls") or result.get("tool_calls") or []
+    return {
+        "action": response.get("action", ""),
+        "message": str(response.get("message") or response.get("answer") or "")[:2000],
+        "answer": str(result.get("answer") or response.get("answer") or response.get("message") or "")[:3000],
+        "query_plan": result.get("query_plan") or response.get("query_plan") or [],
+        "hits": _compact_hits(hits, limit=20),
+        "citations": _compact_citations(citations, limit=20),
+        "tool_calls": _compact_tool_calls(tool_calls, limit=40),
+        "attachments": response.get("attachments") or result.get("attachments") or [],
+        "llm_warnings": response.get("llm_warnings") or result.get("llm_warnings") or [],
+    }
+
+
+def _compact_tool_calls(tool_calls: Any, *, limit: int) -> list[dict[str, Any]]:
+    if not isinstance(tool_calls, list):
+        return []
+    compact = []
+    for call in tool_calls[:limit]:
+        if not isinstance(call, dict):
+            continue
+        compact.append(
+            {
+                "round": call.get("round"),
+                "name": call.get("name"),
+                "args": _compact_trace_value(call.get("args", {}), max_text=900),
+                "result": _compact_trace_value(call.get("result", {}), max_text=1800),
+            }
+        )
+    return compact
+
+
+def _compact_hits(hits: Any, *, limit: int) -> list[dict[str, Any]]:
+    if not isinstance(hits, list):
+        return []
+    compact = []
+    for hit in hits[:limit]:
+        if not isinstance(hit, dict):
+            continue
+        compact.append(
+            {
+                "source_path": hit.get("source_path", ""),
+                "normalized_path": hit.get("normalized_path", ""),
+                "span": hit.get("span", ""),
+                "score": hit.get("score", 0),
+                "reason": hit.get("reason", ""),
+                "evidence_type": hit.get("evidence_type", ""),
+                "summary": str(hit.get("summary") or "")[:500],
+                "text": str(hit.get("text") or "")[:900],
+                "tags": hit.get("tags", [])[:20] if isinstance(hit.get("tags"), list) else [],
+            }
+        )
+    return compact
+
+
+def _compact_citations(citations: Any, *, limit: int) -> list[dict[str, Any]]:
+    if not isinstance(citations, list):
+        return []
+    return [
+        {
+            "source_path": item.get("source_path", ""),
+            "normalized_path": item.get("normalized_path", ""),
+            "span": item.get("span", ""),
+            "evidence_type": item.get("evidence_type", ""),
+            "summary": str(item.get("summary") or "")[:500],
+        }
+        for item in citations[:limit]
+        if isinstance(item, dict)
+    ]
+
+
+def _tool_result_summary(result: Any) -> Any:
+    if not isinstance(result, dict):
+        return _compact_trace_value(result, max_text=500)
+    for key in ("count", "queries", "ranked", "evidence", "files", "items", "commands", "warnings", "error"):
+        if key in result:
+            value = result.get(key)
+            if isinstance(value, list):
+                return {key: _compact_trace_value(value[:8], max_text=900), "total": len(value)}
+            return {key: _compact_trace_value(value, max_text=900)}
+    return _compact_trace_value(result, max_text=900)
+
+
+def _compact_trace_value(value: Any, *, max_text: int) -> Any:
+    if isinstance(value, dict):
+        return {str(key): _compact_trace_value(item, max_text=max_text) for key, item in list(value.items())[:80]}
+    if isinstance(value, list):
+        return [_compact_trace_value(item, max_text=max_text) for item in value[:80]]
+    if isinstance(value, str):
+        return value if len(value) <= max_text else value[: max_text - 1] + "…"
+    return value
+
+
+def _chat_trace_request(payload: ChatRequest) -> dict[str, Any]:
+    return {
+        "message": payload.message,
+        "limit": payload.limit,
+        "use_llm": payload.use_llm,
+        "use_web_search": payload.use_web_search,
+        "storage_directory": payload.storage_directory,
+        "attachment_count": len(payload.attachments),
+        "context_count": len(payload.context),
+        "history_count": len(payload.history),
+        "use_server_context": payload.use_server_context,
+        "remember_context": payload.remember_context,
+    }
+
+
+def _elapsed_ms(started: float) -> int:
+    return int((time.perf_counter() - started) * 1000)
+
+
+def _utc_timestamp() -> str:
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).isoformat()
 
 
 def _planner_client(env_file: str | None) -> OpenAICompatibleClient:
@@ -957,10 +1410,10 @@ def save_uploaded_file(
     original_name = Path(payload.filename).name.strip()
     if not original_name:
         raise ValueError("filename cannot be empty")
-    safe_name = _safe_upload_name(original_name, content)
     category = _safe_dynamic_directory(payload.storage_directory) if payload.storage_directory else _upload_category(original_name, payload.tags)
     upload_dir = source / "_agent_workspace" / "uploads" / "originals" / category
     upload_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = _safe_upload_name(original_name, content, upload_dir)
     uploaded_path = upload_dir / safe_name
     uploaded_path.write_bytes(content)
 
@@ -1047,14 +1500,18 @@ def _append_chat_attachment_guidance(
     return chunk_id
 
 
-def _safe_upload_name(filename: str, content: bytes) -> str:
+def _safe_upload_name(filename: str, content: bytes, upload_dir: Path) -> str:
     name = Path(filename).name
     suffix = Path(name).suffix[:16]
     stem = Path(name).stem or "upload"
-    safe_stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", stem).strip("._") or "upload"
-    safe_suffix = re.sub(r"[^A-Za-z0-9.]+", "", suffix)
+    safe_stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", stem).strip(" ._") or "upload"
+    safe_suffix = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "", suffix)
+    safe_name = f"{safe_stem[:96]}{safe_suffix}"
+    candidate = upload_dir / safe_name
+    if not candidate.exists() or (candidate.is_file() and candidate.read_bytes() == content):
+        return safe_name
     digest = stable_id(f"{filename}:{len(content)}:{content[:4096].hex()}", prefix="")
-    return f"{safe_stem[:80]}_{digest[:10]}{safe_suffix.lower()}"
+    return f"{safe_stem[:86]}_{digest[:8]}{safe_suffix}"
 
 
 def _upload_category(filename: str, tags: list[str]) -> str:
@@ -1117,12 +1574,25 @@ def _read_text_preview(path: Path, *, max_chars: int) -> dict:
     binary = b"\x00" in sample
     if binary:
         return {"readable": False, "binary": True, "content": "", "truncated": len(chunk) > byte_limit}
-    text = chunk[:byte_limit].decode("utf-8", errors="replace")
+    text, encoding = _decode_preview_text(chunk[:byte_limit])
     truncated = len(chunk) > byte_limit
     if len(text) > max_chars:
         text = text[:max_chars]
         truncated = True
-    return {"readable": True, "binary": False, "content": text, "truncated": truncated}
+    return {"readable": True, "binary": False, "content": text, "encoding": encoding, "truncated": truncated}
+
+
+def _decode_preview_text(raw: bytes) -> tuple[str, str]:
+    if raw.startswith(b"\xef\xbb\xbf"):
+        candidates = ("utf-8-sig", "gb18030")
+    else:
+        candidates = ("utf-8", "gb18030")
+    for encoding in candidates:
+        try:
+            return raw.decode(encoding, errors="strict"), encoding
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace"), "utf-8"
 
 
 def _count_files(root: Path, *, excluded_roots: list[Path] | None = None) -> int:
