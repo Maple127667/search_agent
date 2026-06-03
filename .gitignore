@@ -1,4 +1,5 @@
 .env
+config.toml
 .temp/
 data/
 __pycache__/

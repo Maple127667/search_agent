@@ -18,6 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from ..chat_agent import chat as run_chat
+from ..config import ensure_config, model_patch_from_env_updates, read_config, read_runtime_env, replace_config_section, ui_config, ui_patch, update_config
 from ..indexer import INDEX_FILENAME, build_index, inspect_path
 from ..llm import OpenAICompatibleClient
 from ..models import stable_id, write_json
@@ -54,6 +55,8 @@ EditableKind = Literal["source", "files", "normalized"]
 
 class WorkspaceConfig(BaseModel):
     data_root: str | None = None
+    current_root: str | None = None
+    roots: list[str] = Field(default_factory=list)
     default_source_root: str | None = None
     files_root: str | None = None
     source_root: str
@@ -62,6 +65,7 @@ class WorkspaceConfig(BaseModel):
     workspace_id: str = "default"
     dynamic_root_enabled: bool = True
     env_file: str | None = None
+    config_file: str | None = None
     host: str = "127.0.0.1"
     port: int = 8787
     token_enabled: bool = False
@@ -131,6 +135,12 @@ class WorkspaceRootRequest(BaseModel):
     normalized_root: str | None = None
 
 
+class UiConfigUpdate(BaseModel):
+    theme: str | None = None
+    files_panel_width: int | None = Field(default=None, ge=320, le=1200)
+    process_center: dict[str, float] | None = None
+
+
 class MemoryRequest(BaseModel):
     title: str = Field(min_length=1)
     content: str = Field(min_length=1)
@@ -180,21 +190,44 @@ def create_app(
     source_root: str | Path,
     normalized_root: str | Path,
     env_file: str | Path | None = ".env",
+    config_file: str | Path | None = None,
     api_token: str | None = None,
     host: str = "127.0.0.1",
     port: int = 8787,
+    default_source_root: str | Path | None = None,
+    normalized_base_root: str | Path | None = None,
 ) -> FastAPI:
     source = Path(source_root).resolve()
     normalized = Path(normalized_root).resolve()
     _validate_workspace_roots(source, normalized)
-    default_source = source
-    normalized_base = normalized
+    default_source = Path(default_source_root).resolve() if default_source_root else source
+    normalized_base = Path(normalized_base_root).resolve() if normalized_base_root else normalized
     workspace_lock = RLock()
     context_lock = RLock()
     server_context: list[dict[str, Any]] = []
     env = str(Path(env_file).resolve()) if env_file else None
+    config = str(Path(config_file).resolve()) if config_file else None
     source.mkdir(parents=True, exist_ok=True)
+    default_source.mkdir(parents=True, exist_ok=True)
+    normalized_base.mkdir(parents=True, exist_ok=True)
     normalized.mkdir(parents=True, exist_ok=True)
+    if config is not None:
+        existing_config = read_config(config)
+        ensure_config(
+            Path(config),
+            _default_config(
+                source,
+                normalized,
+                default_source=default_source,
+                normalized_base=normalized_base,
+                env=env,
+                host=host,
+                port=port,
+                api_token=api_token,
+                existing_config=existing_config,
+            ),
+        )
+        replace_config_section(Path(config), "workspace", _compact_workspace_config(source, default_source, normalized_base, env=env, existing_config=existing_config))
     manager = JobManager()
     app = FastAPI(title="Search Agent API", version="0.1.0")
     workspace = _workspace_config(
@@ -203,6 +236,7 @@ def create_app(
         default_source=default_source,
         normalized_base=normalized_base,
         env=env,
+        config_file=config,
         host=host,
         port=port,
         api_token=api_token,
@@ -239,6 +273,7 @@ def create_app(
                 default_source=default_source,
                 normalized_base=normalized_base,
                 env=env,
+                config_file=config,
                 host=host,
                 port=port,
                 api_token=api_token,
@@ -308,10 +343,27 @@ def create_app(
 
     @app.put("/api/workspace/root", dependencies=[Depends(require_token)])
     def update_workspace_root(payload: WorkspaceRootRequest) -> dict:
+        nonlocal workspace
         try:
             updated = switch_workspace_root(payload.source_root, payload.normalized_root)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if config is not None:
+            replace_config_section(Path(config), "workspace", _compact_workspace_config(source, default_source, normalized_base, env=env, existing_config=read_config(config)))
+            with workspace_lock:
+                workspace = _workspace_config(
+                    source,
+                    normalized,
+                    default_source=default_source,
+                    normalized_base=normalized_base,
+                    env=env,
+                    config_file=config,
+                    host=host,
+                    port=port,
+                    api_token=api_token,
+                )
+                app.state.workspace = workspace
+                updated = workspace
         return _model_to_dict(updated)
 
     @app.get("/api/stats", dependencies=[Depends(require_token)])
@@ -327,14 +379,14 @@ def create_app(
 
     @app.get("/api/config/model", dependencies=[Depends(require_token)])
     def get_model_config() -> dict:
-        if env is None:
-            raise HTTPException(status_code=400, detail="env_file is not configured")
-        return read_model_config(Path(env))
+        if env is None and config is None:
+            raise HTTPException(status_code=400, detail="env_file or config_file is not configured")
+        return read_model_config(Path(env) if env else None, Path(config) if config else None)
 
     @app.put("/api/config/model", dependencies=[Depends(require_token)])
     def update_model_config(payload: ModelConfigUpdate) -> dict:
-        if env is None:
-            raise HTTPException(status_code=400, detail="env_file is not configured")
+        if env is None and config is None:
+            raise HTTPException(status_code=400, detail="env_file or config_file is not configured")
         updates = {
             "DEEPSEEK_API_KEY": payload.deepseek_api_key,
             "DEEPSEEK_BASE_URL": payload.deepseek_base_url,
@@ -348,14 +400,37 @@ def create_app(
             "WEB_SEARCH_PROVIDER": payload.web_search_provider,
             "WEB_SEARCH_TIMEOUT_SECONDS": payload.web_search_timeout_seconds,
         }
-        write_env_updates(Path(env), updates)
-        return read_model_config(Path(env))
+        if config is not None:
+            update_config(Path(config), model_patch_from_env_updates(updates))
+        else:
+            write_env_updates(Path(env), updates)
+        return read_model_config(Path(env) if env else None, Path(config) if config else None)
+
+    @app.get("/api/config/ui", dependencies=[Depends(require_token)])
+    def get_ui_config() -> dict:
+        data = read_config(config) if config else {}
+        return {
+            "config_file": config,
+            "persistent": config is not None,
+            "ui": ui_config(data),
+        }
+
+    @app.put("/api/config/ui", dependencies=[Depends(require_token)])
+    def update_ui_config(payload: UiConfigUpdate) -> dict:
+        if config is None:
+            raise HTTPException(status_code=400, detail="config_file is not configured")
+        data = update_config(Path(config), ui_patch(_model_to_dict(payload)))
+        return {
+            "config_file": config,
+            "persistent": True,
+            "ui": ui_config(data),
+        }
 
     @app.post("/api/ask", dependencies=[Depends(require_token)])
     def ask_endpoint(payload: AskRequest) -> dict:
         _source, normalized = current_roots()
         started = time.perf_counter()
-        client = _answer_client(env, normalized) if payload.use_llm else None
+        client = _answer_client(env, normalized, config) if payload.use_llm else None
         result = ask(normalized, payload.question, client=client, limit=payload.limit)
         data = result.to_dict()
         write_trace_log(
@@ -371,9 +446,9 @@ def create_app(
     def chat_endpoint(payload: ChatRequest) -> dict:
         started = time.perf_counter()
         source, normalized = current_roots()
-        router_client, router_error = _optional_client(lambda env_file: _planner_client(env_file, normalized), env) if payload.use_llm else (None, None)
-        answer_client, answer_error = _optional_client(lambda env_file: _answer_client(env_file, normalized), env) if payload.use_llm else (None, None)
-        web_search_client, web_search_error = _optional_client(_web_search_client, env) if payload.use_web_search else (None, None)
+        router_client, router_error = _optional_client(lambda env_file: _planner_client(env_file, normalized, config), env) if payload.use_llm else (None, None)
+        answer_client, answer_error = _optional_client(lambda env_file: _answer_client(env_file, normalized, config), env) if payload.use_llm else (None, None)
+        web_search_client, web_search_error = _optional_client(lambda env_file: _web_search_client(env_file, config), env) if payload.use_web_search else (None, None)
         uploaded: list[dict] = []
         try:
             message = payload.message.strip()
@@ -382,7 +457,7 @@ def create_app(
                 [_model_to_dict(item) for item in payload.context],
                 payload.history,
             )
-            uploaded = _save_chat_attachments(source, normalized, payload, env_file=env)
+            uploaded = _save_chat_attachments(source, normalized, payload, env_file=env, config_file=config)
             if uploaded:
                 build_index(normalized)
                 upload_context = (
@@ -555,7 +630,7 @@ def create_app(
     def upload_file(payload: UploadRequest) -> dict:
         source, normalized = current_roots()
         try:
-            item = save_uploaded_file(source, normalized, payload, env_file=env)
+            item = save_uploaded_file(source, normalized, payload, env_file=env, config_file=config)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         build_index(normalized)
@@ -656,7 +731,7 @@ def create_app(
         options = {"path": relative_path, "llm_normalize": payload.llm_normalize}
         job = manager.submit(
             "resync_file",
-            lambda: _run_resync_file_job(source, normalized, target, env, payload.llm_normalize),
+            lambda: _run_resync_file_job(source, normalized, target, env, payload.llm_normalize, config_file=config),
             options=options,
         )
         return job.to_dict()
@@ -667,7 +742,7 @@ def create_app(
         if payload.type == "sync":
             job = manager.submit(
                 "sync",
-                lambda: _run_sync_job(source, normalized, env, payload.options),
+                lambda: _run_sync_job(source, normalized, env, payload.options, config_file=config),
                 options=payload.options,
             )
         elif payload.type == "index":
@@ -850,7 +925,7 @@ def _workspace_data_root(source: Path, normalized: Path) -> str | None:
     return None
 
 
-def _workspace_config(
+def _default_config(
     source: Path,
     normalized: Path,
     *,
@@ -860,9 +935,104 @@ def _workspace_config(
     host: str,
     port: int,
     api_token: str | None,
+    existing_config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    server: dict[str, Any] = {"host": host, "port": port}
+    if api_token:
+        server["api_token"] = api_token
+    workspace = _compact_workspace_config(source, default_source, normalized_base, env=env, existing_config=existing_config)
+    return {
+        "server": server,
+        "workspace": workspace,
+        "ui": {
+            "theme": "gradient-white",
+            "files_panel_width": 520,
+        },
+        "models": {
+            "deepseek": {
+                "base_url": "https://api.deepseek.com",
+                "model": "deepseek-v4-pro",
+                "planner_model": "deepseek-v4-flash",
+                "answer_model": "deepseek-v4-pro",
+            },
+            "vision": {
+                "base_url": "https://api.deepseek.com",
+                "model": "deepseek-v4-pro",
+            },
+        },
+        "web_search": {
+            "enabled": False,
+            "provider": "duckduckgo",
+            "timeout_seconds": 12,
+        },
+    }
+
+
+def _compact_workspace_config(
+    source: Path,
+    default_source: Path,
+    normalized_base: Path,
+    *,
+    env: str | None,
+    existing_config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    data_root = _workspace_data_root(default_source, normalized_base) or str(normalized_base.parent)
+    roots = _workspace_root_shortcuts(existing_config or {}, default_source, source)
+    workspace: dict[str, Any] = {
+        "data_root": data_root,
+        "current_root": str(source),
+        "roots": roots,
+    }
+    if env:
+        env_path = Path(env)
+        default_env = Path.cwd() / ".env"
+        if env_path.name != ".env" or env_path.resolve() != default_env.resolve():
+            workspace["env_file"] = str(env_path)
+    return workspace
+
+
+def _workspace_root_shortcuts(config_data: dict[str, Any], default_source: Path, current_source: Path) -> list[str]:
+    workspace = config_data.get("workspace") if isinstance(config_data.get("workspace"), dict) else {}
+    candidates: list[str] = [str(default_source)]
+    for key in ("current_root", "source_root"):
+        value = workspace.get(key)
+        if isinstance(value, str) and value.strip():
+            candidates.append(value)
+    roots = workspace.get("roots")
+    if isinstance(roots, list):
+        candidates.extend(str(item) for item in roots if isinstance(item, str) and item.strip())
+    candidates.append(str(current_source))
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in candidates:
+        try:
+            resolved = str(Path(item).expanduser().resolve())
+        except OSError:
+            resolved = str(item).strip()
+        key = resolved.casefold()
+        if resolved and key not in seen:
+            seen.add(key)
+            result.append(resolved)
+    return result
+
+
+def _workspace_config(
+    source: Path,
+    normalized: Path,
+    *,
+    default_source: Path,
+    normalized_base: Path,
+    env: str | None,
+    config_file: str | None,
+    host: str,
+    port: int,
+    api_token: str | None,
 ) -> WorkspaceConfig:
+    config_data = read_config(config_file) if config_file else {}
     return WorkspaceConfig(
-        data_root=_workspace_data_root(source, normalized),
+        data_root=_workspace_data_root(default_source, normalized_base),
+        current_root=str(source),
+        roots=_workspace_root_shortcuts(config_data, default_source, source),
         default_source_root=str(default_source),
         files_root=str(source),
         source_root=str(source),
@@ -871,6 +1041,7 @@ def _workspace_config(
         workspace_id=_workspace_id_for_source(default_source, source),
         dynamic_root_enabled=True,
         env_file=env,
+        config_file=config_file,
         host=host,
         port=port,
         token_enabled=bool(api_token),
@@ -1137,8 +1308,13 @@ def delete_source_file_with_mirror(source_root: Path, normalized_root: Path, tar
     return {"path": relative_path, "deleted": deleted, "deleted_count": len(deleted)}
 
 
-def _run_sync_job(source: Path, normalized: Path, env_file: str | None, options: dict[str, Any]) -> dict:
-    llm_normalize, client, llm_status = _normalization_llm_client(env_file, normalized, options.get("llm_normalize") if "llm_normalize" in options else None)
+def _run_sync_job(source: Path, normalized: Path, env_file: str | None, options: dict[str, Any], *, config_file: str | None = None) -> dict:
+    llm_normalize, client, llm_status = _normalization_llm_client(
+        env_file,
+        normalized,
+        options.get("llm_normalize") if "llm_normalize" in options else None,
+        config_file=config_file,
+    )
     result = sync_tree(
         source,
         normalized,
@@ -1159,8 +1335,16 @@ def _run_sync_job(source: Path, normalized: Path, env_file: str | None, options:
     return data
 
 
-def _run_resync_file_job(source: Path, normalized: Path, target: Path, env_file: str | None, requested_llm_normalize: bool | None) -> dict:
-    llm_normalize, client, llm_status = _normalization_llm_client(env_file, normalized, requested_llm_normalize)
+def _run_resync_file_job(
+    source: Path,
+    normalized: Path,
+    target: Path,
+    env_file: str | None,
+    requested_llm_normalize: bool | None,
+    *,
+    config_file: str | None = None,
+) -> dict:
+    llm_normalize, client, llm_status = _normalization_llm_client(env_file, normalized, requested_llm_normalize, config_file=config_file)
     manifest = normalize_file(
         source,
         normalized,
@@ -1409,9 +1593,10 @@ def _usage_callback(normalized_root: Path, task_category: str, stage: str):
     return callback
 
 
-def _planner_client(env_file: str | None, normalized_root: Path) -> OpenAICompatibleClient:
+def _planner_client(env_file: str | None, normalized_root: Path, config_file: str | None = None) -> OpenAICompatibleClient:
     return OpenAICompatibleClient.from_env(
         env_file=env_file,
+        config_file=config_file,
         key_prefix="DEEPSEEK",
         fallback_prefix="DEEPSEEK",
         model_key="DEEPSEEK_PLANNER_MODEL",
@@ -1421,9 +1606,10 @@ def _planner_client(env_file: str | None, normalized_root: Path) -> OpenAICompat
     )
 
 
-def _answer_client(env_file: str | None, normalized_root: Path) -> OpenAICompatibleClient:
+def _answer_client(env_file: str | None, normalized_root: Path, config_file: str | None = None) -> OpenAICompatibleClient:
     return OpenAICompatibleClient.from_env(
         env_file=env_file,
+        config_file=config_file,
         key_prefix="DEEPSEEK",
         fallback_prefix="DEEPSEEK",
         model_key="DEEPSEEK_ANSWER_MODEL",
@@ -1433,19 +1619,23 @@ def _answer_client(env_file: str | None, normalized_root: Path) -> OpenAICompati
     )
 
 
-def _web_search_client(env_file: str | None):
-    client = web_search_client_from_env(env_file)
+def _web_search_client(env_file: str | None, config_file: str | None = None):
+    try:
+        client = web_search_client_from_env(env_file, config_file=config_file)
+    except TypeError:
+        client = web_search_client_from_env(env_file)
     if client is None:
         raise RuntimeError("WEB_SEARCH_ENABLED is not configured")
     return client
 
 
-def _normalization_llm_client(env_file: str | None, normalized_root: Path, requested: Any = None) -> tuple[bool, OpenAICompatibleClient | None, dict[str, Any]]:
+def _normalization_llm_client(env_file: str | None, normalized_root: Path, requested: Any = None, config_file: str | None = None) -> tuple[bool, OpenAICompatibleClient | None, dict[str, Any]]:
     if requested is False:
         return False, None, {"mode": "disabled_by_request"}
     try:
         client = OpenAICompatibleClient.from_env(
             env_file=env_file,
+            config_file=config_file,
             usage_callback=_usage_callback(normalized_root, "normalization", "normalize"),
             task_category="normalization",
             stage="normalize",
@@ -1468,6 +1658,7 @@ def _save_chat_attachments(
     payload: ChatRequest,
     *,
     env_file: str | None = None,
+    config_file: str | None = None,
 ) -> list[dict]:
     uploaded: list[dict] = []
     for attachment in payload.attachments:
@@ -1478,7 +1669,7 @@ def _save_chat_attachments(
             llm_normalize=attachment.llm_normalize,
             storage_directory=payload.storage_directory,
         )
-        uploaded.append(save_uploaded_file(source, normalized, upload, env_file=env_file, guidance=payload.message))
+        uploaded.append(save_uploaded_file(source, normalized, upload, env_file=env_file, config_file=config_file, guidance=payload.message))
     return uploaded
 
 
@@ -1488,6 +1679,7 @@ def save_uploaded_file(
     payload: UploadRequest,
     *,
     env_file: str | None = None,
+    config_file: str | None = None,
     guidance: str | None = None,
 ) -> dict:
     try:
@@ -1508,7 +1700,7 @@ def save_uploaded_file(
     uploaded_path = upload_dir / safe_name
     uploaded_path.write_bytes(content)
 
-    llm_normalize, client, _llm_status = _normalization_llm_client(env_file, normalized, payload.llm_normalize)
+    llm_normalize, client, _llm_status = _normalization_llm_client(env_file, normalized, payload.llm_normalize, config_file=config_file)
     manifest = normalize_file(
         source,
         normalized,
@@ -1756,13 +1948,15 @@ def _merge_context_items(*groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return merged[-8:]
 
 
-def read_model_config(env_path: Path) -> dict:
-    values = _read_env_values(env_path)
+def read_model_config(env_path: Path | None, config_path: Path | None = None) -> dict:
+    values = read_runtime_env(env_file=env_path, config_file=config_path)
     deepseek_key = values.get("DEEPSEEK_API_KEY", "").strip()
     vision_key = values.get("VISION_API_KEY", "").strip()
     return {
-        "env_file": str(env_path),
-        "exists": env_path.exists(),
+        "env_file": str(env_path) if env_path else None,
+        "config_file": str(config_path) if config_path else None,
+        "exists": bool((env_path and env_path.exists()) or (config_path and config_path.exists())),
+        "persistent_target": str(config_path or env_path) if (config_path or env_path) else None,
         "deepseek": {
             "api_key_configured": _valid_api_key_configured(deepseek_key),
             "api_key_error": _api_key_error(deepseek_key),

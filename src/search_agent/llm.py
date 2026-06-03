@@ -5,9 +5,10 @@ from typing import Any, Callable
 import base64
 import json
 import mimetypes
-import os
 import urllib.error
 import urllib.request
+
+from .config import read_env_file, read_runtime_env
 
 
 class ChatClient:
@@ -44,6 +45,7 @@ class OpenAICompatibleClient(ChatClient):
         cls,
         *,
         env_file: str | Path | None = ".env",
+        config_file: str | Path | None = None,
         key_prefix: str = "VISION",
         fallback_prefix: str = "DEEPSEEK",
         default_model: str = "deepseek-v4-pro",
@@ -52,9 +54,7 @@ class OpenAICompatibleClient(ChatClient):
         task_category: str = "",
         stage: str = "",
     ) -> "OpenAICompatibleClient":
-        env = dict(os.environ)
-        if env_file is not None:
-            env.update(read_env_file(Path(env_file)))
+        env = read_runtime_env(env_file=env_file, config_file=config_file)
         api_key = env.get(f"{key_prefix}_API_KEY", "").strip() or env.get(f"{fallback_prefix}_API_KEY", "").strip()
         if not api_key:
             raise RuntimeError(f"{key_prefix}_API_KEY or {fallback_prefix}_API_KEY is not configured")
@@ -126,16 +126,3 @@ def image_content_part(path: str | Path, *, detail: str = "low") -> dict:
     mime = mimetypes.guess_type(image_path.name)[0] or "image/jpeg"
     encoded = base64.b64encode(image_path.read_bytes()).decode("ascii")
     return {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}", "detail": detail}}
-
-
-def read_env_file(path: Path) -> dict[str, str]:
-    if not path.exists():
-        return {}
-    values: dict[str, str] = {}
-    for raw_line in path.read_text(encoding="utf-8-sig").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        values[key.strip()] = value.strip().strip('"').strip("'")
-    return values

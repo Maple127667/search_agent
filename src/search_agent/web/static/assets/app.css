@@ -537,6 +537,25 @@ body.files-resizing .files-resize-handle::after { background: var(--teal); }
 }
 .files-root-details[open] > summary { border-bottom: 1px solid var(--line-soft); }
 .root-settings-body { display: grid; gap: 10px; padding: 12px 14px 14px; }
+.root-shortcuts {
+  display: grid; gap: 6px; max-height: 168px; overflow: auto; padding-right: 2px;
+}
+.root-shortcuts:empty { display: none; }
+.root-shortcut {
+  width: 100%; min-width: 0; display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 8px;
+  min-height: 34px; padding: 6px 8px; border: 1px solid var(--line-soft); border-radius: 8px;
+  background: rgba(255,255,255,.72); color: var(--ink); cursor: pointer; text-align: left;
+}
+.root-shortcut:hover { border-color: rgba(112, 159, 232, .38); background: rgba(240, 248, 255, .86); }
+.root-shortcut.active { border-color: rgba(112, 159, 232, .52); background: var(--blue-weak); }
+.root-shortcut span {
+  min-width: 38px; padding: 3px 6px; border-radius: 999px; background: rgba(255,255,255,.76);
+  color: var(--muted); font-size: 10px; font-weight: 850; text-align: center;
+}
+.root-shortcut strong {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--ink); font-size: 12px; letter-spacing: 0;
+}
 .root-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .node-detail-backdrop {
   position: fixed; inset: 0; z-index: 20; background: rgba(65, 42, 95, .22); backdrop-filter: blur(3px);

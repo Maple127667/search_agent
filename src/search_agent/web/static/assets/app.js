@@ -15,6 +15,8 @@ let processCenterDragSuppressClick = false;
 const themeStorageKey = "searchAgentTheme";
 const defaultTheme = "gradient-white";
 const availableThemes = new Set(["blue-white", "pink-white", "purple-white", "mint-white", "peach-white", "gradient-white"]);
+let uiConfigSaveTimer = null;
+let pendingUiConfigPatch = {};
 
 const $ = id => document.getElementById(id);
 
@@ -23,20 +25,69 @@ function normalizeTheme(theme) {
   return availableThemes.has(theme) ? theme : defaultTheme;
 }
 
-function applyTheme(theme) {
+function applyTheme(theme, options = {}) {
   const normalized = normalizeTheme(theme);
   document.body.dataset.theme = normalized;
   localStorage.setItem(themeStorageKey, normalized);
   document.querySelectorAll('input[name="uiTheme"]').forEach(input => {
     input.checked = input.value === normalized;
   });
+  if (options.persist) scheduleUiConfigSave({ theme: normalized });
 }
 
 function initThemeControls() {
   applyTheme(localStorage.getItem(themeStorageKey) || defaultTheme);
   document.querySelectorAll('input[name="uiTheme"]').forEach(input => {
-    input.addEventListener("change", () => applyTheme(input.value));
+    input.addEventListener("change", () => applyTheme(input.value, { persist: true }));
   });
+}
+
+async function loadUiConfig() {
+  if (!token) return;
+  try {
+    const data = await api("/api/config/ui");
+    const ui = data.ui || {};
+    if (ui.theme) applyTheme(ui.theme);
+    if (ui.files_panel_width) applyFilesPanelWidth(ui.files_panel_width, { persist: false });
+    if (ui.process_center?.left != null && ui.process_center?.top != null) {
+      applyProcessCenterPosition(ui.process_center);
+      localStorage.setItem("searchAgentProcessCenterPosition", JSON.stringify(ui.process_center));
+    }
+  } catch (_err) {
+    // Keep browser-local preferences as a fallback until the API is connected.
+  }
+}
+
+function scheduleUiConfigSave(patch) {
+  if (!token) return;
+  pendingUiConfigPatch = mergePlainObjects(pendingUiConfigPatch, patch || {});
+  clearTimeout(uiConfigSaveTimer);
+  uiConfigSaveTimer = setTimeout(() => {
+    const payload = pendingUiConfigPatch;
+    pendingUiConfigPatch = {};
+    saveUiConfig(payload);
+  }, 180);
+}
+
+async function saveUiConfig(patch) {
+  if (!token) return;
+  try {
+    await api("/api/config/ui", { method: "PUT", body: JSON.stringify(patch) });
+  } catch (_err) {
+    // Browser-local state is already saved; config persistence can retry on the next change.
+  }
+}
+
+function mergePlainObjects(base, patch) {
+  const result = { ...(base || {}) };
+  for (const [key, value] of Object.entries(patch || {})) {
+    if (value && typeof value === "object" && !Array.isArray(value) && result[key] && typeof result[key] === "object") {
+      result[key] = mergePlainObjects(result[key], value);
+    } else {
+      result[key] = value;
+    }
+  }
+  return result;
 }
 
 const tabLabels = {
@@ -96,9 +147,10 @@ function currentWorkspaceRoot() {
 }
 
 function syncWorkspaceRootControls(workspace) {
-  workspaceRootValue = String(workspace?.source_root || workspace?.files_root || "");
+  workspaceRootValue = String(workspace?.current_root || workspace?.source_root || workspace?.files_root || "");
   if ($("workspaceRootPath")) $("workspaceRootPath").value = workspaceRootValue;
   renderWorkspaceRootPreview(workspace);
+  renderWorkspaceRootShortcuts(workspace);
 }
 
 function renderWorkspaceRootPreview(workspace = latestWorkspace) {
@@ -108,6 +160,62 @@ function renderWorkspaceRootPreview(workspace = latestWorkspace) {
     ? `当前根目录：${root}。镜像库：${normalized || "尚未读取"}。切换根目录会改变聊天、检索、文件树、同步和索引的工作区。`
     : "尚未读取当前根目录。";
   if ($("workspaceRootPreview")) $("workspaceRootPreview").textContent = text;
+}
+
+function renderWorkspaceRootShortcuts(workspace = latestWorkspace) {
+  const box = $("workspaceRootShortcuts");
+  if (!box) return;
+  box.innerHTML = "";
+  const roots = uniqueRoots(workspace?.roots || []);
+  if (!roots.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty-state compact-empty";
+    empty.textContent = "暂无快捷目录。切换到新根目录后会自动加入这里。";
+    box.appendChild(empty);
+    return;
+  }
+  const current = String(workspace?.current_root || workspace?.source_root || workspace?.files_root || "");
+  roots.forEach((root, index) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = `root-shortcut ${samePath(root, current) ? "active" : ""}`;
+    button.title = root;
+    const label = document.createElement("span");
+    label.textContent = index === 0 ? "首个" : "快捷";
+    const name = document.createElement("strong");
+    name.textContent = shortRootName(root);
+    button.appendChild(label);
+    button.appendChild(name);
+    button.onclick = async () => {
+      $("workspaceRootPath").value = root;
+      await applyWorkspaceRoot();
+    };
+    box.appendChild(button);
+  });
+}
+
+function uniqueRoots(roots) {
+  const seen = new Set();
+  const result = [];
+  for (const item of roots || []) {
+    const value = String(item || "").trim();
+    if (!value) continue;
+    const key = value.replaceAll("\\", "/").toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(value);
+  }
+  return result;
+}
+
+function samePath(a, b) {
+  return String(a || "").replaceAll("\\", "/").toLowerCase() === String(b || "").replaceAll("\\", "/").toLowerCase();
+}
+
+function shortRootName(root) {
+  const parts = String(root || "").split(/[\\/]+/).filter(Boolean);
+  if (parts.length >= 2) return `${parts.at(-2)}\\${parts.at(-1)}`;
+  return parts.at(-1) || root;
 }
 
 async function applyWorkspaceRoot() {
@@ -130,7 +238,7 @@ async function applyWorkspaceRoot() {
 }
 
 async function resetWorkspaceRoot() {
-  const fallback = latestWorkspace?.default_source_root || latestWorkspace?.files_root || "";
+  const fallback = uniqueRoots(latestWorkspace?.roots || [])[0] || latestWorkspace?.default_source_root || latestWorkspace?.files_root || "";
   if (!fallback) return;
   $("workspaceRootPath").value = fallback;
   await applyWorkspaceRoot();
@@ -232,6 +340,7 @@ async function refreshDashboard() {
     renderProcessCenter();
     showJson(out, { workspace, stats, recent_jobs: (jobs.jobs || []).slice(0, 5) });
     await applyLlmDefault();
+    await loadUiConfig();
   } catch (err) {
     setConnection(err.message && err.message.includes("Authorization") ? "warn" : "error", "需要令牌");
     renderEmpty($("metrics"), "输入 API Token 后连接工作区。");
@@ -296,10 +405,12 @@ function renderMetrics(stats, jobs) {
   `).join("");
 }
 function renderWorkspace(workspace, stats) {
+  const roots = uniqueRoots(workspace.roots || []);
   const rows = [
+    ["当前根目录", workspace.current_root || workspace.source_root],
+    ["快捷切换目录", `${roots.length} 个`],
     ["data 数据根目录", workspace.data_root || "自定义分离目录"],
-    ["data/files 文件树", workspace.files_root || workspace.source_root],
-    ["data/normalized 镜像库", workspace.normalized_root],
+    ["镜像库", workspace.normalized_root],
     ["环境文件", workspace.env_file || "未配置"],
     ["索引状态", stats.index_exists ? "index.sqlite 已存在" : "尚未建立索引"],
     ["访问保护", workspace.token_enabled ? "已启用 Token" : "本地无 Token"]
@@ -1172,7 +1283,7 @@ async function loadModelConfig() {
         ? `启用 WebSearch 工具（${config.web_search.provider || "duckduckgo"}）`
         : "启用 WebSearch 工具（未启用）";
     }
-    $("modelConfigStatus").textContent = `配置文件：${config.env_file}。API Key 不会回显；填写新 key 才会覆盖。`;
+    $("modelConfigStatus").textContent = `持久化配置：${config.persistent_target || config.config_file || config.env_file || "未配置"}。API Key 不会回显；填写新 key 才会覆盖。`;
     showJson(out, config);
   } catch (err) {
     showError(out, err);
@@ -1210,6 +1321,7 @@ function saveTokenFrom(value) {
   $("apiToken").value = token;
   $("apiTokenTop").value = token;
   refreshDashboard();
+  loadUiConfig();
 }
 
 function toggleProcessCenter() {
@@ -1238,7 +1350,9 @@ function loadProcessCenterPosition() {
 }
 
 function saveProcessCenterPosition(left, top) {
-  localStorage.setItem("searchAgentProcessCenterPosition", JSON.stringify({ left, top }));
+  const position = { left, top };
+  localStorage.setItem("searchAgentProcessCenterPosition", JSON.stringify(position));
+  scheduleUiConfigSave({ process_center: position });
 }
 
 function clampProcessCenterPosition(left, top, rect) {
@@ -1431,7 +1545,7 @@ for (const eventName of ["dragleave", "drop"]) {
 function initFilesPanelResize() {
   const handle = $("filesResizeHandle");
   const stored = Number(localStorage.getItem("searchAgentFilesPanelWidth") || 0);
-  if (stored) document.documentElement.style.setProperty("--files-panel-width", `${stored}px`);
+  if (stored) applyFilesPanelWidth(stored, { persist: false });
   let resizing = false;
 
   handle.addEventListener("pointerdown", event => {
@@ -1444,13 +1558,14 @@ function initFilesPanelResize() {
     if (!resizing) return;
     const maxWidth = Math.min(920, window.innerWidth - 280);
     const width = Math.min(Math.max(window.innerWidth - event.clientX, 360), maxWidth);
-    document.documentElement.style.setProperty("--files-panel-width", `${width}px`);
-    localStorage.setItem("searchAgentFilesPanelWidth", String(Math.round(width)));
+    applyFilesPanelWidth(width, { persist: false });
   });
 
   handle.addEventListener("pointerup", event => {
     resizing = false;
     document.body.classList.remove("files-resizing");
+    const width = Number(localStorage.getItem("searchAgentFilesPanelWidth") || 0);
+    if (width) scheduleUiConfigSave({ files_panel_width: width });
     handle.releasePointerCapture(event.pointerId);
   });
 
@@ -1458,6 +1573,14 @@ function initFilesPanelResize() {
     resizing = false;
     document.body.classList.remove("files-resizing");
   });
+}
+
+function applyFilesPanelWidth(width, options = {}) {
+  const value = Math.round(Number(width) || 0);
+  if (!value) return;
+  document.documentElement.style.setProperty("--files-panel-width", `${value}px`);
+  localStorage.setItem("searchAgentFilesPanelWidth", String(value));
+  if (options.persist) scheduleUiConfigSave({ files_panel_width: value });
 }
 
 initFilesPanelResize();

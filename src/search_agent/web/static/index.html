@@ -142,9 +142,10 @@
             </summary>
             <div class="root-settings-body">
               <input id="workspaceRootPath" placeholder="例如：D:\\资料库\\项目A 或 D:\\Desktop\\files" />
+              <div id="workspaceRootShortcuts" class="root-shortcuts" aria-label="快捷切换目录"></div>
               <div class="root-actions">
                 <button id="applyWorkspaceRoot" class="button strong">切换根目录</button>
-                <button id="resetWorkspaceRoot" class="button secondary">回到默认</button>
+                <button id="resetWorkspaceRoot" class="button secondary">切到首个快捷目录</button>
               </div>
               <label class="switch"><input id="autoSyncWorkspaceRoot" type="checkbox" checked /><span>切换后自动同步并重建索引</span></label>
               <label class="switch"><input id="autoSyncWorkspaceRootLlm" type="checkbox" checked /><span>自动同步时启用 LLM 视觉归一化</span></label>

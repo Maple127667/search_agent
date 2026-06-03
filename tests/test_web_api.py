@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import json
 from pathlib import Path
+import tomllib
 import time
 
 import pytest
@@ -206,6 +207,29 @@ def test_web_migrates_legacy_data_source_to_files_root(tmp_path: Path) -> None:
     assert files_root == data / "files"
     assert not legacy_source.exists()
     assert (files_root / "note.txt").read_text(encoding="utf-8") == "legacy input"
+
+
+def test_web_resolve_roots_uses_config_current_root_and_shortcuts(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    current = tmp_path / "current_docs"
+    config_file = tmp_path / "config.toml"
+    current.mkdir()
+    config_file.write_text(
+        "\n".join(
+            [
+                "[workspace]",
+                f"data_root = {json.dumps(str(data))}",
+                f"current_root = {json.dumps(str(current))}",
+                f"roots = [{json.dumps(str(data / 'files'))}, {json.dumps(str(current))}]",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    source_root, normalized_root = resolve_web_roots(config_file=config_file)
+
+    assert source_root == current
+    assert normalized_root.parent == data / "normalized" / "workspaces"
 
 
 def test_web_rejects_nested_source_and_normalized_roots(tmp_path: Path) -> None:
@@ -478,6 +502,127 @@ def test_web_model_config_masks_secrets_and_updates_env(tmp_path: Path) -> None:
     assert "WEB_SEARCH_TIMEOUT_SECONDS=9" in text
 
 
+def test_web_model_config_persists_to_config_toml(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    env_file = tmp_path / ".env"
+    config_file = tmp_path / "config.toml"
+    source.mkdir()
+    env_file.write_text("DEEPSEEK_API_KEY=env-secret\nDEEPSEEK_MODEL=env-model\n", encoding="utf-8")
+    client = TestClient(create_app(source_root=source, normalized_root=normalized, env_file=env_file, config_file=config_file, api_token="secret"))
+
+    updated = client.put(
+        "/api/config/model",
+        headers=_auth(),
+        json={
+            "deepseek_api_key": "toml-secret",
+            "deepseek_base_url": "https://toml.example",
+            "deepseek_model": "toml-model",
+            "deepseek_planner_model": "toml-planner",
+            "deepseek_answer_model": "toml-answer",
+            "vision_model": "toml-vision",
+            "web_search_enabled": "true",
+            "web_search_provider": "duckduckgo",
+            "web_search_timeout_seconds": "13",
+        },
+    )
+
+    assert updated.status_code == 200
+    data = updated.json()
+    assert data["config_file"] == str(config_file.resolve())
+    assert data["persistent_target"] == str(config_file.resolve())
+    assert data["deepseek"]["model"] == "toml-model"
+    assert data["deepseek"]["answer_model"] == "toml-answer"
+    assert data["vision"]["model"] == "toml-vision"
+    assert data["web_search"]["enabled"] is True
+    assert "toml-secret" not in str(data)
+
+    config = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    assert config["models"]["deepseek"]["api_key"] == "toml-secret"
+    assert config["models"]["deepseek"]["base_url"] == "https://toml.example"
+    assert config["models"]["deepseek"]["planner_model"] == "toml-planner"
+    assert config["models"]["vision"]["model"] == "toml-vision"
+    assert config["web_search"]["enabled"] is True
+    assert config["web_search"]["timeout_seconds"] == 13
+    assert "toml-secret" not in env_file.read_text(encoding="utf-8")
+
+
+def test_web_ui_config_persists_to_config_toml(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    config_file = tmp_path / "config.toml"
+    source.mkdir()
+    client = TestClient(create_app(source_root=source, normalized_root=normalized, config_file=config_file, api_token="secret"))
+
+    saved = client.put(
+        "/api/config/ui",
+        headers=_auth(),
+        json={
+            "theme": "pink-white",
+            "files_panel_width": 640,
+            "process_center": {"left": 120, "top": 360},
+        },
+    )
+
+    assert saved.status_code == 200
+    data = saved.json()
+    assert data["persistent"] is True
+    assert data["ui"]["theme"] == "pink-white"
+    assert data["ui"]["files_panel_width"] == 640
+    assert data["ui"]["process_center"]["left"] == 120
+    assert data["ui"]["process_center"]["top"] == 360
+
+    config = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    assert config["ui"]["theme"] == "pink-white"
+    assert config["ui"]["files_panel_width"] == 640
+    assert config["ui"]["process_center"]["left"] == 120
+    assert config["ui"]["process_center"]["top"] == 360
+
+    loaded = client.get("/api/config/ui", headers=_auth()).json()
+    assert loaded["ui"] == data["ui"]
+
+
+def test_web_config_toml_is_generated_on_startup(tmp_path: Path) -> None:
+    data_root = tmp_path / "data"
+    source = data_root / "files"
+    normalized = data_root / "normalized"
+    env_file = tmp_path / ".env"
+    config_file = tmp_path / "config.toml"
+    source.mkdir(parents=True)
+    assert not config_file.exists()
+
+    client = TestClient(
+        create_app(
+            source_root=source,
+            normalized_root=normalized,
+            env_file=env_file,
+            config_file=config_file,
+            api_token="secret",
+            host="127.0.0.1",
+            port=9090,
+        )
+    )
+    workspace = client.get("/api/workspace", headers=_auth()).json()
+
+    assert config_file.exists()
+    config = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    assert config["server"]["host"] == "127.0.0.1"
+    assert config["server"]["port"] == 9090
+    assert config["server"]["api_token"] == "secret"
+    assert Path(config["workspace"]["data_root"]) == data_root.resolve()
+    assert Path(config["workspace"]["current_root"]) == source.resolve()
+    assert [Path(item) for item in config["workspace"]["roots"]] == [source.resolve()]
+    assert "source_root" not in config["workspace"]
+    assert "normalized_root" not in config["workspace"]
+    assert "default_source_root" not in config["workspace"]
+    assert "normalized_base_root" not in config["workspace"]
+    assert config["ui"]["theme"] == "gradient-white"
+    assert config["ui"]["files_panel_width"] == 520
+    assert config["models"]["deepseek"]["model"] == "deepseek-v4-pro"
+    assert config["web_search"]["provider"] == "duckduckgo"
+    assert workspace["config_file"] == str(config_file.resolve())
+
+
 def test_web_invalid_llm_key_degrades_to_json_warning(tmp_path: Path) -> None:
     source = tmp_path / "source"
     normalized = tmp_path / "normalized"
@@ -597,6 +742,9 @@ def test_web_workspace_root_can_be_switched_at_runtime(tmp_path: Path) -> None:
     assert switched.status_code == 200
     workspace = switched.json()
     assert Path(workspace["source_root"]) == source_b.resolve()
+    assert Path(workspace["current_root"]) == source_b.resolve()
+    assert source_a.resolve() in [Path(item) for item in workspace["roots"]]
+    assert source_b.resolve() in [Path(item) for item in workspace["roots"]]
     assert Path(workspace["normalized_root"]).parent.name == "workspaces"
 
     tree = client.get("/api/files/tree?kind=files", headers=_auth()).json()
@@ -614,6 +762,34 @@ def test_web_workspace_root_can_be_switched_at_runtime(tmp_path: Path) -> None:
     assert (source_b / uploaded["stored_path"]).exists()
     assert not (source_a / uploaded["stored_path"]).exists()
     assert (Path(workspace["normalized_root"]) / f"{uploaded['source_path']}.md").exists()
+
+
+def test_web_workspace_root_switch_persists_to_config_toml(tmp_path: Path) -> None:
+    data_root = tmp_path / "data"
+    source_a = data_root / "files"
+    source_b = tmp_path / "source_b"
+    normalized = data_root / "normalized"
+    config_file = tmp_path / "config.toml"
+    source_a.mkdir(parents=True)
+    source_b.mkdir()
+    client = TestClient(create_app(source_root=source_a, normalized_root=normalized, config_file=config_file, api_token="secret"))
+
+    switched = client.put(
+        "/api/workspace/root",
+        headers=_auth(),
+        json={"source_root": str(source_b)},
+    )
+
+    assert switched.status_code == 200
+    workspace = switched.json()
+    config = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    assert Path(config["workspace"]["data_root"]) == data_root.resolve()
+    assert Path(config["workspace"]["current_root"]) == source_b.resolve()
+    assert source_a.resolve() in [Path(item) for item in config["workspace"]["roots"]]
+    assert source_b.resolve() in [Path(item) for item in config["workspace"]["roots"]]
+    assert "source_root" not in config["workspace"]
+    assert "normalized_root" not in config["workspace"]
+    assert Path(workspace["normalized_root"]).parent.name == "workspaces"
 
 
 def test_web_dynamic_directory_routes_memory_and_agent_files(tmp_path: Path) -> None:

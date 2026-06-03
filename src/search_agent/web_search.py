@@ -5,13 +5,12 @@ from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Protocol
-import os
 import re
 import urllib.error
 import urllib.parse
 import urllib.request
 
-from .llm import read_env_file
+from .config import read_runtime_env
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,10 +54,8 @@ class DuckDuckGoSearchClient:
         return results[:limit]
 
 
-def web_search_client_from_env(env_file: str | Path | None = ".env") -> WebSearchClient | None:
-    env = dict(os.environ)
-    if env_file is not None:
-        env.update(read_env_file(Path(env_file)))
+def web_search_client_from_env(env_file: str | Path | None = ".env", config_file: str | Path | None = None) -> WebSearchClient | None:
+    env = read_runtime_env(env_file=env_file, config_file=config_file)
     enabled = str(env.get("WEB_SEARCH_ENABLED", "")).strip().casefold()
     if enabled not in {"1", "true", "yes", "on"}:
         return None
