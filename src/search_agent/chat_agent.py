@@ -77,6 +77,7 @@ def chat(
     router_client: ChatClient | None = None,
     answer_client: ChatClient | None = None,
     web_search_client: WebSearchClient | None = None,
+    storage_directory: str | None = None,
     history: list[dict[str, Any]] | None = None,
     limit: int = 8,
 ) -> ChatResult:
@@ -100,6 +101,20 @@ def chat(
     ]
     root = Path(normalized_root).resolve()
     source = Path(source_root).resolve() if source_root else None
+    storage_plan = (
+        _plan_storage(action, args, message, client=router_client, preferred_category=storage_directory)
+        if action in {"save_secret", "save_file", "save_memory", "save_knowledge"}
+        else {}
+    )
+    if storage_plan:
+        tool_calls.append(
+            {
+                "round": len(tool_calls),
+                "name": "storage_plan",
+                "args": {"action": action},
+                "result": storage_plan,
+            }
+        )
 
     if action == "conversation":
         message_text = _conversation_response(message, answer_client)
@@ -111,7 +126,16 @@ def chat(
                 "result": {"answer_chars": len(message_text)},
             }
         )
-        result = {"answer": message_text, "citations": [], "hits": [], "tool_calls": tool_calls}
+        short_text = _short_answer(message_text)
+        result = {
+            "answer": message_text,
+            "short_answer": short_text,
+            "detail_answer": message_text,
+            "evidence_chain": {"summary": "普通对话未调用证据检索。", "steps": []},
+            "citations": [],
+            "hits": [],
+            "tool_calls": tool_calls,
+        }
         return ChatResult(message_text, action, result, tool_calls)
 
     if action == "save_secret":
@@ -119,10 +143,10 @@ def chat(
             root,
             name=str(args.get("name") or _secret_name(message)),
             value=str(args.get("value") or _extract_secret(message)),
-            scope=str(args.get("scope") or "general"),
-            tags=_string_list(args.get("tags")),
+            scope=str(args.get("scope") or storage_plan.get("category") or "general"),
+            tags=_dedupe_strings([*_string_list(args.get("tags")), *_string_list(storage_plan.get("tags"))]),
         )
-        tool_calls.append({"round": 1, "name": "save_secret", "args": _redact_args(args), "result": _tool_result(item)})
+        tool_calls.append({"round": len(tool_calls), "name": "save_secret", "args": _redact_args(args), "result": _tool_result(item)})
         return ChatResult("已保存到敏感信息库。", action, item, tool_calls)
 
     if action == "save_knowledge":
@@ -133,20 +157,20 @@ def chat(
             note=str(args.get("note") or message),
         )
         build_index(root)
-        tool_calls.append({"round": 1, "name": "save_query_expansion", "args": args, "result": _tool_result(item)})
-        tool_calls.append({"round": 2, "name": "build_index", "args": {}, "result": {"ok": True}})
+        tool_calls.append({"round": len(tool_calls), "name": "save_query_expansion", "args": args, "result": _tool_result(item)})
+        tool_calls.append({"round": len(tool_calls), "name": "build_index", "args": {}, "result": {"ok": True}})
         return ChatResult("已保存为检索扩展知识。", action, item, tool_calls)
 
     if action == "save_file":
         item = save_agent_file(
             root,
-            relative_path=str(args.get("path") or "notes/chat_note.md"),
+            relative_path=str(args.get("path") or storage_plan.get("path") or "notes/chat_note.md"),
             content=str(args.get("content") or message),
-            tags=_string_list(args.get("tags")),
+            tags=_dedupe_strings([*_string_list(args.get("tags")), *_string_list(storage_plan.get("tags"))]),
         )
         build_index(root)
-        tool_calls.append({"round": 1, "name": "save_file", "args": args, "result": _tool_result(item)})
-        tool_calls.append({"round": 2, "name": "build_index", "args": {}, "result": {"ok": True}})
+        tool_calls.append({"round": len(tool_calls), "name": "save_file", "args": args, "result": _tool_result(item)})
+        tool_calls.append({"round": len(tool_calls), "name": "build_index", "args": {}, "result": {"ok": True}})
         return ChatResult(f"已保存文件：{item['path']}", action, item, tool_calls)
 
     if action == "save_memory":
@@ -155,11 +179,12 @@ def chat(
             title=str(args.get("title") or _memory_title(message)),
             content=str(args.get("content") or message),
             kind=str(args.get("kind") or "note"),
-            tags=_string_list(args.get("tags")),
+            category=str(args.get("category") or storage_plan.get("category") or "notes"),
+            tags=_dedupe_strings([*_string_list(args.get("tags")), *_string_list(storage_plan.get("tags"))]),
         )
         build_index(root)
-        tool_calls.append({"round": 1, "name": "save_memory", "args": args, "result": _tool_result(item)})
-        tool_calls.append({"round": 2, "name": "build_index", "args": {}, "result": {"ok": True}})
+        tool_calls.append({"round": len(tool_calls), "name": "save_memory", "args": args, "result": _tool_result(item)})
+        tool_calls.append({"round": len(tool_calls), "name": "build_index", "args": {}, "result": {"ok": True}})
         return ChatResult("已保存为长期记忆。", action, item, tool_calls)
 
     if action in {"search", "send_file"}:
@@ -194,12 +219,15 @@ def _history_context(history: list[dict[str, Any]]) -> dict[str, Any]:
         return {}
     last_user = ""
     last_answer = ""
+    messages: list[dict[str, str]] = []
     citations: list[dict[str, Any]] = []
     for item in history[-8:]:
         if not isinstance(item, dict):
             continue
         role = str(item.get("role") or "").casefold()
         content = str(item.get("content") or item.get("message") or "").strip()
+        if role in {"user", "assistant", "system"} and content:
+            messages.append({"role": role, "content": content[:700]})
         if role == "user" and content:
             last_user = content
         if role == "assistant" and content:
@@ -229,6 +257,7 @@ def _history_context(history: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "last_user": last_user[:500],
         "last_answer": last_answer[:700],
+        "messages": messages[-8:],
         "citations": unique_citations,
     }
 
@@ -248,6 +277,10 @@ def _looks_like_contextual_followup(message: str) -> bool:
         "继续",
         "再",
         "上面",
+        "上文",
+        "前面",
+        "根据上文",
+        "基于上文",
         "刚才",
         "它",
         "这个",
@@ -257,8 +290,6 @@ def _looks_like_contextual_followup(message: str) -> bool:
         "同一个",
         "展开",
         "哪一行",
-        "在哪里",
-        "在哪",
     )
     return len(text) <= 120 and any(marker in text for marker in markers)
 
@@ -266,7 +297,19 @@ def _looks_like_contextual_followup(message: str) -> bool:
 def _contextualize_question(question: str, context: dict[str, Any] | None) -> str:
     if not context:
         return question
-    lines = [f"当前追问：{question}"]
+    lines = [
+        f"当前最后一条用户指令：{question}",
+        "优先级规则：必须遵循当前最后一条用户指令；以下上文只作为参考，用于理解代词、省略、背景和已有引用，不能覆盖当前指令。",
+    ]
+    messages = context.get("messages") or []
+    if messages:
+        lines.append("最近上下文（最多 8 条）：")
+        for item in messages[-8:]:
+            if isinstance(item, dict):
+                role = str(item.get("role") or "")
+                content = str(item.get("content") or "").strip()
+                if content:
+                    lines.append(f" - {role}: {content[:700]}")
     if context.get("last_user"):
         lines.append(f"上一轮用户问题：{context['last_user']}")
     if context.get("last_answer"):
@@ -279,7 +322,7 @@ def _contextualize_question(question: str, context: dict[str, Any] | None) -> st
             if item.get("summary"):
                 summary += f": {item.get('summary')}"
             lines.append(summary)
-    lines.append("请基于上一轮上下文理解代词和省略信息，再检索并回答当前追问。")
+    lines.append("请只在有助于理解当前最后一条用户指令时使用上文，然后检索并回答当前指令。")
     return "\n".join(lines)
 
 
@@ -373,6 +416,160 @@ def _entry_for_action(action: str) -> str:
     if action == "search":
         return "search_only"
     return "file_qa"
+
+
+def _plan_storage(
+    action: str,
+    args: dict[str, Any],
+    message: str,
+    *,
+    client: ChatClient | None,
+    preferred_category: str | None = None,
+) -> dict[str, Any]:
+    fallback = _fallback_storage_plan(action, args, message, preferred_category=preferred_category)
+    if client is None or action == "save_secret":
+        return fallback
+    try:
+        response = client.chat(
+            [
+                {
+                    "role": "system",
+                    "content": (
+                        "为一个本地文件检索助手规划自动存储分类。只返回严格 JSON："
+                        "{\"category\":\"短目录名\","
+                        "\"path\":\"可选的相对路径\", \"tags\":[\"...\"], \"reason\":\"...\"}。"
+                        "目录名应根据内容动态生成，保持通用、简短、可复用，不要写入任何项目偏置知识。path 只能是相对路径，不能包含 ..，"
+                        "保存文件时 path 应该带 .md/.json/.txt；保存记忆时只需要 category。"
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": json.dumps(
+                        {
+                            "action": action,
+                            "message": message[:2000],
+                            "preferred_category": _safe_storage_category(preferred_category) if preferred_category else "",
+                            "args": {key: value for key, value in args.items() if key not in {"value", "api_key", "password"}},
+                        },
+                        ensure_ascii=False,
+                    ),
+                },
+            ],
+            max_tokens=500,
+            temperature=0,
+        )
+        parsed = _parse_json_object(response)
+        plan = _sanitize_storage_plan(action, parsed, fallback)
+        return _apply_preferred_category_to_plan(action, plan, preferred_category)
+    except Exception:
+        return fallback
+
+
+def _fallback_storage_plan(
+    action: str,
+    args: dict[str, Any],
+    message: str,
+    *,
+    preferred_category: str | None = None,
+) -> dict[str, Any]:
+    text = "\n".join(str(value) for value in [message, args.get("content"), args.get("title"), args.get("path")] if value)
+    category = _safe_storage_category(preferred_category) if preferred_category else _storage_category(text, action=action)
+    tags = _dedupe_strings([category, *_string_list(args.get("tags"))])
+    plan: dict[str, Any] = {
+        "category": category,
+        "tags": tags,
+        "reason": "通用本地规则分类",
+    }
+    if action == "save_file":
+        explicit_path = str(args.get("path") or "").strip()
+        path = explicit_path if explicit_path else f"{category}/{_storage_slug(text or 'chat_note')}{_agent_file_suffix(explicit_path, text)}"
+        plan["path"] = _safe_storage_relative_path(path, default=f"{category}/chat_note.md")
+    return plan
+
+
+def _sanitize_storage_plan(action: str, parsed: dict[str, Any], fallback: dict[str, Any]) -> dict[str, Any]:
+    category = _safe_storage_category(str(parsed.get("category") or fallback.get("category") or "notes"))
+    tags = _dedupe_strings([category, *_string_list(parsed.get("tags")), *_string_list(fallback.get("tags"))])[:12]
+    plan: dict[str, Any] = {
+        "category": category,
+        "tags": tags,
+        "reason": str(parsed.get("reason") or fallback.get("reason") or "自动分类")[:240],
+    }
+    if action == "save_file":
+        default_path = str(fallback.get("path") or f"{category}/chat_note.md")
+        plan["path"] = _safe_storage_relative_path(str(parsed.get("path") or default_path), default=default_path)
+    return plan
+
+
+def _apply_preferred_category_to_plan(action: str, plan: dict[str, Any], preferred_category: str | None) -> dict[str, Any]:
+    if not preferred_category:
+        return plan
+    category = _safe_storage_category(preferred_category)
+    updated = {**plan, "category": category}
+    updated["tags"] = _dedupe_strings([category, *_string_list(plan.get("tags"))])[:12]
+    if action == "save_file":
+        path = _safe_storage_relative_path(str(plan.get("path") or f"{category}/chat_note.md"), default=f"{category}/chat_note.md")
+        if not path.startswith(f"{category}/"):
+            path = f"{category}/{Path(path).name}"
+        updated["path"] = path
+    return updated
+
+
+def _storage_category(text: str, *, action: str) -> str:
+    lowered = text.casefold()
+    if action == "save_knowledge":
+        return "knowledge"
+    if action == "save_secret":
+        if any(marker in lowered for marker in ("openai", "deepseek", "api", "apikey", "api_key")):
+            return "api_keys"
+        return "credentials"
+    if any(marker in lowered for marker in ("喜欢", "偏好", "prefer", "preference", "habit", "习惯", "爱吃", "不喜欢")):
+        return "preferences"
+    if any(marker in lowered for marker in ("todo", "待办", "任务", "计划", "提醒", "deadline")):
+        return "tasks"
+    if any(marker in lowered for marker in ("决定", "决策", "decision", "结论", "方案")):
+        return "decisions"
+    if any(marker in lowered for marker in ("项目", "project", "需求", "架构", "代码", "repo")):
+        return "projects"
+    if action == "save_file":
+        return "documents"
+    return "notes"
+
+
+def _safe_storage_category(value: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9_\-\u4e00-\u9fff]+", "_", str(value or "")).strip("._-")
+    return clean[:48] or "notes"
+
+
+def _safe_storage_relative_path(value: str, *, default: str) -> str:
+    clean = str(value or default).strip().replace("\\", "/").lstrip("/")
+    parts = [part for part in clean.split("/") if part]
+    if not parts or any(part == ".." for part in parts):
+        clean = default
+    suffix = Path(clean).suffix.casefold()
+    if suffix not in {".md", ".json", ".txt"}:
+        clean = clean.rstrip("/") + ".md"
+    return clean
+
+
+def _storage_slug(text: str, *, limit: int = 40) -> str:
+    candidates = re.findall(r"[A-Za-z0-9_-]{2,}", text)
+    if candidates:
+        slug = "_".join(candidates[:4])
+    else:
+        slug = stable_hash(text)[:12]
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "_", slug).strip("_").casefold()
+    return slug[:limit] or "chat_note"
+
+
+def _agent_file_suffix(explicit_path: str, text: str) -> str:
+    suffix = Path(explicit_path).suffix.casefold()
+    if suffix in {".md", ".json", ".txt"}:
+        return suffix
+    stripped = text.strip()
+    if stripped.startswith("{") or stripped.startswith("["):
+        return ".json"
+    return ".md"
 
 
 def _conversation_response(message: str, client: ChatClient | None) -> str:
@@ -1085,11 +1282,13 @@ def _answer_with_tool_loop(
     )
 
     citations = _citations(hits)
+    split_answer = _split_answer_for_display(answer_text, citations, hits, tool_calls)
     return (
         {
             "question": display_question,
             "contextualized_question": question if question != display_question else "",
             "answer": answer_text,
+            **split_answer,
             "citations": citations,
             "web_citations": [_web_result_preview(item, max_text=220) for item in web_results[:5]],
             "hits": [asdict(hit) for hit in hits],
@@ -1099,6 +1298,120 @@ def _answer_with_tool_loop(
         },
         tool_calls,
     )
+
+
+def _split_answer_for_display(
+    answer_text: str,
+    citations: list[dict[str, Any]],
+    hits: list[SearchHit],
+    tool_calls: list[dict[str, Any]],
+) -> dict[str, Any]:
+    short_answer = _short_answer(answer_text)
+    steps = _evidence_chain_steps(tool_calls)
+    evidence_items = [
+        {
+            "source_path": citation.get("source_path", ""),
+            "span": citation.get("span", ""),
+            "evidence_type": citation.get("evidence_type", ""),
+            "summary": citation.get("summary", ""),
+        }
+        for citation in citations[:12]
+    ]
+    if not evidence_items:
+        evidence_items = [
+            {
+                "source_path": hit.source_path,
+                "span": hit.span,
+                "evidence_type": hit.evidence_type,
+                "summary": hit.summary or hit.text[:240],
+            }
+            for hit in hits[:8]
+        ]
+    return {
+        "short_answer": short_answer,
+        "detail_answer": answer_text,
+        "evidence_chain": {
+            "summary": _evidence_chain_summary(citations, hits, steps),
+            "steps": steps,
+            "citations": evidence_items,
+        },
+    }
+
+
+def _short_answer(answer_text: str, *, limit: int = 280) -> str:
+    text = str(answer_text or "").strip()
+    if not text:
+        return ""
+    for line in text.splitlines():
+        clean = line.strip()
+        if not clean:
+            continue
+        for prefix in ("简要回答：", "简要回答:", "答案：", "答案:"):
+            if clean.startswith(prefix):
+                return _truncate_short(clean[len(prefix) :].strip() or clean, limit=limit)
+    paragraph = next((line.strip() for line in text.splitlines() if line.strip()), text)
+    if len(paragraph) <= limit:
+        return paragraph
+    sentence_match = re.match(r"^(.{1,220}?[。.!?？])", paragraph)
+    if sentence_match:
+        return sentence_match.group(1).strip()
+    return _truncate_short(paragraph, limit=limit)
+
+
+def _truncate_short(text: str, *, limit: int) -> str:
+    clean = " ".join(str(text or "").split())
+    return clean if len(clean) <= limit else clean[: limit - 1].rstrip() + "…"
+
+
+def _evidence_chain_steps(tool_calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    names = {
+        "analyze_question": "分析问题意图",
+        "project_map": "读取项目地图",
+        "plan_queries": "规划检索词",
+        "expand_queries": "扩展检索词",
+        "retrieve": "召回证据",
+        "source_grep": "扫描源文件",
+        "read_mentioned_files": "读取指定文件",
+        "list_candidate_files": "列出候选文件",
+        "inspect_candidate_files": "检查候选文件结构",
+        "read_adjacent_chunks": "读取相邻证据块",
+        "aggregate_evidence": "聚合证据",
+        "rank_evidence": "精排证据",
+        "verify_evidence": "验证证据",
+        "read_evidence": "读取证据片段",
+        "read_only_command": "只读验证",
+        "web_search": "WebSearch 辅助",
+        "compose_answer": "组织最终回答",
+    }
+    steps: list[dict[str, Any]] = []
+    for call in tool_calls:
+        name = str(call.get("name") or "")
+        if name not in names:
+            continue
+        result = call.get("result") if isinstance(call.get("result"), dict) else {}
+        count = result.get("count")
+        if count is None and isinstance(result.get("evidence"), list):
+            count = len(result.get("evidence") or [])
+        if count is None and isinstance(result.get("queries"), list):
+            count = len(result.get("queries") or [])
+        steps.append(
+            {
+                "round": call.get("round"),
+                "name": name,
+                "label": names[name],
+                "count": count,
+            }
+        )
+    return steps
+
+
+def _evidence_chain_summary(citations: list[dict[str, Any]], hits: list[SearchHit], steps: list[dict[str, Any]]) -> str:
+    citation_count = len(citations)
+    hit_count = len(hits)
+    step_count = len(steps)
+    if citation_count or hit_count:
+        return f"共执行 {step_count} 个检索/验证步骤，命中 {hit_count} 条证据，形成 {citation_count} 条引用。"
+    return f"共执行 {step_count} 个步骤，但没有形成可引用证据。"
 
 
 def _analyze_question(question: str, *, client: ChatClient | None) -> dict[str, Any]:
@@ -3329,6 +3642,8 @@ def _compose_llm_answer(
                 "role": "system",
                 "content": (
                     "你是一个基于工具检索证据回答的中文 agent。优先根据 local_evidence 回答。"
+                    "如果 question 中包含上下文，必须遵循其中标注的当前最后一条用户指令；"
+                    "历史上下文只能作为参考，不能覆盖或改写最后一条用户指令。"
                     "使用本地证据时必须引用 source_path 和 span；证据不足或冲突时明确说明。"
                     "web_evidence 只能用于补充外部背景、术语和最新公开信息，使用时必须引用 title 和 url，"
                     "并明确它不是本地知识库证据。不要把 web_evidence 推断成本地文件事实。"
@@ -4294,6 +4609,18 @@ def _web_result_preview(item: WebSearchResult, *, max_text: int = 500) -> dict[s
 
 def _tool_result(item: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in item.items() if key not in {"value"}}
+
+
+def _dedupe_strings(values: list[str]) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        text = str(value).strip()
+        key = text.casefold()
+        if text and key not in seen:
+            seen.add(key)
+            result.append(text)
+    return result
 
 
 def _redact_args(args: dict[str, Any]) -> dict[str, Any]:

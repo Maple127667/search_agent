@@ -17,27 +17,30 @@
         </div>
       </div>
       <nav class="nav">
-        <button data-tab="dashboard" class="active"><span>概览</span></button>
-        <button data-tab="ask"><span>聊天</span></button>
-        <button data-tab="search"><span>检索</span></button>
-        <button data-tab="files"><span>文件</span></button>
-        <button data-tab="memory"><span>记忆</span></button>
-        <button data-tab="inspect"><span>证据</span></button>
-        <button data-tab="jobs"><span>任务</span></button>
-        <button data-tab="settings"><span>设置</span></button>
+        <button data-tab="ask" class="active"><span>聊天</span></button>
       </nav>
-      <div class="side-card">
-        <span class="eyebrow">接口模式</span>
-        <strong>REST / OpenAPI</strong>
-        <p>主入口是统一聊天 API，控制台保留检索、文件、任务等高级面板。</p>
+      <div class="sidebar-footer">
+        <div class="side-card">
+          <span class="eyebrow">接口模式</span>
+          <strong>REST / OpenAPI</strong>
+          <p>主入口是统一聊天 API，文件上下文固定在可调宽右侧栏。</p>
+        </div>
+        <button id="openOverviewDrawer" class="settings-trigger" type="button">
+          <span>概览</span>
+          <strong>状态 / 同步 / 索引</strong>
+        </button>
+        <button id="openSettingsDrawer" class="settings-trigger" type="button">
+          <span>设置</span>
+          <strong>模型 / Token / OpenAPI</strong>
+        </button>
       </div>
     </aside>
 
     <div class="workspace">
       <header class="topbar">
         <div>
-          <span class="eyebrow" id="pageEyebrow">概览</span>
-          <h2 id="pageTitle">知识库状态</h2>
+          <span class="eyebrow" id="pageEyebrow">聊天</span>
+          <h2 id="pageTitle">统一聊天入口</h2>
         </div>
         <div class="token-box">
           <span id="connectionState" class="status-pill warn">未连接</span>
@@ -47,7 +50,136 @@
       </header>
 
       <main>
-        <section id="dashboard" class="pane active" data-title="知识库状态" data-eyebrow="概览">
+        <section id="ask" class="pane active" data-title="统一聊天入口" data-eyebrow="聊天">
+          <div class="layout ask-layout">
+            <article class="panel composer">
+              <div class="panel-title">
+                <h3>主入口</h3>
+                <span>自动分流到工具</span>
+              </div>
+              <textarea id="question" placeholder="可以直接说：帮我记一下 IMU 安装方向 / 搜索校准证据 / 把 reports/summary.md 保存起来 / 我的 apikey 是 sk-... / 发给我 IMU 相关文件"></textarea>
+              <div id="dropZone" class="drop-zone">
+                <input id="fileInput" type="file" multiple />
+                <strong>拖入文件到聊天栏</strong>
+                <span>生成附件占位符；点击发送后，文字和文件会作为同一次聊天请求进入后端。</span>
+                <button id="pickFiles" class="button secondary" type="button">选择文件</button>
+              </div>
+              <div id="uploadStatus" class="upload-status"></div>
+              <div class="form-row">
+                <label>证据数量 <input id="askLimit" type="number" min="1" max="50" value="8" /></label>
+                <label class="switch"><input id="askUseLlm" type="checkbox" /><span id="askUseLlmLabel">使用 LLM 分流与回答</span></label>
+                <label class="switch"><input id="askUseWeb" type="checkbox" /><span id="askUseWebLabel">启用 WebSearch 工具</span></label>
+              </div>
+              <button id="askButton" class="button strong full">发送</button>
+            </article>
+            <article class="panel answer-panel">
+              <div class="panel-title">
+                <h3>Agent 输出</h3>
+                <span id="answerMeta">等待消息</span>
+              </div>
+              <div id="answerOutput" class="answer-box muted">输入一句话，Agent 会判断是存储、检索、问答还是返回文件位置。</div>
+            </article>
+          </div>
+          <details id="answerDetailPanel" class="answer-detail-panel">
+            <summary>
+              <span>详细回复与证据链</span>
+              <strong id="answerDetailSummary">等待回答</strong>
+            </summary>
+            <div class="detail-stack">
+              <article class="panel">
+                <div class="panel-title"><h3>完整回复</h3><span>Detail answer</span></div>
+                <div id="detailAnswerOutput" class="answer-detail-text muted">暂无完整回复。</div>
+              </article>
+              <article class="panel">
+                <div class="panel-title"><h3>证据链</h3><span>Evidence chain</span></div>
+                <div id="evidenceChainOutput" class="evidence-chain"></div>
+              </article>
+              <article class="panel chat-route-panel">
+                <div class="panel-title"><h3>分流与工具调用</h3><span>Router / Tools</span></div>
+                <div id="toolCallOutput" class="tool-call-list"></div>
+              </article>
+              <div class="layout two-columns">
+                <article class="panel">
+                  <div class="panel-title"><h3>引用来源</h3><span>Citations</span></div>
+                  <div id="citationOutput" class="evidence-list"></div>
+                </article>
+                <article class="panel">
+                  <div class="panel-title"><h3>命中证据</h3><span>Hits</span></div>
+                  <div id="hitOutput" class="evidence-list"></div>
+                </article>
+              </div>
+            </div>
+          </details>
+        </section>
+
+        <button id="openFilesPanel" class="files-edge-trigger" type="button" aria-label="打开文件栏">
+          <span>文件</span>
+        </button>
+        <aside id="filesPanel" class="files-panel" aria-hidden="true" aria-label="文件上下文栏">
+          <div id="filesResizeHandle" class="files-resize-handle" title="拖动调整宽度"></div>
+          <header class="files-panel-header">
+            <div>
+              <span class="eyebrow">文件</span>
+              <h2>文件上下文</h2>
+            </div>
+            <button id="closeFilesPanel" class="icon-button" type="button" aria-label="关闭文件栏">×</button>
+          </header>
+
+          <article class="panel files-tree-panel">
+            <div class="panel-title"><h3>文件树</h3><span>点击文件查看详情，点击目录进入下级</span></div>
+            <div class="action-bar">
+              <select id="treeKind">
+                <option value="files">data/files 文件树</option>
+                <option value="normalized">镜像库</option>
+              </select>
+              <input id="treePath" placeholder="子目录路径，可空" />
+              <button id="loadTree" class="button">加载文件树</button>
+            </div>
+            <aside id="treeList" class="file-list"></aside>
+          </article>
+
+          <details id="workspaceRootDetails" class="files-root-details">
+            <summary>
+              <span>动态根目录</span>
+              <strong id="workspaceRootPreview">尚未读取当前根目录。</strong>
+            </summary>
+            <div class="root-settings-body">
+              <input id="workspaceRootPath" placeholder="例如：D:\\资料库\\项目A 或 D:\\Desktop\\files" />
+              <div class="root-actions">
+                <button id="applyWorkspaceRoot" class="button strong">切换根目录</button>
+                <button id="resetWorkspaceRoot" class="button secondary">回到默认</button>
+              </div>
+              <label class="switch"><input id="autoSyncWorkspaceRoot" type="checkbox" checked /><span>切换后自动同步并重建索引</span></label>
+            </div>
+          </details>
+        </aside>
+
+        <div id="nodeDetailBackdrop" class="node-detail-backdrop" hidden></div>
+        <aside id="nodeDetailModal" class="node-detail-modal" aria-hidden="true" aria-label="节点详情">
+          <header class="node-detail-header">
+            <div>
+              <span class="eyebrow">节点详情</span>
+              <h2 id="nodeDetailTitle">未选择文件</h2>
+            </div>
+            <button id="closeNodeDetail" class="icon-button" type="button" aria-label="关闭节点详情">×</button>
+          </header>
+          <pre id="nodeMeta" class="json-panel compact"></pre>
+          <textarea id="nodeEditor" spellcheck="false" placeholder="选择镜像库中的 .md / .json / .txt 文件后可编辑"></textarea>
+          <footer class="node-detail-footer">
+            <span id="nodeEditHint">source 只读，镜像文本可编辑</span>
+            <button id="saveNode" class="button strong" disabled>保存镜像文件</button>
+          </footer>
+        </aside>
+
+        <div id="overviewBackdrop" class="settings-backdrop" hidden></div>
+        <aside id="overviewDrawer" class="settings-drawer" aria-hidden="true" aria-label="知识库概览">
+          <header class="settings-drawer-header">
+            <div>
+              <span class="eyebrow">概览</span>
+              <h2>知识库状态</h2>
+            </div>
+            <button id="closeOverviewDrawer" class="icon-button" type="button" aria-label="关闭概览">×</button>
+          </header>
           <div class="action-bar">
             <button id="refreshDashboard" class="button">刷新状态</button>
             <button id="startSync" class="button strong">启动同步</button>
@@ -72,175 +204,17 @@
             </article>
           </div>
           <pre id="dashboardOutput" class="json-panel compact"></pre>
-        </section>
+        </aside>
 
-        <section id="ask" class="pane" data-title="统一聊天入口" data-eyebrow="聊天">
-          <div class="layout ask-layout">
-            <article class="panel composer">
-              <div class="panel-title">
-                <h3>主入口</h3>
-                <span>自动分流到工具</span>
-              </div>
-              <textarea id="question" placeholder="可以直接说：帮我记一下 IMU 安装方向 / 搜索校准证据 / 把 reports/summary.md 保存起来 / 我的 apikey 是 sk-... / 发给我 IMU 相关文件"></textarea>
-              <div id="dropZone" class="drop-zone">
-                <input id="fileInput" type="file" multiple />
-                <strong>拖入文件到这里</strong>
-                <span>先暂存为附件；点击发送后，文件和文本会一起进入 Agent inbox。</span>
-                <button id="pickFiles" class="button secondary" type="button">选择文件</button>
-              </div>
-              <div id="uploadStatus" class="upload-status"></div>
-              <div class="form-row">
-                <label>证据数量 <input id="askLimit" type="number" min="1" max="50" value="8" /></label>
-                <label class="switch"><input id="askUseLlm" type="checkbox" /><span id="askUseLlmLabel">使用 LLM 分流与回答</span></label>
-                <label class="switch"><input id="askUseWeb" type="checkbox" /><span id="askUseWebLabel">启用 WebSearch 工具</span></label>
-              </div>
-              <button id="askButton" class="button strong full">发送</button>
-            </article>
-            <article class="panel answer-panel">
-              <div class="panel-title">
-                <h3>Agent 输出</h3>
-                <span id="answerMeta">等待消息</span>
-              </div>
-              <div id="answerOutput" class="answer-box muted">输入一句话，Agent 会判断是存储、检索、问答还是返回文件位置。</div>
-            </article>
-          </div>
-          <article class="panel chat-route-panel">
-            <div class="panel-title"><h3>分流与工具调用</h3><span>Router / Tools</span></div>
-            <div id="toolCallOutput" class="tool-call-list"></div>
-          </article>
-          <div class="layout two-columns">
-            <article class="panel">
-              <div class="panel-title"><h3>引用来源</h3><span>Citations</span></div>
-              <div id="citationOutput" class="evidence-list"></div>
-            </article>
-            <article class="panel">
-              <div class="panel-title"><h3>命中证据</h3><span>Hits</span></div>
-              <div id="hitOutput" class="evidence-list"></div>
-            </article>
-          </div>
-        </section>
-
-        <section id="search" class="pane" data-title="多路证据检索" data-eyebrow="检索">
-          <article class="panel">
-            <div class="search-grid">
-              <input id="searchQuery" class="wide-input" placeholder="检索 query / tag / symbol / OCR" />
-              <input id="searchEvidence" placeholder="证据类型" />
-              <input id="searchFileType" placeholder="文件类型" />
-              <input id="searchLimit" type="number" min="1" max="100" value="12" />
-              <button id="searchButton" class="button strong">搜索</button>
+        <div id="settingsBackdrop" class="settings-backdrop" hidden></div>
+        <aside id="settingsDrawer" class="settings-drawer" aria-hidden="true" aria-label="接口与访问设置">
+          <header class="settings-drawer-header">
+            <div>
+              <span class="eyebrow">设置</span>
+              <h2>接口与访问设置</h2>
             </div>
-          </article>
-          <div id="searchOutput" class="result-grid"></div>
-        </section>
-
-        <section id="files" class="pane" data-title="文件树与镜像编辑" data-eyebrow="文件">
-          <article class="panel">
-            <div class="action-bar">
-              <select id="treeKind">
-                <option value="files">data/files 文件树</option>
-                <option value="normalized">镜像库</option>
-              </select>
-              <input id="treePath" placeholder="子目录路径，可空" />
-              <button id="loadTree" class="button">加载文件树</button>
-              <button id="saveNode" class="button strong" disabled>保存镜像文件</button>
-            </div>
-          </article>
-          <div class="file-layout">
-            <aside id="treeList" class="file-list"></aside>
-            <section class="panel file-detail">
-              <div class="panel-title"><h3>节点详情</h3><span id="nodeEditHint">source 只读，镜像文本可编辑</span></div>
-              <pre id="nodeMeta" class="json-panel compact"></pre>
-              <textarea id="nodeEditor" spellcheck="false" placeholder="选择镜像库中的 .md / .json / .txt 文件后可编辑"></textarea>
-            </section>
-          </div>
-        </section>
-
-        <section id="memory" class="pane" data-title="Agent 记忆与主动保存" data-eyebrow="记忆">
-          <div class="layout two-columns">
-            <article class="panel composer">
-              <div class="panel-title"><h3>保存记忆</h3><span>写入镜像库并进入索引</span></div>
-              <label class="field-label">标题</label>
-              <input id="memoryTitle" placeholder="例如：IMU 安装偏好" />
-              <label class="field-label">类型</label>
-              <input id="memoryKind" placeholder="note / preference / decision" value="note" />
-              <label class="field-label">标签，逗号分隔</label>
-              <input id="memoryTags" placeholder="IMU, 安装, 决策" />
-              <label class="field-label">内容</label>
-              <textarea id="memoryContent" placeholder="写下需要 agent 长期记住的事实、偏好、决策或工作记录。"></textarea>
-              <button id="saveMemory" class="button strong full">保存为记忆</button>
-            </article>
-            <article class="panel composer">
-              <div class="panel-title"><h3>保存文件</h3><span>仅允许 _agent_workspace/files</span></div>
-              <label class="field-label">文件路径</label>
-              <input id="agentFilePath" placeholder="notes/plan.md 或 reports/result.json" />
-              <label class="field-label">标签，逗号分隔</label>
-              <input id="agentFileTags" placeholder="计划, 输出, 总结" />
-              <label class="field-label">内容</label>
-              <textarea id="agentFileContent" placeholder="agent 生成的计划、总结、结构化结果等。"></textarea>
-              <button id="saveAgentFile" class="button strong full">保存为 Agent 文件</button>
-            </article>
-          </div>
-          <div class="layout two-columns">
-            <article class="panel">
-              <div class="panel-title"><h3>记忆列表</h3><span>最新在前</span></div>
-              <div class="action-bar"><button id="refreshMemory" class="button">刷新记忆</button></div>
-              <div id="memoryList" class="evidence-list"></div>
-            </article>
-            <article class="panel">
-              <div class="panel-title"><h3>保存结果</h3><span>标准 API 返回</span></div>
-              <pre id="memoryOutput" class="json-panel compact"></pre>
-            </article>
-          </div>
-          <article class="panel model-config-panel">
-            <div class="panel-title"><h3>保存敏感信息</h3><span>不进入检索索引，不回显明文</span></div>
-            <div class="model-grid">
-              <div class="config-group">
-                <label class="field-label">名称</label>
-                <input id="secretName" placeholder="例如：我的 OpenAI API Key" />
-                <label class="field-label">范围</label>
-                <input id="secretScope" placeholder="general / openai / deepseek" value="general" />
-                <label class="field-label">标签，逗号分隔</label>
-                <input id="secretTags" placeholder="api, openai, personal" />
-                <label class="field-label">密钥 / Token</label>
-                <input id="secretValue" type="password" placeholder="sk-..." autocomplete="off" />
-                <button id="saveSecret" class="button strong full">保存到敏感信息库</button>
-              </div>
-              <div class="config-group">
-                <div class="panel-title"><h3>敏感信息列表</h3><span>当前 Web 为高权限视图</span></div>
-                <button id="refreshSecrets" class="button secondary">刷新敏感信息</button>
-                <p class="hint">低权限接口保留为 <code>/api/public/secrets</code>，只返回遮蔽值。</p>
-                <div id="secretList" class="evidence-list"></div>
-              </div>
-            </div>
-          </article>
-        </section>
-
-        <section id="inspect" class="pane" data-title="证据结构查看" data-eyebrow="证据">
-          <article class="panel">
-            <div class="search-grid inspect-grid">
-              <input id="inspectPath" class="wide-input" placeholder="source path / normalized path / manifest path" />
-              <button id="inspectButton" class="button strong">查看证据</button>
-            </div>
-          </article>
-          <div id="inspectOutput" class="inspect-view"></div>
-        </section>
-
-        <section id="jobs" class="pane" data-title="后台任务" data-eyebrow="任务">
-          <article class="panel">
-            <div class="action-bar">
-              <button id="refreshJobs" class="button">刷新任务</button>
-              <button id="quickSync" class="button strong">快速同步</button>
-              <button id="quickIndex" class="button secondary">快速建索引</button>
-              <button id="quickBenchmark" class="button secondary">运行能力验收</button>
-            </div>
-          </article>
-          <div class="layout jobs-layout">
-            <div id="jobList" class="job-list"></div>
-            <pre id="jobDetail" class="json-panel"></pre>
-          </div>
-        </section>
-
-        <section id="settings" class="pane" data-title="接口与访问设置" data-eyebrow="设置">
+            <button id="closeSettingsDrawer" class="icon-button" type="button" aria-label="关闭设置">×</button>
+          </header>
           <div class="layout two-columns">
             <article class="panel">
               <div class="panel-title"><h3>访问令牌</h3><span>仅保存在当前浏览器</span></div>
@@ -315,7 +289,7 @@
             <div id="capabilityOutput" class="capability-grid"></div>
           </article>
           <pre id="settingsOutput" class="json-panel compact"></pre>
-        </section>
+        </aside>
       </main>
     </div>
   </div>

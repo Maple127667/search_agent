@@ -93,6 +93,34 @@ class FakeWebSearchClient:
         ][:limit]
 
 
+class FakeStoragePlannerClient:
+    def chat(self, messages, *, max_tokens=1024, temperature=0.2):
+        system = messages[0]["content"]
+        if "Route the user message" in system:
+            return json.dumps(
+                {
+                    "action": "save_memory",
+                    "args": {
+                        "title": "饮食偏好",
+                        "content": "记住我喜欢吃火锅",
+                        "kind": "note",
+                        "tags": ["chat_memory"],
+                    },
+                },
+                ensure_ascii=False,
+            )
+        if "规划自动存储分类" in system:
+            return json.dumps(
+                {
+                    "category": "饮食偏好",
+                    "tags": ["food", "preference"],
+                    "reason": "用户表达了个人饮食偏好。",
+                },
+                ensure_ascii=False,
+            )
+        return "{}"
+
+
 def test_sync_normalizes_text_code_image_video_and_spreadsheet(tmp_path: Path, monkeypatch) -> None:
     source = tmp_path / "source"
     normalized = tmp_path / "normalized"
@@ -1690,6 +1718,25 @@ def test_chat_can_teach_query_expansion_knowledge_without_code_bias(tmp_path: Pa
 
     assert "gripper" in " ".join(expanded["result"]["queries"]).casefold()
     assert any(citation["source_path"] == "robot.py" for citation in result.result["citations"])
+
+
+def test_storage_plan_uses_dynamic_directory_without_user_namespace(tmp_path: Path) -> None:
+    normalized = tmp_path / "normalized"
+    normalized.mkdir()
+
+    saved = chat(
+        normalized,
+        "记住我喜欢吃火锅",
+        router_client=FakeStoragePlannerClient(),
+        limit=5,
+    )
+
+    assert saved.action == "save_memory"
+    assert saved.result["category"] == "饮食偏好"
+    assert saved.result["path"].startswith("_agent_workspace/memory/饮食偏好/")
+    assert "_agent_workspace/users/" not in saved.result["path"]
+    assert any(item["name"] == "storage_plan" for item in saved.tool_calls)
+    assert (normalized / saved.result["path"]).exists()
 
 
 def test_code_implementation_question_returns_code_block(tmp_path: Path) -> None:

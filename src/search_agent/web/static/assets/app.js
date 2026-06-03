@@ -5,18 +5,12 @@ let latestStats = null;
 let pendingFiles = [];
 let llmDefaultApplied = false;
 let chatHistory = [];
+let workspaceRootValue = "";
 
 const $ = id => document.getElementById(id);
 
 const tabLabels = {
-  dashboard: ["概览", "知识库状态"],
   ask: ["聊天", "统一聊天入口"],
-  search: ["检索", "多路证据检索"],
-  files: ["文件", "文件树与镜像编辑"],
-  memory: ["记忆", "Agent 记忆与主动保存"],
-  inspect: ["证据", "证据结构查看"],
-  jobs: ["任务", "后台任务"],
-  settings: ["设置", "接口与访问设置"]
 };
 
 function headers() {
@@ -67,6 +61,117 @@ function brief(value, max = 360) {
   return text.length > max ? `${text.slice(0, max - 1)}...` : text;
 }
 
+function currentWorkspaceRoot() {
+  return workspaceRootValue.trim();
+}
+
+function syncWorkspaceRootControls(workspace) {
+  workspaceRootValue = String(workspace?.source_root || workspace?.files_root || "");
+  if ($("workspaceRootPath")) $("workspaceRootPath").value = workspaceRootValue;
+  renderWorkspaceRootPreview(workspace);
+}
+
+function renderWorkspaceRootPreview(workspace = latestWorkspace) {
+  const root = currentWorkspaceRoot();
+  const normalized = workspace?.normalized_root || "";
+  const text = root
+    ? `当前根目录：${root}。镜像库：${normalized || "尚未读取"}。切换根目录会改变聊天、检索、文件树、同步和索引的工作区。`
+    : "尚未读取当前根目录。";
+  if ($("workspaceRootPreview")) $("workspaceRootPreview").textContent = text;
+}
+
+async function applyWorkspaceRoot() {
+  const root = $("workspaceRootPath").value.trim();
+  if (!root) return;
+  const updated = await api("/api/workspace/root", {
+    method: "PUT",
+    body: JSON.stringify({ source_root: root })
+  });
+  latestWorkspace = updated;
+  syncWorkspaceRootControls(updated);
+  await refreshDashboard();
+  await loadTree();
+  if ($("autoSyncWorkspaceRoot")?.checked) {
+    await submitJob("sync", {});
+    await refreshDashboard();
+  }
+}
+
+async function resetWorkspaceRoot() {
+  const fallback = latestWorkspace?.default_source_root || latestWorkspace?.files_root || "";
+  if (!fallback) return;
+  $("workspaceRootPath").value = fallback;
+  await applyWorkspaceRoot();
+}
+
+function openFilesPanel() {
+  const panel = $("filesPanel");
+  panel.classList.add("open");
+  panel.setAttribute("aria-hidden", "false");
+  document.body.classList.add("files-panel-open");
+  renderWorkspaceRootPreview();
+  loadTree();
+}
+
+function closeFilesPanel() {
+  const panel = $("filesPanel");
+  panel.classList.remove("open");
+  panel.setAttribute("aria-hidden", "true");
+  document.body.classList.remove("files-panel-open");
+}
+
+function openNodeDetail() {
+  $("nodeDetailModal").classList.add("open");
+  $("nodeDetailModal").setAttribute("aria-hidden", "false");
+  $("nodeDetailBackdrop").hidden = false;
+}
+
+function closeNodeDetail() {
+  $("nodeDetailModal").classList.remove("open");
+  $("nodeDetailModal").setAttribute("aria-hidden", "true");
+  $("nodeDetailBackdrop").hidden = true;
+}
+
+function openOverviewDrawer() {
+  closeSettingsDrawer();
+  const drawer = $("overviewDrawer");
+  const backdrop = $("overviewBackdrop");
+  drawer.classList.add("open");
+  drawer.setAttribute("aria-hidden", "false");
+  backdrop.hidden = false;
+  document.body.classList.add("settings-open");
+  refreshDashboard();
+}
+
+function closeOverviewDrawer() {
+  const drawer = $("overviewDrawer");
+  const backdrop = $("overviewBackdrop");
+  drawer.classList.remove("open");
+  drawer.setAttribute("aria-hidden", "true");
+  backdrop.hidden = true;
+  document.body.classList.remove("settings-open");
+}
+
+function openSettingsDrawer() {
+  closeOverviewDrawer();
+  const drawer = $("settingsDrawer");
+  const backdrop = $("settingsBackdrop");
+  drawer.classList.add("open");
+  drawer.setAttribute("aria-hidden", "false");
+  backdrop.hidden = false;
+  document.body.classList.add("settings-open");
+  refreshSettings();
+}
+
+function closeSettingsDrawer() {
+  const drawer = $("settingsDrawer");
+  const backdrop = $("settingsBackdrop");
+  drawer.classList.remove("open");
+  drawer.setAttribute("aria-hidden", "true");
+  backdrop.hidden = true;
+  document.body.classList.remove("settings-open");
+}
+
 function renderChips(items, extraClass = "") {
   return (items || []).slice(0, 8).map(item => `<span class="chip ${extraClass}">${escapeHtml(item)}</span>`).join("");
 }
@@ -78,7 +183,6 @@ document.querySelectorAll(".nav button").forEach(button => {
     const [eyebrow, title] = tabLabels[button.dataset.tab] || ["", ""];
     $("pageEyebrow").textContent = eyebrow;
     $("pageTitle").textContent = title;
-    if (button.dataset.tab === "jobs") refreshJobs();
   });
 });
 
@@ -88,6 +192,7 @@ async function refreshDashboard() {
     const [workspace, stats, jobs] = await Promise.all([api("/api/workspace"), api("/api/stats"), api("/api/jobs")]);
     latestWorkspace = workspace;
     latestStats = stats;
+    syncWorkspaceRootControls(workspace);
     renderMetrics(stats, jobs);
     renderWorkspace(workspace, stats);
     renderRecentJobs(jobs.jobs || []);
@@ -181,6 +286,16 @@ function renderEmpty(el, text) {
 
 function renderUploadStatus(items) {
   const target = $("uploadStatus");
+  renderStatusList(target, items);
+}
+
+function renderFileUploadStatus(items) {
+  const target = $("fileUploadStatus");
+  renderStatusList(target, items);
+}
+
+function renderStatusList(target, items) {
+  if (!target) return;
   if (!items.length) {
     target.innerHTML = "";
     return;
@@ -195,7 +310,6 @@ function renderUploadStatus(items) {
 
 async function submitJob(type, options = {}) {
   const job = await api("/api/jobs", { method: "POST", body: JSON.stringify({ type, options }) });
-  await refreshJobs();
   return job;
 }
 
@@ -208,52 +322,39 @@ function stageFiles(fileList) {
   if (!files.length) return;
   pendingFiles.push(...files);
   renderUploadStatus(pendingFiles.map(file => ({
-    label: `等待发送：${file.name}`,
-    detail: `${file.size} bytes`
+    label: `附件：${file.name}`,
+    detail: `${file.size} bytes · 将随下一条消息一起发送`
   })));
   $("answerOutput").className = "answer-box";
-  $("answerOutput").textContent = `已暂存 ${pendingFiles.length} 个文件。写好文本后点击“发送”，文件会和文本一起进入 Agent。`;
-  $("answerMeta").textContent = "附件已暂存";
+  $("answerOutput").textContent = `已添加 ${pendingFiles.length} 个附件。写好文字后点击“发送”，后端会一次性接收文字和文件。`;
+  $("answerMeta").textContent = "附件占位符已生成";
 }
 
-async function uploadPendingFiles() {
+async function preparePendingAttachments() {
   const files = pendingFiles.slice();
   if (!files.length) return [];
-  const statuses = files.map(file => ({ label: `等待上传：${file.name}`, detail: `${file.size} bytes` }));
+  const statuses = files.map(file => ({ label: `准备附件：${file.name}`, detail: `${file.size} bytes` }));
   renderUploadStatus(statuses);
-  const uploaded = [];
+  const attachments = [];
   for (let index = 0; index < files.length; index += 1) {
     const file = files[index];
-    statuses[index] = { label: `正在上传：${file.name}`, detail: "读取文件" };
+    statuses[index] = { label: `正在读取：${file.name}`, detail: "生成聊天附件" };
     renderUploadStatus(statuses);
     try {
       const content = await fileToBase64(file);
-      const data = await api("/api/uploads", {
-        method: "POST",
-        body: JSON.stringify({
-          filename: file.name,
-          content_base64: content,
-          tags: ["drag_upload"],
-          llm_normalize: $("askUseLlm").checked
-        })
+      attachments.push({
+        filename: file.name,
+        content_base64: content,
+        tags: ["chat_attachment"],
+        llm_normalize: $("askUseLlm").checked
       });
-      uploaded.push(data);
-      statuses[index] = { label: `已加入索引：${file.name}`, detail: data.source_path };
+      statuses[index] = { label: `已就绪：${file.name}`, detail: "等待随消息提交" };
     } catch (err) {
-      statuses[index] = { label: `上传失败：${file.name}`, detail: err.message || String(err) };
+      statuses[index] = { label: `读取失败：${file.name}`, detail: err.message || String(err) };
     }
     renderUploadStatus(statuses);
   }
-  if (uploaded.length) {
-    pendingFiles = [];
-    $("fileInput").value = "";
-    $("answerOutput").className = "answer-box";
-    $("answerOutput").textContent = `已上传 ${uploaded.length} 个文件，并完成归一化与索引。正在继续处理文本消息。`;
-    $("answerMeta").textContent = "文件已上传";
-    renderToolCalls([{ name: "upload_file", args: { files: uploaded.map(item => item.source_path) } }], "upload_file", { uploads: uploaded });
-    await refreshDashboard();
-  }
-  return uploaded;
+  return attachments;
 }
 
 function fileToBase64(file) {
@@ -270,13 +371,13 @@ async function askQuestion() {
   out.className = "answer-box";
   out.textContent = "正在判断意图并调用工具...";
   $("answerMeta").textContent = "处理中";
+  $("answerDetailSummary").textContent = "正在构建证据链";
+  $("detailAnswerOutput").textContent = "正在等待完整回复...";
   renderEmpty($("toolCallOutput"), "正在分流...");
+  renderEmpty($("evidenceChainOutput"), "正在组织证据链...");
   try {
-    const uploaded = await uploadPendingFiles();
-    const uploadContext = uploaded.length
-      ? `\n\n已上传文件：${uploaded.map(item => `${item.filename}（${item.source_path}）`).join("、")}。请把这些文件作为本次问题的证据。`
-      : "";
-    const message = `${$("question").value}${uploadContext}`.trim() || "请总结刚才上传的文件。";
+    const attachments = await preparePendingAttachments();
+    const message = $("question").value.trim() || (attachments.length ? "请总结这些附件。" : "");
     const data = await api("/api/chat", {
       method: "POST",
       body: JSON.stringify({
@@ -284,15 +385,28 @@ async function askQuestion() {
         limit: Number($("askLimit").value || 8),
         use_llm: $("askUseLlm").checked,
         use_web_search: $("askUseWeb")?.checked || false,
+        attachments,
         history: chatHistory.slice(-8)
       })
     });
+    if (attachments.length) {
+      pendingFiles = [];
+      $("fileInput").value = "";
+      renderUploadStatus((data.attachments || []).map(item => ({
+        label: `已随消息处理：${item.filename}`,
+        detail: item.source_path
+      })));
+      await refreshDashboard();
+    }
     const result = data.result || {};
     chatHistory.push({ role: "user", content: message });
     chatHistory.push({ role: "assistant", content: data.message || "", action: data.action, result });
     chatHistory = chatHistory.slice(-12);
-    out.textContent = data.message || "";
+    out.textContent = result.short_answer || data.message || "";
     $("answerMeta").textContent = `${actionLabel(data.action)} · ${(result.citations || []).length} 条引用 · ${(result.hits || []).length} 条命中`;
+    $("answerDetailSummary").textContent = `${(result.evidence_chain?.steps || []).length} 个步骤 · ${(result.citations || []).length} 条引用 · ${(result.hits || []).length} 条命中`;
+    renderDetailAnswer(result.detail_answer || result.answer || data.message || "");
+    renderEvidenceChain(result.evidence_chain || {}, data.tool_calls || []);
     renderToolCalls(data.tool_calls || [], data.action, result);
     renderCitations(result.citations || []);
     if ((result.files || []).length) {
@@ -300,11 +414,57 @@ async function askQuestion() {
     } else {
       renderHits($("hitOutput"), result.hits || []);
     }
-    if (data.action === "save_memory") await refreshMemory();
-    if (data.action === "save_secret") await refreshSecrets();
   } catch (err) {
     showError(out, err);
   }
+}
+
+function renderDetailAnswer(text) {
+  const target = $("detailAnswerOutput");
+  target.className = "answer-detail-text";
+  target.textContent = text || "暂无完整回复。";
+}
+
+function renderEvidenceChain(chain, toolCalls) {
+  const target = $("evidenceChainOutput");
+  const steps = chain.steps || [];
+  const citations = chain.citations || [];
+  const summary = chain.summary || "";
+  if (!summary && !steps.length && !citations.length && !toolCalls.length) {
+    renderEmpty(target, "暂无证据链。");
+    return;
+  }
+  const stepHtml = steps.length
+    ? steps.map(step => `
+      <div class="chain-step">
+        <span class="chip blue">#${escapeHtml(step.round ?? "-")}</span>
+        <strong>${escapeHtml(step.label || actionLabel(step.name))}</strong>
+        ${step.count !== undefined && step.count !== null ? `<span>${escapeHtml(step.count)} 项</span>` : ""}
+      </div>
+    `).join("")
+    : `<div class="empty-state compact-empty">没有工具步骤。</div>`;
+  const citationHtml = citations.length
+    ? citations.map(item => `
+      <div class="chain-citation">
+        <code>${escapeHtml(item.source_path || "")}</code>
+        <span>${escapeHtml(item.span || "")}</span>
+        <p>${escapeHtml(brief(item.summary || "", 180))}</p>
+      </div>
+    `).join("")
+    : `<div class="empty-state compact-empty">没有可引用证据。</div>`;
+  target.innerHTML = `
+    <p class="chain-summary">${escapeHtml(summary)}</p>
+    <div class="chain-grid">
+      <section>
+        <h4>工具链步骤</h4>
+        <div class="chain-list">${stepHtml}</div>
+      </section>
+      <section>
+        <h4>关键证据</h4>
+        <div class="chain-list">${citationHtml}</div>
+      </section>
+    </div>
+  `;
 }
 
 function actionLabel(action) {
@@ -320,6 +480,7 @@ function actionLabel(action) {
     save_secret: "保存敏感信息",
     upload_file: "上传文件",
     select_entry: "选择入口",
+    receive_attachments: "接收附件",
     compose_message: "原生回答",
     llm_config_warning: "模型配置提示",
     plan_queries: "规划查询",
@@ -412,25 +573,6 @@ function renderFileCandidates(target, files) {
   `).join("");
 }
 
-async function runSearch() {
-  const out = $("searchOutput");
-  out.innerHTML = `<div class="empty-state">正在搜索...</div>`;
-  try {
-    const data = await api("/api/search", {
-      method: "POST",
-      body: JSON.stringify({
-        query: $("searchQuery").value,
-        limit: Number($("searchLimit").value || 12),
-        evidence_type: $("searchEvidence").value || null,
-        file_type: $("searchFileType").value || null
-      })
-    });
-    renderHits(out, data.hits || []);
-  } catch (err) {
-    showError(out, err);
-  }
-}
-
 async function loadTree() {
   const list = $("treeList");
   list.innerHTML = `<div class="empty-state">正在加载文件树...</div>`;
@@ -443,10 +585,42 @@ async function loadTree() {
       return;
     }
     list.innerHTML = "";
+    if (path) {
+      const up = document.createElement("button");
+      up.className = "tree-item tree-item-up";
+      up.innerHTML = `
+        <span class="tree-icon">↑</span>
+        <span class="tree-main">
+          <strong>上一级</strong>
+          <small>${escapeHtml(parentPath(path) || "根目录")}</small>
+        </span>
+      `;
+      up.onclick = () => {
+        $("treePath").value = parentPath(path);
+        loadTree();
+      };
+      list.appendChild(up);
+    }
     for (const entry of data.entries || []) {
       const btn = document.createElement("button");
-      btn.innerHTML = `<strong>${entry.type === "folder" ? "目录" : "文件"}</strong> ${escapeHtml(entry.path)}<br><span>${escapeHtml(entry.suffix || "")} ${entry.size ? `${entry.size} bytes` : ""}</span>`;
-      btn.onclick = () => loadNode(kind, entry.path);
+      const isFolder = entry.type === "folder";
+      btn.className = `tree-item ${isFolder ? "folder" : "file"}`;
+      btn.innerHTML = `
+        <span class="tree-icon">${isFolder ? "DIR" : "FILE"}</span>
+        <span class="tree-main">
+          <strong>${escapeHtml(baseName(entry.path))}</strong>
+          <small>${escapeHtml(entry.path)}</small>
+        </span>
+        <span class="tree-meta">${escapeHtml(isFolder ? "目录" : formatBytes(entry.size, entry.suffix))}</span>
+      `;
+      btn.onclick = () => {
+        if (isFolder) {
+          $("treePath").value = entry.path;
+          loadTree();
+          return;
+        }
+        loadNode(kind, entry.path);
+      };
       list.appendChild(btn);
     }
   } catch (err) {
@@ -454,10 +628,35 @@ async function loadTree() {
   }
 }
 
+function baseName(path) {
+  const parts = String(path || "").split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || String(path || "根目录");
+}
+
+function parentPath(path) {
+  const parts = String(path || "").split(/[\\/]/).filter(Boolean);
+  parts.pop();
+  return parts.join("/");
+}
+
+function formatBytes(size, suffix = "") {
+  if (!size) return suffix || "文件";
+  const units = ["B", "KB", "MB", "GB"];
+  let value = Number(size || 0);
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return `${value >= 10 || unit === 0 ? Math.round(value) : value.toFixed(1)} ${units[unit]}${suffix ? ` · ${suffix}` : ""}`;
+}
+
 async function loadNode(kind, path) {
   currentNode = null;
   $("nodeEditor").value = "";
   $("saveNode").disabled = true;
+  $("nodeDetailTitle").textContent = baseName(path);
+  openNodeDetail();
   try {
     const data = await api(`/api/files/node?kind=${encodeURIComponent(kind)}&path=${encodeURIComponent(path)}&max_chars=200000`);
     currentNode = data;
@@ -487,26 +686,6 @@ async function saveCurrentNode() {
   }
 }
 
-async function inspectPath() {
-  const out = $("inspectOutput");
-  out.innerHTML = `<div class="empty-state">正在读取证据结构...</div>`;
-  try {
-    const data = await api(`/api/inspect?path=${encodeURIComponent($("inspectPath").value)}`);
-    out.innerHTML = `
-      <article class="panel">
-        <div class="panel-title"><h3>Manifest</h3><span>${escapeHtml(data.manifest_path || "")}</span></div>
-        <pre class="json-panel compact">${escapeHtml(JSON.stringify(data.manifest, null, 2))}</pre>
-      </article>
-      <article class="panel">
-        <div class="panel-title"><h3>Attributes</h3><span>${(data.attributes?.chunks || []).length} chunks</span></div>
-        <pre class="json-panel compact">${escapeHtml(JSON.stringify(data.attributes, null, 2))}</pre>
-      </article>
-    `;
-  } catch (err) {
-    out.innerHTML = `<div class="error-text">${escapeHtml(err.message || err)}</div>`;
-  }
-}
-
 function splitTags(value) {
   return String(value || "")
     .split(/[,，]/)
@@ -514,112 +693,9 @@ function splitTags(value) {
     .filter(Boolean);
 }
 
-async function saveMemory() {
-  const out = $("memoryOutput");
-  try {
-    const item = await api("/api/memory", {
-      method: "POST",
-      body: JSON.stringify({
-        title: $("memoryTitle").value,
-        kind: $("memoryKind").value || "note",
-        tags: splitTags($("memoryTags").value),
-        content: $("memoryContent").value
-      })
-    });
-    showJson(out, item);
-    await refreshMemory();
-  } catch (err) {
-    showError(out, err);
-  }
-}
-
-async function saveAgentFile() {
-  const out = $("memoryOutput");
-  try {
-    const item = await api("/api/agent-files", {
-      method: "POST",
-      body: JSON.stringify({
-        path: $("agentFilePath").value,
-        tags: splitTags($("agentFileTags").value),
-        content: $("agentFileContent").value
-      })
-    });
-    showJson(out, item);
-  } catch (err) {
-    showError(out, err);
-  }
-}
-
-async function saveSecret() {
-  const out = $("memoryOutput");
-  try {
-    const item = await api("/api/secrets", {
-      method: "POST",
-      body: JSON.stringify({
-        name: $("secretName").value,
-        value: $("secretValue").value,
-        scope: $("secretScope").value || "general",
-        tags: splitTags($("secretTags").value)
-      })
-    });
-    $("secretValue").value = "";
-    showJson(out, item);
-    await refreshSecrets();
-  } catch (err) {
-    showError(out, err);
-  }
-}
-
-async function refreshSecrets() {
-  const list = $("secretList");
-  try {
-    const data = await api("/api/secrets");
-    if (!(data.items || []).length) {
-      renderEmpty(list, "暂无敏感信息。");
-      return;
-    }
-    list.innerHTML = data.items.map(item => `
-      <div class="evidence-card">
-        <header>
-          <h4>${escapeHtml(item.name)}</h4>
-          <span class="chip amber">${escapeHtml(item.scope)}</span>
-        </header>
-        <div class="chip-row">${renderChips(item.tags || [], "gray")}</div>
-        <p><strong>明文：</strong><code>${escapeHtml(item.value || "")}</code></p>
-        <p><strong>低权限显示：</strong><code>${escapeHtml(item.masked_value || "")}</code></p>
-      </div>
-    `).join("");
-  } catch (err) {
-    list.innerHTML = `<div class="error-text">${escapeHtml(err.message || err)}</div>`;
-  }
-}
-
-async function refreshMemory() {
-  const list = $("memoryList");
-  try {
-    const data = await api("/api/memory");
-    if (!(data.items || []).length) {
-      renderEmpty(list, "暂无记忆。");
-      return;
-    }
-    list.innerHTML = data.items.map(item => `
-      <div class="evidence-card">
-        <header>
-          <h4>${escapeHtml(item.title)}</h4>
-          <span class="chip">${escapeHtml(item.kind)}</span>
-        </header>
-        <div class="chip-row">${renderChips(item.tags || [], "gray")}</div>
-        <p>${escapeHtml(item.summary || "")}</p>
-        <p><code>${escapeHtml(item.path || "")}</code></p>
-      </div>
-    `).join("");
-  } catch (err) {
-    list.innerHTML = `<div class="error-text">${escapeHtml(err.message || err)}</div>`;
-  }
-}
-
 async function refreshJobs() {
   const list = $("jobList");
+  if (!list) return;
   try {
     const data = await api("/api/jobs");
     if (!(data.jobs || []).length) {
@@ -806,31 +882,48 @@ function saveTokenFrom(value) {
 $("refreshDashboard").onclick = refreshDashboard;
 $("startSync").onclick = () => submitJob("sync", { llm_normalize: $("syncLlm").checked }).then(refreshDashboard);
 $("startIndex").onclick = () => submitJob("index").then(refreshDashboard);
-$("quickSync").onclick = () => submitJob("sync", {}).then(refreshDashboard);
-$("quickIndex").onclick = () => submitJob("index", {}).then(refreshDashboard);
-$("quickBenchmark").onclick = () => submitJob("benchmark", { summary_only: false }).then(refreshDashboard);
 $("askButton").onclick = askQuestion;
 $("pickFiles").onclick = () => $("fileInput").click();
 $("fileInput").onchange = event => uploadFiles(event.target.files);
-$("searchButton").onclick = runSearch;
+$("applyWorkspaceRoot").onclick = applyWorkspaceRoot;
+$("resetWorkspaceRoot").onclick = resetWorkspaceRoot;
 $("loadTree").onclick = loadTree;
 $("saveNode").onclick = saveCurrentNode;
-$("inspectButton").onclick = inspectPath;
-$("saveMemory").onclick = saveMemory;
-$("saveAgentFile").onclick = saveAgentFile;
-$("refreshMemory").onclick = refreshMemory;
-$("saveSecret").onclick = saveSecret;
-$("refreshSecrets").onclick = refreshSecrets;
-$("refreshJobs").onclick = refreshJobs;
+$("closeNodeDetail").onclick = closeNodeDetail;
+$("nodeDetailBackdrop").onclick = closeNodeDetail;
 $("refreshSettings").onclick = refreshSettings;
+$("openFilesPanel").onclick = openFilesPanel;
+$("closeFilesPanel").onclick = closeFilesPanel;
+$("openOverviewDrawer").onclick = openOverviewDrawer;
+$("closeOverviewDrawer").onclick = closeOverviewDrawer;
+$("overviewBackdrop").onclick = closeOverviewDrawer;
+$("openSettingsDrawer").onclick = openSettingsDrawer;
+$("closeSettingsDrawer").onclick = closeSettingsDrawer;
+$("settingsBackdrop").onclick = closeSettingsDrawer;
 $("saveToken").onclick = () => saveTokenFrom($("apiToken").value);
 $("saveTokenTop").onclick = () => saveTokenFrom($("apiTokenTop").value);
 $("loadModelConfig").onclick = loadModelConfig;
 $("saveModelConfig").onclick = saveModelConfig;
 $("loadCapabilities").onclick = loadCapabilities;
 
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape" && $("filesPanel").classList.contains("open")) {
+    closeFilesPanel();
+  }
+  if (event.key === "Escape" && $("nodeDetailModal").classList.contains("open")) {
+    closeNodeDetail();
+  }
+  if (event.key === "Escape" && $("overviewDrawer").classList.contains("open")) {
+    closeOverviewDrawer();
+  }
+  if (event.key === "Escape" && $("settingsDrawer").classList.contains("open")) {
+    closeSettingsDrawer();
+  }
+});
+
 $("apiToken").value = token;
 $("apiTokenTop").value = token;
+renderWorkspaceRootPreview();
 if (!token) setConnection("warn", "需要令牌");
 refreshDashboard();
 
@@ -850,3 +943,56 @@ for (const eventName of ["dragleave", "drop"]) {
   });
 }
 dropZone.addEventListener("drop", event => uploadFiles(event.dataTransfer.files));
+
+const questionBox = $("question");
+for (const eventName of ["dragenter", "dragover"]) {
+  questionBox.addEventListener(eventName, event => {
+    if (!event.dataTransfer?.files?.length) return;
+    event.preventDefault();
+    event.stopPropagation();
+    dropZone.classList.add("dragging");
+  });
+}
+for (const eventName of ["dragleave", "drop"]) {
+  questionBox.addEventListener(eventName, event => {
+    if (!event.dataTransfer?.files?.length) return;
+    event.preventDefault();
+    event.stopPropagation();
+    dropZone.classList.remove("dragging");
+    if (eventName === "drop") uploadFiles(event.dataTransfer.files);
+  });
+}
+
+function initFilesPanelResize() {
+  const handle = $("filesResizeHandle");
+  const stored = Number(localStorage.getItem("searchAgentFilesPanelWidth") || 0);
+  if (stored) document.documentElement.style.setProperty("--files-panel-width", `${stored}px`);
+  let resizing = false;
+
+  handle.addEventListener("pointerdown", event => {
+    resizing = true;
+    document.body.classList.add("files-resizing");
+    handle.setPointerCapture(event.pointerId);
+  });
+
+  handle.addEventListener("pointermove", event => {
+    if (!resizing) return;
+    const maxWidth = Math.min(920, window.innerWidth - 280);
+    const width = Math.min(Math.max(window.innerWidth - event.clientX, 360), maxWidth);
+    document.documentElement.style.setProperty("--files-panel-width", `${width}px`);
+    localStorage.setItem("searchAgentFilesPanelWidth", String(Math.round(width)));
+  });
+
+  handle.addEventListener("pointerup", event => {
+    resizing = false;
+    document.body.classList.remove("files-resizing");
+    handle.releasePointerCapture(event.pointerId);
+  });
+
+  handle.addEventListener("pointercancel", () => {
+    resizing = false;
+    document.body.classList.remove("files-resizing");
+  });
+}
+
+initFilesPanelResize();

@@ -417,6 +417,79 @@ def test_web_memory_and_agent_files_are_saved_and_searchable(tmp_path: Path) -> 
     assert search["hits"][0]["source_path"].startswith("_agent_workspace/memory/")
 
 
+def test_web_workspace_root_can_be_switched_at_runtime(tmp_path: Path) -> None:
+    source_a = tmp_path / "source_a"
+    source_b = tmp_path / "source_b"
+    normalized = tmp_path / "normalized"
+    source_a.mkdir()
+    source_b.mkdir()
+    (source_b / "root_note.txt").write_text("DynamicRootNeedle lives here.", encoding="utf-8")
+    client = TestClient(create_app(source_root=source_a, normalized_root=normalized, api_token="secret"))
+
+    switched = client.put(
+        "/api/workspace/root",
+        headers=_auth(),
+        json={"source_root": str(source_b)},
+    )
+    assert switched.status_code == 200
+    workspace = switched.json()
+    assert Path(workspace["source_root"]) == source_b.resolve()
+    assert Path(workspace["normalized_root"]).parent.name == "workspaces"
+
+    tree = client.get("/api/files/tree?kind=files", headers=_auth()).json()
+    assert any(item["path"] == "root_note.txt" for item in tree["entries"])
+
+    uploaded = client.post(
+        "/api/uploads",
+        headers=_auth(),
+        json={
+            "filename": "chat.txt",
+            "content_base64": base64.b64encode("Switched root upload".encode("utf-8")).decode("ascii"),
+            "tags": [],
+        },
+    ).json()
+    assert (source_b / uploaded["stored_path"]).exists()
+    assert not (source_a / uploaded["stored_path"]).exists()
+    assert (Path(workspace["normalized_root"]) / f"{uploaded['source_path']}.md").exists()
+
+
+def test_web_dynamic_directory_routes_memory_and_agent_files(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    client = TestClient(create_app(source_root=source, normalized_root=normalized, api_token="secret"))
+
+    chat_saved = client.post(
+        "/api/chat",
+        headers=_auth(),
+        json={"message": "帮我记一下我喜欢吃火锅", "limit": 5, "storage_directory": "饮食偏好"},
+    )
+    assert chat_saved.status_code == 200
+    assert chat_saved.json()["result"]["path"].startswith("_agent_workspace/memory/饮食偏好/")
+
+    direct_memory = client.post(
+        "/api/memory",
+        headers=_auth(),
+        json={
+            "title": "周报偏好",
+            "kind": "note",
+            "category": "周报资料",
+            "tags": [],
+            "content": "用户希望周报按自然周整理。",
+        },
+    )
+    assert direct_memory.status_code == 200
+    assert direct_memory.json()["path"].startswith("_agent_workspace/memory/周报资料/")
+
+    agent_file = client.post(
+        "/api/agent-files",
+        headers=_auth(),
+        json={"path": "summary.md", "directory": "周报资料", "content": "# Summary\n\n周报资料归档。", "tags": []},
+    )
+    assert agent_file.status_code == 200
+    assert agent_file.json()["path"] == "_agent_workspace/files/周报资料/summary.md"
+
+
 def test_web_secrets_are_masked_and_not_indexed_as_memory(tmp_path: Path) -> None:
     source = tmp_path / "source"
     normalized = tmp_path / "normalized"
@@ -472,6 +545,8 @@ def test_web_chat_single_entry_routes_tools(tmp_path: Path) -> None:
     assert [item["name"] for item in hello["tool_calls"]] == ["select_entry", "compose_message"]
     assert hello["tool_calls"][0]["result"]["entry"] == "native_chat"
     assert hello["result"]["citations"] == []
+    assert hello["result"]["short_answer"]
+    assert hello["result"]["detail_answer"] == hello["result"]["answer"]
 
     secret = client.post(
         "/api/chat",
@@ -527,6 +602,29 @@ def test_web_chat_single_entry_routes_tools(tmp_path: Path) -> None:
     answer = client.post("/api/chat", headers=_auth(), json={"message": "IMU 怎么校准？", "limit": 5}).json()
     assert answer["action"] == "answer"
     assert any(item["source_path"] == "imu.md" for item in answer["result"]["citations"])
+    assert answer["result"]["short_answer"]
+    assert answer["result"]["detail_answer"] == answer["result"]["answer"]
+    assert "steps" in answer["result"]["evidence_chain"]
+
+
+def test_web_chat_auto_classifies_saved_memory(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    client = TestClient(create_app(source_root=source, normalized_root=normalized, api_token="secret"))
+
+    saved = client.post(
+        "/api/chat",
+        headers=_auth(),
+        json={"message": "记住我喜欢吃火锅", "limit": 5},
+    ).json()
+
+    assert saved["action"] == "save_memory"
+    assert saved["result"]["category"] == "preferences"
+    assert saved["result"]["path"].startswith("_agent_workspace/memory/preferences/")
+    assert any(item["name"] == "storage_plan" for item in saved["tool_calls"])
+    search = client.post("/api/search", headers=_auth(), json={"query": "火锅", "limit": 5}).json()
+    assert search["hits"][0]["source_path"].startswith("_agent_workspace/memory/preferences/")
 
 
 def test_web_chat_followup_uses_history_context(tmp_path: Path) -> None:
@@ -565,6 +663,66 @@ def test_web_chat_followup_uses_history_context(tmp_path: Path) -> None:
     assert "send_torque" in followup["message"]
     assert "driver.py" in followup["message"]
     assert any(item["source_path"] == "driver.py" for item in followup["result"]["citations"])
+
+
+def test_web_chat_uses_server_context_automatically(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    (source / "control.py").write_text("def apply_limit(value):\n    return min(value, 10)\n", encoding="utf-8")
+    sync_tree(source, normalized)
+    client = TestClient(create_app(source_root=source, normalized_root=normalized, api_token="secret"))
+
+    first = client.post(
+        "/api/chat",
+        headers=_auth(),
+        json={"message": "Where is apply_limit defined?", "limit": 5},
+    ).json()
+    assert first["context"]["count"] == 2
+
+    followup = client.post(
+        "/api/chat",
+        headers=_auth(),
+        json={"message": "Where is it defined exactly?", "limit": 5},
+    ).json()
+
+    assert followup["action"] == "answer"
+    assert any(item["name"] == "conversation_context" for item in followup["tool_calls"])
+    assert "apply_limit" in followup["message"]
+    assert any(item["source_path"] == "control.py" for item in followup["result"]["citations"])
+
+    context = client.get("/api/context", headers=_auth()).json()
+    assert context["count"] <= 8
+    assert context["policy"] == "last_user_message_overrides_context"
+
+
+def test_web_chat_accepts_explicit_context_list(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    (source / "driver.py").write_text("def send_torque(value):\n    return value\n", encoding="utf-8")
+    sync_tree(source, normalized)
+    client = TestClient(create_app(source_root=source, normalized_root=normalized, api_token="secret"))
+
+    response = client.post(
+        "/api/chat",
+        headers=_auth(),
+        json={
+            "message": "Where is it defined exactly?",
+            "limit": 5,
+            "use_server_context": False,
+            "remember_context": False,
+            "context": [
+                {"role": "user", "content": "Where is send_torque defined?"},
+                {"role": "assistant", "content": "send_torque is in driver.py."},
+            ],
+        },
+    ).json()
+
+    assert response["action"] == "answer"
+    assert any(item["name"] == "conversation_context" for item in response["tool_calls"])
+    assert any(item["source_path"] == "driver.py" for item in response["result"]["citations"])
+    assert client.get("/api/context", headers=_auth()).json()["count"] == 0
 
 
 def test_web_chat_can_save_retrieval_knowledge_and_reuse_it(tmp_path: Path) -> None:
@@ -618,6 +776,84 @@ def test_web_uploads_are_stored_in_agent_inbox_and_indexed(tmp_path: Path) -> No
     search = client.post("/api/search", headers=_auth(), json={"query": "红线 VIN", "limit": 5}).json()
     assert search["count"] >= 1
     assert search["hits"][0]["source_path"] == data["source_path"]
+
+
+def test_web_chat_accepts_text_and_file_attachments_together(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    client = TestClient(create_app(source_root=source, normalized_root=normalized, api_token="secret"))
+
+    response = client.post(
+        "/api/chat",
+        headers=_auth(),
+        json={
+            "message": "这份文件是第 12 周周报，请回答里面的关键数字。",
+            "limit": 5,
+            "storage_directory": "周报资料",
+            "attachments": [
+                {
+                    "filename": "weekly.txt",
+                    "content_base64": base64.b64encode("第 12 周周报：完成 7 个任务，遗留 2 个风险。".encode("utf-8")).decode("ascii"),
+                    "tags": ["周报"],
+                }
+            ],
+        },
+    )
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["attachments"][0]["stored_path"].startswith("_agent_workspace/uploads/originals/周报资料/")
+    assert any(item["name"] == "receive_attachments" for item in data["tool_calls"])
+    assert (source / data["attachments"][0]["stored_path"]).exists()
+
+    inspected = client.get(f"/api/inspect?path={data['attachments'][0]['source_path']}", headers=_auth()).json()
+    chunks = inspected["attributes"]["chunks"]
+    assert any("用户随附件提交的文字指导" in chunk["text"] for chunk in chunks)
+    assert any("第 12 周周报" in chunk["text"] for chunk in chunks)
+
+
+def test_web_uploads_are_auto_classified_by_file_type(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    client = TestClient(create_app(source_root=source, normalized_root=normalized, api_token="secret"))
+
+    uploaded = client.post(
+        "/api/uploads",
+        headers=_auth(),
+        json={
+            "filename": "metrics.csv",
+            "content_base64": base64.b64encode(b"name,value\nactive,42\n").decode("ascii"),
+            "tags": [],
+        },
+    ).json()
+
+    assert uploaded["category"] == "spreadsheets"
+    assert uploaded["stored_path"].startswith("_agent_workspace/uploads/originals/spreadsheets/")
+    assert "spreadsheets" in uploaded["tags"]
+
+
+def test_web_uploads_can_use_dynamic_storage_directory(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    client = TestClient(create_app(source_root=source, normalized_root=normalized, api_token="secret"))
+
+    uploaded = client.post(
+        "/api/uploads",
+        headers=_auth(),
+        json={
+            "filename": "note.txt",
+            "content_base64": base64.b64encode("周报第 12 周内容".encode("utf-8")).decode("ascii"),
+            "tags": [],
+            "storage_directory": "周报资料",
+        },
+    ).json()
+
+    assert uploaded["category"] == "周报资料"
+    assert uploaded["stored_path"].startswith("_agent_workspace/uploads/originals/周报资料/")
+    assert "周报资料" in uploaded["tags"]
 
 
 def test_web_image_upload_with_llm_normalize_is_ocr_searchable(tmp_path: Path, monkeypatch) -> None:

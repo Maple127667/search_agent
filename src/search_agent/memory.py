@@ -15,6 +15,10 @@ FILES_DIR = f"{AGENT_ROOT}/files"
 KNOWLEDGE_DIR = f"{AGENT_ROOT}/knowledge"
 
 
+def _agent_workspace_root() -> str:
+    return AGENT_ROOT
+
+
 def save_memory(
     normalized_root: str | Path,
     *,
@@ -22,17 +26,21 @@ def save_memory(
     content: str,
     tags: list[str] | None = None,
     kind: str = "note",
+    category: str = "notes",
 ) -> dict:
     root = Path(normalized_root).resolve()
+    agent_root = _agent_workspace_root()
     title = title.strip() or "未命名记忆"
     content = content.strip()
     if not content:
         raise ValueError("memory content cannot be empty")
     if looks_like_secret(f"{title}\n{content}"):
         raise ValueError("content looks like a secret; save it in the secrets store instead of indexed memory")
+    clean_category = _safe_category(category)
     memory_id = stable_id(f"{utc_now()}:{title}:{content[:120]}", prefix="mem_")
-    relative_md = f"{MEMORY_DIR}/{memory_id}.md"
-    all_tags = _dedupe(["memory", kind, *(tags or [])])
+    memory_dir = f"{agent_root}/memory"
+    relative_md = f"{memory_dir}/{clean_category}/{memory_id}.md"
+    all_tags = _dedupe(["memory", kind, clean_category, *(tags or [])])
     markdown = _memory_markdown(title=title, content=content, tags=all_tags, kind=kind)
     _write_indexed_artifact(
         root,
@@ -44,12 +52,13 @@ def save_memory(
         file_type="memory",
         source_kind="agent_memory",
     )
-    log_path = root / MEMORY_DIR / "memories.jsonl"
+    log_path = root / memory_dir / "memories.jsonl"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     item = {
         "memory_id": memory_id,
         "title": title,
         "kind": kind,
+        "category": clean_category,
         "tags": all_tags,
         "path": relative_md,
         "summary": _summary(content),
@@ -68,8 +77,9 @@ def save_agent_file(
     tags: list[str] | None = None,
 ) -> dict:
     root = Path(normalized_root).resolve()
+    agent_root = _agent_workspace_root()
     clean = _safe_agent_file_path(relative_path)
-    target_relative = f"{FILES_DIR}/{clean}"
+    target_relative = f"{agent_root}/files/{clean}"
     suffix = Path(clean).suffix.lower()
     if suffix not in {".md", ".json", ".txt"}:
         raise ValueError("agent files must use .md, .json, or .txt")
@@ -104,6 +114,7 @@ def save_query_expansion(
     note: str = "",
 ) -> dict:
     root = Path(normalized_root).resolve()
+    agent_root = _agent_workspace_root()
     clean_triggers = _dedupe(triggers)
     clean_terms = _dedupe(terms)
     if not clean_triggers or not clean_terms:
@@ -112,7 +123,7 @@ def save_query_expansion(
     if looks_like_secret(combined):
         raise ValueError("query expansion looks like a secret; save it in the secrets store instead")
 
-    relative_path = f"{KNOWLEDGE_DIR}/query_expansions.json"
+    relative_path = f"{agent_root}/knowledge/query_expansions.json"
     path = root / relative_path
     data = _read_query_expansion_file(path)
     rules = data.setdefault("query_expansions", [])
@@ -156,7 +167,7 @@ def save_query_expansion(
 
 def list_memories(normalized_root: str | Path, *, limit: int = 100) -> dict:
     root = Path(normalized_root).resolve()
-    log_path = root / MEMORY_DIR / "memories.jsonl"
+    log_path = root / _agent_workspace_root() / "memory" / "memories.jsonl"
     items: list[dict[str, Any]] = []
     if log_path.exists():
         for line in log_path.read_text(encoding="utf-8").splitlines():
@@ -280,6 +291,12 @@ def _safe_agent_file_path(relative_path: str) -> str:
     if not clean or ".." in Path(clean).parts:
         raise ValueError("invalid agent file path")
     return clean
+
+
+def _safe_category(value: str) -> str:
+    text = str(value or "").strip().replace("\\", "/").split("/")[-1]
+    text = re.sub(r"[^A-Za-z0-9_\-\u4e00-\u9fff]+", "_", text).strip("._-")
+    return text[:48] or "notes"
 
 
 def _string_list(value: Any) -> list[str]:

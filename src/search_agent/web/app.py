@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sqlite3
+from threading import RLock
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse
@@ -51,9 +52,13 @@ EditableKind = Literal["source", "files", "normalized"]
 
 class WorkspaceConfig(BaseModel):
     data_root: str | None = None
+    default_source_root: str | None = None
     files_root: str | None = None
     source_root: str
     normalized_root: str
+    normalized_base_root: str | None = None
+    workspace_id: str = "default"
+    dynamic_root_enabled: bool = True
     env_file: str | None = None
     host: str = "127.0.0.1"
     port: int = 8787
@@ -66,12 +71,34 @@ class AskRequest(BaseModel):
     use_llm: bool = False
 
 
+class ChatAttachment(BaseModel):
+    filename: str = Field(min_length=1)
+    content_base64: str = Field(min_length=1)
+    tags: list[str] = Field(default_factory=list)
+    llm_normalize: bool = False
+
+
+class ContextItem(BaseModel):
+    role: Literal["user", "assistant", "system"] = "user"
+    content: str = Field(default="", max_length=4000)
+    result: dict[str, Any] | None = None
+
+
 class ChatRequest(BaseModel):
-    message: str = Field(min_length=1)
+    message: str = ""
     limit: int = Field(default=8, ge=1, le=50)
     use_llm: bool = False
     use_web_search: bool = False
+    storage_directory: str | None = None
+    attachments: list[ChatAttachment] = Field(default_factory=list, max_length=10)
+    context: list[ContextItem] = Field(default_factory=list, max_length=8)
+    use_server_context: bool = True
+    remember_context: bool = True
     history: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class ContextRequest(BaseModel):
+    items: list[ContextItem] = Field(default_factory=list, max_length=8)
 
 
 class SearchRequest(BaseModel):
@@ -92,17 +119,24 @@ class JobRequest(BaseModel):
     options: dict[str, Any] = Field(default_factory=dict)
 
 
+class WorkspaceRootRequest(BaseModel):
+    source_root: str = Field(min_length=1)
+    normalized_root: str | None = None
+
+
 class MemoryRequest(BaseModel):
     title: str = Field(min_length=1)
     content: str = Field(min_length=1)
     tags: list[str] = Field(default_factory=list)
     kind: str = "note"
+    category: str | None = None
 
 
 class AgentFileRequest(BaseModel):
     path: str = Field(min_length=1)
     content: str
     tags: list[str] = Field(default_factory=list)
+    directory: str | None = None
 
 
 class SecretRequest(BaseModel):
@@ -117,6 +151,7 @@ class UploadRequest(BaseModel):
     content_base64: str = Field(min_length=1)
     tags: list[str] = Field(default_factory=list)
     llm_normalize: bool = False
+    storage_directory: str | None = None
 
 
 class ModelConfigUpdate(BaseModel):
@@ -145,23 +180,84 @@ def create_app(
     source = Path(source_root).resolve()
     normalized = Path(normalized_root).resolve()
     _validate_workspace_roots(source, normalized)
+    default_source = source
+    normalized_base = normalized
+    workspace_lock = RLock()
+    context_lock = RLock()
+    server_context: list[dict[str, Any]] = []
     env = str(Path(env_file).resolve()) if env_file else None
     source.mkdir(parents=True, exist_ok=True)
     normalized.mkdir(parents=True, exist_ok=True)
     manager = JobManager()
     app = FastAPI(title="Search Agent API", version="0.1.0")
-    workspace = WorkspaceConfig(
-        data_root=_workspace_data_root(source, normalized),
-        files_root=str(source),
-        source_root=str(source),
-        normalized_root=str(normalized),
-        env_file=env,
+    workspace = _workspace_config(
+        source,
+        normalized,
+        default_source=default_source,
+        normalized_base=normalized_base,
+        env=env,
         host=host,
         port=port,
-        token_enabled=bool(api_token),
+        api_token=api_token,
     )
     app.state.workspace = workspace
     app.state.jobs = manager
+
+    def current_roots() -> tuple[Path, Path]:
+        with workspace_lock:
+            return source, normalized
+
+    def current_workspace() -> WorkspaceConfig:
+        with workspace_lock:
+            return workspace
+
+    def switch_workspace_root(requested_source: str, requested_normalized: str | None = None) -> WorkspaceConfig:
+        nonlocal source, normalized, workspace, server_context
+        new_source = Path(requested_source).expanduser().resolve()
+        if requested_normalized:
+            new_normalized = Path(requested_normalized).expanduser().resolve()
+        elif new_source == default_source:
+            new_normalized = normalized_base
+        else:
+            new_normalized = _derived_normalized_root(normalized_base, new_source)
+        _validate_workspace_roots(new_source, new_normalized)
+        new_source.mkdir(parents=True, exist_ok=True)
+        new_normalized.mkdir(parents=True, exist_ok=True)
+        with workspace_lock:
+            source = new_source
+            normalized = new_normalized
+            workspace = _workspace_config(
+                source,
+                normalized,
+                default_source=default_source,
+                normalized_base=normalized_base,
+                env=env,
+                host=host,
+                port=port,
+                api_token=api_token,
+            )
+            app.state.workspace = workspace
+            with context_lock:
+                server_context = []
+            return workspace
+
+    def get_server_context(limit: int = 8) -> list[dict[str, Any]]:
+        with context_lock:
+            return [dict(item) for item in server_context[-limit:]]
+
+    def set_server_context(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        nonlocal server_context
+        cleaned = _clean_context_items(items)
+        with context_lock:
+            server_context = cleaned[-8:]
+            return [dict(item) for item in server_context]
+
+    def append_server_context(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        nonlocal server_context
+        cleaned = _clean_context_items(items)
+        with context_lock:
+            server_context = [*server_context, *cleaned][-8:]
+            return [dict(item) for item in server_context]
 
     @app.middleware("http")
     async def no_store_static_assets(request: Request, call_next):
@@ -186,10 +282,34 @@ def create_app(
 
     @app.get("/api/workspace", dependencies=[Depends(require_token)])
     def get_workspace() -> dict:
-        return _model_to_dict(workspace)
+        return _model_to_dict(current_workspace())
+
+    @app.get("/api/context", dependencies=[Depends(require_token)])
+    def context_get(limit: int = Query(default=8, ge=1, le=8)) -> dict:
+        items = get_server_context(limit=limit)
+        return {"items": items, "count": len(items), "limit": 8, "policy": "last_user_message_overrides_context"}
+
+    @app.put("/api/context", dependencies=[Depends(require_token)])
+    def context_put(payload: ContextRequest) -> dict:
+        items = set_server_context([_model_to_dict(item) for item in payload.items])
+        return {"items": items, "count": len(items), "limit": 8, "policy": "last_user_message_overrides_context"}
+
+    @app.delete("/api/context", dependencies=[Depends(require_token)])
+    def context_clear() -> dict:
+        items = set_server_context([])
+        return {"items": items, "count": 0, "limit": 8, "policy": "last_user_message_overrides_context"}
+
+    @app.put("/api/workspace/root", dependencies=[Depends(require_token)])
+    def update_workspace_root(payload: WorkspaceRootRequest) -> dict:
+        try:
+            updated = switch_workspace_root(payload.source_root, payload.normalized_root)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _model_to_dict(updated)
 
     @app.get("/api/stats", dependencies=[Depends(require_token)])
     def stats() -> dict:
+        source, normalized = current_roots()
         return workspace_stats(source, normalized)
 
     @app.get("/api/capabilities", dependencies=[Depends(require_token)])
@@ -224,6 +344,7 @@ def create_app(
 
     @app.post("/api/ask", dependencies=[Depends(require_token)])
     def ask_endpoint(payload: AskRequest) -> dict:
+        _source, normalized = current_roots()
         client = _answer_client(env) if payload.use_llm else None
         result = ask(normalized, payload.question, client=client, limit=payload.limit)
         return result.to_dict()
@@ -233,20 +354,53 @@ def create_app(
         router_client, router_error = _optional_client(_planner_client, env) if payload.use_llm else (None, None)
         answer_client, answer_error = _optional_client(_answer_client, env) if payload.use_llm else (None, None)
         web_search_client, web_search_error = _optional_client(_web_search_client, env) if payload.use_web_search else (None, None)
+        source, normalized = current_roots()
         try:
+            message = payload.message.strip()
+            request_context = _merge_context_items(
+                get_server_context() if payload.use_server_context else [],
+                [_model_to_dict(item) for item in payload.context],
+                payload.history,
+            )
+            uploaded = _save_chat_attachments(source, normalized, payload, env_file=env)
+            if uploaded:
+                build_index(normalized)
+                upload_context = (
+                    "\n\n聊天附件："
+                    + "、".join(f"{item['filename']}（{item['source_path']}）" for item in uploaded)
+                    + "。这些附件已经按本条消息的文字指导完成归一化，请作为本轮问题的证据。"
+                )
+                message = f"{message or '请总结这些附件。'}{upload_context}"
             result = run_chat(
                 normalized,
-                payload.message,
+                message,
                 source_root=source,
                 router_client=router_client,
                 answer_client=answer_client,
                 web_search_client=web_search_client,
-                history=payload.history[-8:],
+                storage_directory=payload.storage_directory,
+                history=request_context,
                 limit=payload.limit,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         data = result.to_dict()
+        if uploaded:
+            data["attachments"] = uploaded
+            data["tool_calls"].insert(
+                0,
+                {
+                    "round": 0,
+                    "name": "receive_attachments",
+                    "args": {"count": len(uploaded)},
+                    "result": {"attachments": uploaded},
+                },
+            )
+            for index, item in enumerate(data["tool_calls"]):
+                item["round"] = index
+            if isinstance(data.get("result"), dict):
+                data["result"]["attachments"] = uploaded
+                data["result"]["tool_calls"] = data["tool_calls"]
         warnings = [item for item in (router_error, answer_error, web_search_error) if item]
         if warnings:
             data["llm_warnings"] = warnings
@@ -261,10 +415,19 @@ def create_app(
             if isinstance(data.get("result"), dict):
                 data["result"]["llm_warnings"] = warnings
                 data["result"]["tool_calls"] = data["tool_calls"]
+        if payload.remember_context:
+            updated_context = append_server_context(
+                [
+                    {"role": "user", "content": payload.message or message},
+                    {"role": "assistant", "content": data.get("message") or "", "result": data.get("result") if isinstance(data.get("result"), dict) else None},
+                ]
+            )
+            data["context"] = {"count": len(updated_context), "items": updated_context[-8:], "limit": 8}
         return data
 
     @app.post("/api/search", dependencies=[Depends(require_token)])
     def search_endpoint(payload: SearchRequest) -> dict:
+        _source, normalized = current_roots()
         hits = retrieve(normalized, payload.query, limit=max(payload.limit * 3, payload.limit))
         filtered = []
         for hit in hits:
@@ -279,10 +442,12 @@ def create_app(
 
     @app.get("/api/memory", dependencies=[Depends(require_token)])
     def memory_list(limit: int = Query(default=100, ge=1, le=500)) -> dict:
+        _source, normalized = current_roots()
         return list_memories(normalized, limit=limit)
 
     @app.post("/api/memory", dependencies=[Depends(require_token)])
     def memory_save(payload: MemoryRequest) -> dict:
+        _source, normalized = current_roots()
         try:
             item = save_memory(
                 normalized,
@@ -290,6 +455,7 @@ def create_app(
                 content=payload.content,
                 tags=payload.tags,
                 kind=payload.kind,
+                category=payload.category or "notes",
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -298,8 +464,14 @@ def create_app(
 
     @app.post("/api/agent-files", dependencies=[Depends(require_token)])
     def agent_file_save(payload: AgentFileRequest) -> dict:
+        _source, normalized = current_roots()
         try:
-            item = save_agent_file(normalized, relative_path=payload.path, content=payload.content, tags=payload.tags)
+            item = save_agent_file(
+                normalized,
+                relative_path=_agent_file_path_with_directory(payload.path, payload.directory),
+                content=payload.content,
+                tags=_dedupe([_safe_dynamic_directory(payload.directory), *payload.tags]) if payload.directory else payload.tags,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         build_index(normalized)
@@ -307,14 +479,17 @@ def create_app(
 
     @app.get("/api/secrets", dependencies=[Depends(require_token)])
     def secrets_list() -> dict:
+        _source, normalized = current_roots()
         return list_secrets(normalized, reveal=True)
 
     @app.get("/api/public/secrets", dependencies=[Depends(require_token)])
     def secrets_list_low_privilege() -> dict:
+        _source, normalized = current_roots()
         return list_secrets(normalized, reveal=False)
 
     @app.post("/api/secrets", dependencies=[Depends(require_token)])
     def secret_save(payload: SecretRequest) -> dict:
+        _source, normalized = current_roots()
         try:
             return save_secret(
                 normalized,
@@ -328,6 +503,7 @@ def create_app(
 
     @app.post("/api/uploads", dependencies=[Depends(require_token)])
     def upload_file(payload: UploadRequest) -> dict:
+        source, normalized = current_roots()
         try:
             item = save_uploaded_file(source, normalized, payload, env_file=env)
         except ValueError as exc:
@@ -337,6 +513,7 @@ def create_app(
 
     @app.get("/api/inspect", dependencies=[Depends(require_token)])
     def inspect_endpoint(path: str = Query(min_length=1)) -> dict:
+        _source, normalized = current_roots()
         try:
             return inspect_path(normalized, path)
         except FileNotFoundError as exc:
@@ -344,6 +521,7 @@ def create_app(
 
     @app.get("/api/files/tree", dependencies=[Depends(require_token)])
     def file_tree(kind: EditableKind, path: str = "") -> dict:
+        source, normalized = current_roots()
         root = source if kind in {"source", "files"} else normalized
         base = _safe_child(root, path)
         if base is None:
@@ -355,6 +533,7 @@ def create_app(
 
     @app.get("/api/files/node", dependencies=[Depends(require_token)])
     def file_node(kind: EditableKind, path: str, max_chars: int = Query(default=80_000, ge=100, le=500_000)) -> dict:
+        source, normalized = current_roots()
         root = source if kind in {"source", "files"} else normalized
         target = _safe_child(root, path)
         if target is None:
@@ -366,6 +545,7 @@ def create_app(
 
     @app.put("/api/files/node", dependencies=[Depends(require_token)])
     def save_node(payload: SaveNodeRequest) -> dict:
+        _source, normalized = current_roots()
         if payload.kind != "normalized":
             raise HTTPException(status_code=403, detail="Source files are read-only")
         target = _safe_child(normalized, payload.path)
@@ -385,6 +565,7 @@ def create_app(
 
     @app.post("/api/jobs", dependencies=[Depends(require_token)])
     def create_job(payload: JobRequest) -> dict:
+        source, normalized = current_roots()
         if payload.type == "sync":
             job = manager.submit(
                 "sync",
@@ -480,7 +661,14 @@ def capability_report() -> dict:
             "inspect": "/api/inspect",
             "files": ["/api/files/tree", "/api/files/node"],
             "jobs": ["/api/jobs", "/api/jobs/{job_id}", "/api/jobs/{job_id}/cancel"],
+            "context": ["/api/context", "/api/chat context", "/api/chat use_server_context"],
             "openapi": ["/docs", "/openapi.json"],
+        },
+        "context_policy": {
+            "max_items": 8,
+            "server_context": "GET/PUT/DELETE /api/context stores short-lived backend context outside the knowledge index.",
+            "request_context": "POST /api/chat accepts context:[{role,content,result?}] for external chat clients.",
+            "priority": "The latest user message is authoritative; context is reference only and is injected for contextual follow-ups.",
         },
         "chat_tools": [
             "select_entry",
@@ -561,6 +749,44 @@ def _workspace_data_root(source: Path, normalized: Path) -> str | None:
     if source.parent == normalized.parent:
         return str(source.parent)
     return None
+
+
+def _workspace_config(
+    source: Path,
+    normalized: Path,
+    *,
+    default_source: Path,
+    normalized_base: Path,
+    env: str | None,
+    host: str,
+    port: int,
+    api_token: str | None,
+) -> WorkspaceConfig:
+    return WorkspaceConfig(
+        data_root=_workspace_data_root(source, normalized),
+        default_source_root=str(default_source),
+        files_root=str(source),
+        source_root=str(source),
+        normalized_root=str(normalized),
+        normalized_base_root=str(normalized_base),
+        workspace_id=_workspace_id_for_source(default_source, source),
+        dynamic_root_enabled=True,
+        env_file=env,
+        host=host,
+        port=port,
+        token_enabled=bool(api_token),
+    )
+
+
+def _workspace_id_for_source(default_source: Path, source: Path) -> str:
+    if source == default_source:
+        return "default"
+    safe_name = re.sub(r"[^A-Za-z0-9_\-\u4e00-\u9fff]+", "_", source.name or "workspace").strip("_") or "workspace"
+    return f"{safe_name[:40]}_{stable_id(str(source), prefix='')[:10]}"
+
+
+def _derived_normalized_root(normalized_base: Path, source: Path) -> Path:
+    return normalized_base / "workspaces" / _workspace_id_for_source(Path(""), source)
 
 
 def _is_relative_to(path: Path, root: Path) -> bool:
@@ -692,7 +918,34 @@ def _optional_client(factory: Any, env_file: str | None) -> tuple[Any | None, st
         return None, str(exc)
 
 
-def save_uploaded_file(source: Path, normalized: Path, payload: UploadRequest, *, env_file: str | None = None) -> dict:
+def _save_chat_attachments(
+    source: Path,
+    normalized: Path,
+    payload: ChatRequest,
+    *,
+    env_file: str | None = None,
+) -> list[dict]:
+    uploaded: list[dict] = []
+    for attachment in payload.attachments:
+        upload = UploadRequest(
+            filename=attachment.filename,
+            content_base64=attachment.content_base64,
+            tags=_dedupe(["chat_attachment", *attachment.tags]),
+            llm_normalize=attachment.llm_normalize,
+            storage_directory=payload.storage_directory,
+        )
+        uploaded.append(save_uploaded_file(source, normalized, upload, env_file=env_file, guidance=payload.message))
+    return uploaded
+
+
+def save_uploaded_file(
+    source: Path,
+    normalized: Path,
+    payload: UploadRequest,
+    *,
+    env_file: str | None = None,
+    guidance: str | None = None,
+) -> dict:
     try:
         content = base64.b64decode(payload.content_base64, validate=True)
     except (binascii.Error, ValueError) as exc:
@@ -705,7 +958,8 @@ def save_uploaded_file(source: Path, normalized: Path, payload: UploadRequest, *
     if not original_name:
         raise ValueError("filename cannot be empty")
     safe_name = _safe_upload_name(original_name, content)
-    upload_dir = source / "_agent_workspace" / "uploads" / "originals"
+    category = _safe_dynamic_directory(payload.storage_directory) if payload.storage_directory else _upload_category(original_name, payload.tags)
+    upload_dir = source / "_agent_workspace" / "uploads" / "originals" / category
     upload_dir.mkdir(parents=True, exist_ok=True)
     uploaded_path = upload_dir / safe_name
     uploaded_path.write_bytes(content)
@@ -718,19 +972,29 @@ def save_uploaded_file(source: Path, normalized: Path, payload: UploadRequest, *
         llm_normalize=payload.llm_normalize,
         vision_client=client,
     )
-    tags = _dedupe(["upload", "chat_upload", *payload.tags, *manifest.tags])
+    tags = _dedupe(["upload", "chat_upload", category, *payload.tags, *manifest.tags])
     manifest.tags = tags
     manifest_file = normalized / f"{manifest.source_path}.manifest.json"
-    write_json(manifest_file, manifest.to_dict())
     attributes_path = normalized / manifest.attributes_path
     if attributes_path.exists():
         attributes = json.loads(attributes_path.read_text(encoding="utf-8"))
-        attributes["tags"] = _dedupe(["upload", "chat_upload", *payload.tags, *attributes.get("tags", [])])
+        attributes["tags"] = _dedupe(["upload", "chat_upload", category, *payload.tags, *attributes.get("tags", [])])
         for chunk in attributes.get("chunks", []):
-            chunk["tags"] = _dedupe(["upload", "chat_upload", *payload.tags, *chunk.get("tags", [])])
+            chunk["tags"] = _dedupe(["upload", "chat_upload", category, *payload.tags, *chunk.get("tags", [])])
+        guidance_chunk_id = _append_chat_attachment_guidance(
+            normalized,
+            manifest=manifest,
+            attributes=attributes,
+            guidance=guidance,
+            tags=tags,
+        )
+        if guidance_chunk_id and guidance_chunk_id not in manifest.chunk_ids:
+            manifest.chunk_ids.append(guidance_chunk_id)
         write_json(attributes_path, attributes)
+    write_json(manifest_file, manifest.to_dict())
     return {
         "filename": original_name,
+        "category": category,
         "stored_path": uploaded_path.relative_to(source).as_posix(),
         "source_path": manifest.source_path,
         "normalized_path": manifest.normalized_path,
@@ -743,6 +1007,46 @@ def save_uploaded_file(source: Path, normalized: Path, payload: UploadRequest, *
     }
 
 
+def _append_chat_attachment_guidance(
+    normalized: Path,
+    *,
+    manifest: Any,
+    attributes: dict[str, Any],
+    guidance: str | None,
+    tags: list[str],
+) -> str | None:
+    text = str(guidance or "").strip()
+    if not text:
+        return None
+    chunk_id = stable_id(f"chat_attachment:{manifest.source_path}:{text}", prefix="chunk_")
+    guidance_tags = _dedupe(["chat_attachment", "upload_guidance", *tags])
+    guidance_text = f"用户随附件提交的文字指导：{text}"
+    chunks = attributes.setdefault("chunks", [])
+    if not any(str(chunk.get("chunk_id") or "") == chunk_id for chunk in chunks if isinstance(chunk, dict)):
+        chunks.append(
+            {
+                "chunk_id": chunk_id,
+                "source_path": manifest.source_path,
+                "normalized_path": manifest.normalized_path,
+                "span": "chat attachment guidance",
+                "text": guidance_text,
+                "summary": text[:240],
+                "tags": guidance_tags,
+                "evidence_type": "generic",
+            }
+        )
+    attributes["inferences"] = _dedupe([*attributes.get("inferences", []), guidance_text])
+    attributes["tags"] = _dedupe([*attributes.get("tags", []), "chat_attachment", "upload_guidance"])
+
+    markdown_path = normalized / manifest.normalized_path
+    if markdown_path.exists():
+        marker = "## 聊天附件上下文"
+        markdown = markdown_path.read_text(encoding="utf-8")
+        if guidance_text not in markdown:
+            markdown_path.write_text(f"{markdown.rstrip()}\n\n{marker}\n\n{guidance_text}\n", encoding="utf-8")
+    return chunk_id
+
+
 def _safe_upload_name(filename: str, content: bytes) -> str:
     name = Path(filename).name
     suffix = Path(name).suffix[:16]
@@ -751,6 +1055,51 @@ def _safe_upload_name(filename: str, content: bytes) -> str:
     safe_suffix = re.sub(r"[^A-Za-z0-9.]+", "", suffix)
     digest = stable_id(f"{filename}:{len(content)}:{content[:4096].hex()}", prefix="")
     return f"{safe_stem[:80]}_{digest[:10]}{safe_suffix.lower()}"
+
+
+def _upload_category(filename: str, tags: list[str]) -> str:
+    lowered_tags = {str(tag).casefold() for tag in tags}
+    for candidate in ("documents", "images", "videos", "spreadsheets", "code", "archives", "audio", "text"):
+        if candidate in lowered_tags:
+            return candidate
+    suffix = Path(filename).suffix.casefold()
+    if suffix in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff"}:
+        return "images"
+    if suffix in {".mp4", ".mov", ".mkv", ".avi", ".webm"}:
+        return "videos"
+    if suffix in {".mp3", ".wav", ".m4a", ".flac", ".ogg"}:
+        return "audio"
+    if suffix in {".xlsx", ".xls", ".csv", ".tsv"}:
+        return "spreadsheets"
+    if suffix in {".docx", ".doc", ".pdf", ".rtf", ".pptx", ".html", ".htm"}:
+        return "documents"
+    if suffix in {".py", ".js", ".ts", ".tsx", ".jsx", ".rs", ".go", ".java", ".kt", ".lua", ".sql"}:
+        return "code"
+    if suffix in {".zip", ".tar", ".gz", ".tgz", ".7z", ".rar"}:
+        return "archives"
+    if suffix in {".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".ini"}:
+        return "text"
+    return "other"
+
+
+def _safe_dynamic_directory(value: str | None) -> str:
+    clean = re.sub(r"[^A-Za-z0-9_\-\u4e00-\u9fff]+", "_", str(value or "")).strip("._-")
+    if not clean:
+        raise ValueError("storage directory cannot be empty")
+    return clean[:48]
+
+
+def _agent_file_path_with_directory(path: str, directory: str | None) -> str:
+    clean_path = str(path or "").strip().replace("\\", "/").lstrip("/")
+    if not directory:
+        return clean_path
+    category = _safe_dynamic_directory(directory)
+    parts = [part for part in clean_path.split("/") if part]
+    if not parts or any(part == ".." for part in parts):
+        raise ValueError("agent file path cannot escape its directory")
+    if parts[0] == category:
+        return "/".join(parts)
+    return f"{category}/{'/'.join(parts)}"
 
 
 def _safe_child(root: Path, relative_path: str) -> Path | None:
@@ -812,6 +1161,38 @@ def _model_to_dict(model: BaseModel) -> dict:
     if hasattr(model, "model_dump"):
         return model.model_dump()
     return model.dict()
+
+
+def _clean_context_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    cleaned: list[dict[str, Any]] = []
+    for item in items[-8:]:
+        if not isinstance(item, dict):
+            continue
+        role = str(item.get("role") or "").casefold()
+        if role not in {"user", "assistant", "system"}:
+            continue
+        content = str(item.get("content") or item.get("message") or "").strip()
+        if not content:
+            continue
+        entry: dict[str, Any] = {"role": role, "content": content[:4000]}
+        result = item.get("result")
+        if isinstance(result, dict):
+            entry["result"] = result
+        cleaned.append(entry)
+    return cleaned[-8:]
+
+
+def _merge_context_items(*groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    merged: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for group in groups:
+        for item in _clean_context_items(group):
+            key = (str(item.get("role") or ""), str(item.get("content") or ""))
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(item)
+    return merged[-8:]
 
 
 def read_model_config(env_path: Path) -> dict:
