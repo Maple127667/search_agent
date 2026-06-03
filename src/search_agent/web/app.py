@@ -44,6 +44,7 @@ from ..normalizer import (
 )
 from ..retrieval import ask, retrieve
 from ..secrets import list_secrets, save_secret
+from ..token_usage import record_token_usage, token_usage_summary
 from ..web_search import web_search_client_from_env
 from .jobs import JobManager
 
@@ -76,7 +77,7 @@ class ChatAttachment(BaseModel):
     filename: str = Field(min_length=1)
     content_base64: str = Field(min_length=1)
     tags: list[str] = Field(default_factory=list)
-    llm_normalize: bool = False
+    llm_normalize: bool | None = None
 
 
 class ContextItem(BaseModel):
@@ -115,6 +116,11 @@ class SaveNodeRequest(BaseModel):
     content: str
 
 
+class ResyncNodeRequest(BaseModel):
+    path: str = Field(min_length=1)
+    llm_normalize: bool | None = None
+
+
 class JobRequest(BaseModel):
     type: Literal["sync", "index", "benchmark"]
     options: dict[str, Any] = Field(default_factory=dict)
@@ -151,7 +157,7 @@ class UploadRequest(BaseModel):
     filename: str = Field(min_length=1)
     content_base64: str = Field(min_length=1)
     tags: list[str] = Field(default_factory=list)
-    llm_normalize: bool = False
+    llm_normalize: bool | None = None
     storage_directory: str | None = None
 
 
@@ -311,7 +317,9 @@ def create_app(
     @app.get("/api/stats", dependencies=[Depends(require_token)])
     def stats() -> dict:
         source, normalized = current_roots()
-        return workspace_stats(source, normalized)
+        data = workspace_stats(source, normalized)
+        data["token_usage"] = token_usage_summary(normalized)
+        return data
 
     @app.get("/api/capabilities", dependencies=[Depends(require_token)])
     def capabilities() -> dict:
@@ -347,7 +355,7 @@ def create_app(
     def ask_endpoint(payload: AskRequest) -> dict:
         _source, normalized = current_roots()
         started = time.perf_counter()
-        client = _answer_client(env) if payload.use_llm else None
+        client = _answer_client(env, normalized) if payload.use_llm else None
         result = ask(normalized, payload.question, client=client, limit=payload.limit)
         data = result.to_dict()
         write_trace_log(
@@ -362,10 +370,10 @@ def create_app(
     @app.post("/api/chat", dependencies=[Depends(require_token)])
     def chat_endpoint(payload: ChatRequest) -> dict:
         started = time.perf_counter()
-        router_client, router_error = _optional_client(_planner_client, env) if payload.use_llm else (None, None)
-        answer_client, answer_error = _optional_client(_answer_client, env) if payload.use_llm else (None, None)
-        web_search_client, web_search_error = _optional_client(_web_search_client, env) if payload.use_web_search else (None, None)
         source, normalized = current_roots()
+        router_client, router_error = _optional_client(lambda env_file: _planner_client(env_file, normalized), env) if payload.use_llm else (None, None)
+        answer_client, answer_error = _optional_client(lambda env_file: _answer_client(env_file, normalized), env) if payload.use_llm else (None, None)
+        web_search_client, web_search_error = _optional_client(_web_search_client, env) if payload.use_web_search else (None, None)
         uploaded: list[dict] = []
         try:
             message = payload.message.strip()
@@ -633,6 +641,25 @@ def create_app(
         normalized.mkdir(parents=True, exist_ok=True)
         build_index(normalized)
         return result
+
+    @app.post("/api/files/resync", dependencies=[Depends(require_token)])
+    def resync_file_node(payload: ResyncNodeRequest) -> dict:
+        source, normalized = current_roots()
+        target = _safe_child(source, payload.path)
+        if target is None:
+            raise HTTPException(status_code=400, detail="Path escapes locked root")
+        if not target.exists():
+            raise HTTPException(status_code=404, detail="Path not found")
+        if target.is_dir():
+            raise HTTPException(status_code=400, detail="Folder resync is not supported")
+        relative_path = target.relative_to(source).as_posix()
+        options = {"path": relative_path, "llm_normalize": payload.llm_normalize}
+        job = manager.submit(
+            "resync_file",
+            lambda: _run_resync_file_job(source, normalized, target, env, payload.llm_normalize),
+            options=options,
+        )
+        return job.to_dict()
 
     @app.post("/api/jobs", dependencies=[Depends(require_token)])
     def create_job(payload: JobRequest) -> dict:
@@ -957,6 +984,9 @@ def _normalization_statuses(normalized_root: Path) -> dict[str, dict[str, Any]]:
         if raw_status == "active" and not error:
             status = "normalized"
             label = "已归一化"
+        elif raw_status == "pending" and not error:
+            status = "pending"
+            label = "待视觉归一化"
         elif raw_status in {"failed", "unsupported"} or error:
             status = "failed"
             label = "归一化出现问题"
@@ -1108,8 +1138,7 @@ def delete_source_file_with_mirror(source_root: Path, normalized_root: Path, tar
 
 
 def _run_sync_job(source: Path, normalized: Path, env_file: str | None, options: dict[str, Any]) -> dict:
-    llm_normalize = bool(options.get("llm_normalize", False))
-    client = OpenAICompatibleClient.from_env(env_file=env_file) if llm_normalize else None
+    llm_normalize, client, llm_status = _normalization_llm_client(env_file, normalized, options.get("llm_normalize") if "llm_normalize" in options else None)
     result = sync_tree(
         source,
         normalized,
@@ -1120,10 +1149,38 @@ def _run_sync_job(source: Path, normalized: Path, env_file: str | None, options:
             video_sample_interval_seconds=int(options.get("video_sample_interval_seconds", 5)),
             video_max_frames=int(options.get("video_max_frames", 60)),
             video_max_duration_seconds=int(options.get("video_max_duration_seconds", 600)),
+            workers=_optional_int(options.get("workers")),
         ),
         vision_client=client,
     )
-    return asdict(result)
+    data = asdict(result)
+    data["llm_normalize_effective"] = llm_normalize
+    data["llm_status"] = llm_status
+    return data
+
+
+def _run_resync_file_job(source: Path, normalized: Path, target: Path, env_file: str | None, requested_llm_normalize: bool | None) -> dict:
+    llm_normalize, client, llm_status = _normalization_llm_client(env_file, normalized, requested_llm_normalize)
+    manifest = normalize_file(
+        source,
+        normalized,
+        target,
+        llm_normalize=llm_normalize,
+        vision_client=client,
+    )
+    index_path = build_index(normalized)
+    return {
+        "source_path": manifest.source_path,
+        "normalized_path": manifest.normalized_path,
+        "attributes_path": manifest.attributes_path,
+        "status": manifest.status,
+        "summary": manifest.summary,
+        "tags": manifest.tags,
+        "chunk_ids": manifest.chunk_ids,
+        "index_path": str(index_path),
+        "llm_normalize_effective": llm_normalize,
+        "llm_status": llm_status,
+    }
 
 
 def _run_benchmark_job(options: dict[str, Any]) -> dict:
@@ -1339,21 +1396,40 @@ def _utc_timestamp() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _planner_client(env_file: str | None) -> OpenAICompatibleClient:
+def _usage_callback(normalized_root: Path, task_category: str, stage: str):
+    def callback(event: dict[str, Any]) -> None:
+        record_token_usage(
+            normalized_root,
+            task_category=str(event.get("task_category") or task_category),
+            model=str(event.get("model") or "unknown"),
+            usage=event.get("usage") if isinstance(event.get("usage"), dict) else {},
+            stage=str(event.get("stage") or stage),
+        )
+
+    return callback
+
+
+def _planner_client(env_file: str | None, normalized_root: Path) -> OpenAICompatibleClient:
     return OpenAICompatibleClient.from_env(
         env_file=env_file,
         key_prefix="DEEPSEEK",
         fallback_prefix="DEEPSEEK",
         model_key="DEEPSEEK_PLANNER_MODEL",
+        usage_callback=_usage_callback(normalized_root, "qa", "planner"),
+        task_category="qa",
+        stage="planner",
     )
 
 
-def _answer_client(env_file: str | None) -> OpenAICompatibleClient:
+def _answer_client(env_file: str | None, normalized_root: Path) -> OpenAICompatibleClient:
     return OpenAICompatibleClient.from_env(
         env_file=env_file,
         key_prefix="DEEPSEEK",
         fallback_prefix="DEEPSEEK",
         model_key="DEEPSEEK_ANSWER_MODEL",
+        usage_callback=_usage_callback(normalized_root, "qa", "answer"),
+        task_category="qa",
+        stage="answer",
     )
 
 
@@ -1362,6 +1438,21 @@ def _web_search_client(env_file: str | None):
     if client is None:
         raise RuntimeError("WEB_SEARCH_ENABLED is not configured")
     return client
+
+
+def _normalization_llm_client(env_file: str | None, normalized_root: Path, requested: Any = None) -> tuple[bool, OpenAICompatibleClient | None, dict[str, Any]]:
+    if requested is False:
+        return False, None, {"mode": "disabled_by_request"}
+    try:
+        client = OpenAICompatibleClient.from_env(
+            env_file=env_file,
+            usage_callback=_usage_callback(normalized_root, "normalization", "normalize"),
+            task_category="normalization",
+            stage="normalize",
+        )
+    except RuntimeError as exc:
+        return False, None, {"mode": "auto_disabled_unconfigured", "error": str(exc)}
+    return True, client, {"mode": "enabled", "model": client.model}
 
 
 def _optional_client(factory: Any, env_file: str | None) -> tuple[Any | None, str | None]:
@@ -1417,12 +1508,12 @@ def save_uploaded_file(
     uploaded_path = upload_dir / safe_name
     uploaded_path.write_bytes(content)
 
-    client = OpenAICompatibleClient.from_env(env_file=env_file) if payload.llm_normalize else None
+    llm_normalize, client, _llm_status = _normalization_llm_client(env_file, normalized, payload.llm_normalize)
     manifest = normalize_file(
         source,
         normalized,
         uploaded_path,
-        llm_normalize=payload.llm_normalize,
+        llm_normalize=llm_normalize,
         vision_client=client,
     )
     tags = _dedupe(["upload", "chat_upload", category, *payload.tags, *manifest.tags])

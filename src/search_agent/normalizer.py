@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import csv
 import configparser
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from io import StringIO
 from pathlib import Path
 import hashlib
 import json
+import os
 import posixpath
 import re
 import shutil
@@ -85,6 +87,7 @@ class SyncOptions:
     video_max_duration_seconds: int = 600
     llm_limit: int | None = None
     refresh_failed: bool = True
+    workers: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +97,9 @@ class SyncResult:
     manifest_count: int
     llm_attempted: int
     index_path: str
+    skipped_count: int = 0
+    failed_count: int = 0
+    errors: list[dict[str, str]] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,7 +123,9 @@ def sync_tree(
         raise NotADirectoryError(source)
     normalized.mkdir(parents=True, exist_ok=True)
 
+    work_items: list[tuple[Path, bool]] = []
     manifests: list[Manifest] = []
+    skipped_count = 0
     active_source_paths: set[str] = set()
     llm_attempted = 0
     for path in sorted(item for item in source.rglob("*") if item.is_file()):
@@ -128,17 +136,51 @@ def sync_tree(
         use_llm = options.llm_normalize and _is_media(path)
         if use_llm and options.llm_limit is not None and llm_attempted >= options.llm_limit:
             use_llm = False
+        existing = _read_existing_manifest(normalized, relative_path)
+        if existing is not None and _can_reuse_manifest(
+            existing,
+            source_file=path,
+            normalized_root=normalized,
+            llm_normalize=use_llm,
+            refresh_failed=options.refresh_failed,
+        ):
+            manifests.append(_refresh_reused_manifest_metadata(normalized, existing, path))
+            skipped_count += 1
+            continue
         if use_llm:
             llm_attempted += 1
-        manifest = normalize_file(
-            source,
-            normalized,
-            path,
-            llm_normalize=use_llm,
-            vision_client=vision_client,
-            options=options,
-        )
-        manifests.append(manifest)
+        work_items.append((path, use_llm))
+
+    worker_count = _sync_worker_count(options, len(work_items))
+    if worker_count <= 1:
+        for path, use_llm in work_items:
+            manifests.append(
+                _normalize_file_safe(
+                    source,
+                    normalized,
+                    path,
+                    llm_normalize=use_llm,
+                    vision_client=vision_client,
+                    options=options,
+                )
+            )
+    else:
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            futures = [
+                executor.submit(
+                    _normalize_file_safe,
+                    source,
+                    normalized,
+                    path,
+                    llm_normalize=use_llm,
+                    vision_client=vision_client,
+                    options=options,
+                )
+                for path, use_llm in work_items
+            ]
+            for future in as_completed(futures):
+                manifests.append(future.result())
+    manifests.sort(key=lambda item: item.source_path)
 
     _prune_stale_source_artifacts(normalized, active_source_paths)
     overview = _render_overview(manifests)
@@ -146,13 +188,159 @@ def sync_tree(
     from .indexer import build_index
 
     index_path = build_index(normalized)
+    failed = [manifest for manifest in manifests if manifest.status == FileStatus.FAILED.value]
     return SyncResult(
         normalized_root=str(normalized),
         source_root=str(source),
         manifest_count=len(manifests),
         llm_attempted=llm_attempted,
         index_path=str(index_path),
+        skipped_count=skipped_count,
+        failed_count=len(failed),
+        errors=[
+            {"source_path": manifest.source_path, "error": str(manifest.error or "")[:500]}
+            for manifest in failed[:50]
+        ],
     )
+
+
+def _sync_worker_count(options: SyncOptions, file_count: int) -> int:
+    if file_count <= 1:
+        return 1
+    if options.workers is not None:
+        return max(1, min(int(options.workers), max(file_count, 1), 16))
+    cpu_count = os.cpu_count() or 4
+    return max(1, min(file_count, max(2, min(cpu_count, 8))))
+
+
+def _read_existing_manifest(normalized_root: Path, relative_path: str) -> Manifest | None:
+    manifest_path = normalized_root / _manifest_path(relative_path)
+    if not manifest_path.is_file():
+        return None
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        return Manifest.from_dict(data)
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+        return None
+
+
+def _can_reuse_manifest(
+    manifest: Manifest,
+    *,
+    source_file: Path,
+    normalized_root: Path,
+    llm_normalize: bool,
+    refresh_failed: bool,
+) -> bool:
+    if manifest.status == FileStatus.FAILED.value and refresh_failed:
+        return False
+    if llm_normalize and manifest.status == FileStatus.PENDING.value and _is_media(source_file):
+        return False
+    normalized_path = (normalized_root / manifest.normalized_path).resolve()
+    attributes_path = (normalized_root / manifest.attributes_path).resolve() if manifest.attributes_path else None
+    try:
+        normalized_path.relative_to(normalized_root.resolve())
+        if attributes_path is not None:
+            attributes_path.relative_to(normalized_root.resolve())
+    except ValueError:
+        return False
+    if not normalized_path.is_file() or attributes_path is None or not attributes_path.is_file():
+        return False
+    stat = source_file.stat()
+    current_hash = _sha256(source_file)
+    if current_hash and manifest.content_hash:
+        return current_hash == manifest.content_hash
+    return stat.st_size == manifest.size and stat.st_mtime_ns == manifest.mtime_ns
+
+
+def _refresh_reused_manifest_metadata(normalized_root: Path, manifest: Manifest, source_file: Path) -> Manifest:
+    stat = source_file.stat()
+    content_hash = _sha256(source_file)
+    updated = Manifest(
+        source_path=manifest.source_path,
+        normalized_path=manifest.normalized_path,
+        file_type=manifest.file_type,
+        status=manifest.status,
+        summary=manifest.summary,
+        tags=manifest.tags,
+        attributes_path=manifest.attributes_path,
+        chunk_ids=manifest.chunk_ids,
+        size=stat.st_size,
+        mtime_ns=stat.st_mtime_ns,
+        content_hash=content_hash,
+        error=manifest.error,
+        updated_at=manifest.updated_at,
+    )
+    write_json(normalized_root / _manifest_path(manifest.source_path), updated.to_dict())
+    return updated
+
+
+def _normalize_file_safe(
+    source_root: Path,
+    normalized_root: Path,
+    source_file: Path,
+    *,
+    llm_normalize: bool,
+    vision_client: ChatClient | None,
+    options: SyncOptions,
+) -> Manifest:
+    try:
+        return normalize_file(
+            source_root,
+            normalized_root,
+            source_file,
+            llm_normalize=llm_normalize,
+            vision_client=vision_client,
+            options=options,
+        )
+    except Exception as exc:
+        return _write_failed_file_artifacts(source_root, normalized_root, source_file, exc)
+
+
+def _write_failed_file_artifacts(source_root: Path, normalized_root: Path, source_file: Path, exc: Exception) -> Manifest:
+    relative_path = source_file.relative_to(source_root).as_posix()
+    normalized_path = _normalized_markdown_path(relative_path)
+    attributes_path = _attributes_path(relative_path)
+    markdown_file = normalized_root / normalized_path
+    attributes_file = normalized_root / attributes_path
+    manifest_file = normalized_root / _manifest_path(relative_path)
+    try:
+        stat = source_file.stat()
+        size = stat.st_size
+        mtime_ns = stat.st_mtime_ns
+    except OSError:
+        size = 0
+        mtime_ns = 0
+    try:
+        content_hash = _sha256(source_file)
+    except Exception:
+        content_hash = None
+    error = str(exc)
+    attributes = _base_attributes(relative_path, normalized_path, source_file)
+    attributes.status = FileStatus.FAILED.value
+    attributes.summary = "Normalization failed before file artifacts could be generated."
+    attributes.error = error
+    attributes.tags = _dedupe([source_file.suffix.lower().lstrip(".") or "file", "normalization_failed"])
+    markdown = f"# {source_file.name}\n\nNormalization failed but sync continued.\n\nError: {error}\n"
+    markdown_file.parent.mkdir(parents=True, exist_ok=True)
+    markdown_file.write_text(markdown.rstrip() + "\n", encoding="utf-8")
+    write_json(attributes_file, attributes.to_dict())
+    manifest = Manifest(
+        source_path=relative_path,
+        normalized_path=normalized_path,
+        file_type=source_file.suffix.lower().lstrip(".") or "file",
+        status=FileStatus.FAILED.value,
+        summary=attributes.summary,
+        tags=attributes.tags,
+        attributes_path=attributes_path,
+        chunk_ids=[],
+        size=size,
+        mtime_ns=mtime_ns,
+        content_hash=content_hash,
+        error=error,
+    )
+    write_json(manifest_file, manifest.to_dict())
+    return manifest
 
 
 def _prune_stale_source_artifacts(normalized_root: Path, active_source_paths: set[str]) -> None:
@@ -242,10 +430,17 @@ def normalize_file(
             attributes.summary = "Unsupported or binary file; content was not read into the mirror."
             attributes.tags = _dedupe([source_file.suffix.lower().lstrip(".") or "binary", "unsupported"])
     except Exception as exc:
-        markdown = f"# {source_file.name}\n\nNormalization failed but sync continued.\n\nError: {exc}\n"
-        attributes.status = FileStatus.FAILED.value
-        attributes.summary = "Normalization failed."
-        attributes.error = str(exc)
+        if not llm_normalize and source_file.suffix.lower() in (IMAGE_EXTENSIONS | VIDEO_EXTENSIONS | {".pdf"}):
+            markdown = f"# {source_file.name}\n\nVisual/text LLM normalization pending.\n\nError before LLM fallback: {exc}\n"
+            attributes.status = FileStatus.PENDING.value
+            attributes.summary = "Visual/text LLM normalization pending."
+            attributes.error = str(exc)
+            attributes.tags = _dedupe([source_file.suffix.lower().lstrip(".") or "media", "visual_llm_pending", *attributes.tags])
+        else:
+            markdown = f"# {source_file.name}\n\nNormalization failed but sync continued.\n\nError: {exc}\n"
+            attributes.status = FileStatus.FAILED.value
+            attributes.summary = "Normalization failed."
+            attributes.error = str(exc)
 
     markdown_file.parent.mkdir(parents=True, exist_ok=True)
     markdown_file.write_text(markdown.rstrip() + "\n", encoding="utf-8")
@@ -708,6 +903,7 @@ def _normalize_image(
     metadata = _image_metadata(source_file)
     attributes.tags = _dedupe(["image", source_file.suffix.lower().lstrip("."), *[f"{k}:{v}" for k, v in metadata.items()]])
     attributes.summary = "Image media; visual LLM normalization pending."
+    attributes.status = FileStatus.PENDING.value
     if llm_normalize and vision_client is not None:
         try:
             enrichment = _ask_media_llm(vision_client, source_file, attributes, media_kind="image")
@@ -731,6 +927,7 @@ def _normalize_video(
 ) -> tuple[str, Attributes]:
     attributes.tags = _dedupe(["video", source_file.suffix.lower().lstrip(".")])
     attributes.summary = "Video media; visual LLM normalization pending."
+    attributes.status = FileStatus.PENDING.value
     frame_paths: list[str] = []
     if llm_normalize and vision_client is not None:
         frame_paths = extract_video_frames(
@@ -2475,9 +2672,10 @@ def _normalize_pdf(
                 if rendered_pages:
                     shutil.rmtree(Path(rendered_pages[0]).parent, ignore_errors=True)
         else:
-            attributes.status = FileStatus.FAILED.value
+            attributes.status = FileStatus.PENDING.value
             attributes.error = error or "no PDF text extracted"
-            attributes.summary = "PDF text extraction failed."
+            attributes.summary = "PDF visual/text LLM normalization pending."
+            attributes.tags = _dedupe([*attributes.tags, "visual_llm_pending"])
     else:
         searchable_text = "\n\n".join(part for part in [metadata_text, outline_text, form_field_text, annotation_text, table_text, text, link_text, attachment_text, attachment_detail_text] if part)
         attributes.summary = _summary(searchable_text)

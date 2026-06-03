@@ -9,7 +9,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from search_agent.cli import migrate_legacy_web_source_root, resolve_web_roots
+from search_agent.indexer import build_index
 from search_agent.normalizer import sync_tree
+from search_agent.token_usage import record_token_usage
 from search_agent.web.app import create_app
 from search_agent.web_search import WebSearchResult
 from search_agent.benchmark import BENCHMARK_THRESHOLD, benchmark_scope_check_count
@@ -69,6 +71,36 @@ def test_web_health_workspace_stats_search_ask_and_inspect(tmp_path: Path) -> No
     assert search["hits"][0]["source_path"] == "driver.py"
     assert answer["citations"][0]["source_path"] == "driver.py"
     assert inspected["manifest"]["source_path"] == "driver.py"
+
+
+def test_web_stats_returns_llm_token_usage_by_task_and_model(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    client = TestClient(create_app(source_root=source, normalized_root=normalized, api_token="secret"))
+    record_token_usage(
+        normalized,
+        task_category="qa",
+        model="answer-model",
+        stage="answer",
+        usage={"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14},
+    )
+    record_token_usage(
+        normalized,
+        task_category="normalization",
+        model="vision-model",
+        stage="normalize",
+        usage={"prompt_tokens": 20, "completion_tokens": 6, "total_tokens": 26},
+    )
+
+    stats = client.get("/api/stats", headers=_auth()).json()
+
+    usage = stats["token_usage"]
+    assert usage["total"]["total_tokens"] == 40
+    assert usage["by_task"]["qa"]["total_tokens"] == 14
+    assert usage["by_task"]["normalization"]["total_tokens"] == 26
+    assert usage["by_model"]["vision-model"]["total_tokens"] == 26
+    assert usage["by_task_model"]["normalization"]["vision-model"]["calls"] == 1
 
 
 def test_web_capabilities_expose_contract_for_external_clients(tmp_path: Path) -> None:
@@ -288,6 +320,7 @@ def test_web_file_tree_reports_normalization_statuses(tmp_path: Path) -> None:
     (source / "ok.txt").write_text("ok", encoding="utf-8")
     (source / "broken.txt").write_text("broken", encoding="utf-8")
     (source / "raw.txt").write_text("raw", encoding="utf-8")
+    (source / "panel.png").write_bytes(_minimal_png_bytes())
     sync_tree(source, normalized)
     manifest_path = normalized / "broken.txt.manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -301,6 +334,8 @@ def test_web_file_tree_reports_normalization_statuses(tmp_path: Path) -> None:
     statuses = {entry["path"]: entry for entry in tree["entries"]}
 
     assert statuses["ok.txt"]["normalization_status"] == "normalized"
+    assert statuses["panel.png"]["normalization_status"] == "pending"
+    assert statuses["panel.png"]["normalization_label"] == "待视觉归一化"
     assert statuses["broken.txt"]["normalization_status"] == "failed"
     assert statuses["broken.txt"]["normalization_error"] == "test failure"
     assert statuses["raw.txt"]["normalization_status"] == "missing"
@@ -325,6 +360,45 @@ def test_web_jobs_run_sync_and_index(tmp_path: Path) -> None:
     assert (normalized / "index.sqlite").exists()
     jobs = client.get("/api/jobs").json()
     assert jobs["count"] == 2
+
+
+def test_web_sync_defaults_to_llm_auto_and_falls_back_to_pending_media(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    (source / "panel.png").write_bytes(_minimal_png_bytes())
+    client = TestClient(create_app(source_root=source, normalized_root=normalized, env_file=tmp_path / "missing.env"))
+
+    sync_job = client.post("/api/jobs", json={"type": "sync", "options": {}}).json()
+    sync_done = _wait_job(client, sync_job["job_id"])
+
+    assert sync_done["status"] == "completed"
+    assert sync_done["result"]["llm_normalize_effective"] is False
+    assert sync_done["result"]["llm_status"]["mode"] == "auto_disabled_unconfigured"
+    inspected = client.get("/api/inspect?path=panel.png").json()
+    assert inspected["manifest"]["status"] == "pending"
+    assert inspected["attributes"]["status"] == "pending"
+
+
+def test_web_file_node_resync_rewrites_single_mirror_and_index(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    (source / "guide.md").write_text("# Guide\n\nFreshResyncToken\n", encoding="utf-8")
+    sync_tree(source, normalized)
+    (normalized / "guide.md.md").write_text("# stale mirror\n\nStaleMirrorToken\n", encoding="utf-8")
+    build_index(normalized)
+    client = TestClient(create_app(source_root=source, normalized_root=normalized))
+
+    job = client.post("/api/files/resync", json={"path": "guide.md", "llm_normalize": False}).json()
+    done = _wait_job(client, job["job_id"])
+
+    assert job["type"] == "resync_file"
+    assert done["status"] == "completed"
+    assert done["result"]["source_path"] == "guide.md"
+    assert "FreshResyncToken" in (normalized / "guide.md.md").read_text(encoding="utf-8")
+    assert client.post("/api/search", json={"query": "FreshResyncToken", "limit": 5}).json()["count"] == 1
+    assert client.post("/api/search", json={"query": "StaleMirrorToken", "limit": 5}).json()["count"] == 0
 
 
 def test_web_jobs_can_run_capability_benchmark(tmp_path: Path, monkeypatch) -> None:
@@ -1054,6 +1128,33 @@ def test_web_image_upload_with_llm_normalize_is_ocr_searchable(tmp_path: Path, m
     assert search["hits"][0]["evidence_type"] == "media"
     inspected = client.get(f"/api/inspect?path={data['source_path']}", headers=_auth()).json()
     assert inspected["attributes"]["ocr"] == "UPLOAD-IMAGE-OCR IMU FRONT"
+
+
+def test_web_image_upload_uses_llm_by_default_when_configured(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    monkeypatch.setattr(
+        "search_agent.web.app.OpenAICompatibleClient.from_env",
+        staticmethod(lambda **_kwargs: FakeVisionUploadClient()),
+    )
+    client = TestClient(create_app(source_root=source, normalized_root=normalized, api_token="secret"))
+
+    uploaded = client.post(
+        "/api/uploads",
+        headers=_auth(),
+        json={
+            "filename": "panel.png",
+            "content_base64": base64.b64encode(_minimal_png_bytes()).decode("ascii"),
+            "tags": ["panel"],
+        },
+    )
+
+    assert uploaded.status_code == 200
+    data = uploaded.json()
+    assert data["status"] == "active"
+    assert "llm_normalized" in data["tags"]
+    assert client.post("/api/search", headers=_auth(), json={"query": "UPLOAD-IMAGE-OCR", "limit": 5}).json()["count"] >= 1
 
 
 def test_web_chat_counts_uploaded_documents_with_generic_aggregation(tmp_path: Path) -> None:

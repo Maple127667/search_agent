@@ -11,6 +11,7 @@ import json
 
 class FileStatus(StrEnum):
     ACTIVE = "active"
+    PENDING = "pending"
     FAILED = "failed"
     UNSUPPORTED = "unsupported"
 

@@ -88,7 +88,7 @@ def chat(
     plan = _coerce_plan(_llm_plan(router_client, message) if router_client else _heuristic_plan(message), message)
     action = str(plan.get("action") or "answer")
     args = plan.get("args") if isinstance(plan.get("args"), dict) else {}
-    if action == "conversation" and conversation_context and _looks_like_contextual_followup(message):
+    if action == "conversation" and conversation_context and _context_has_citations(conversation_context) and _looks_like_question_or_file_request(message):
         action = "answer"
         args = {"question": message}
     tool_calls = [
@@ -205,7 +205,7 @@ def chat(
         source_root=source,
         client=answer_client,
         web_search_client=web_search_client,
-        conversation_context=conversation_context if _looks_like_contextual_followup(question) else None,
+        conversation_context=conversation_context or None,
         limit=int(args.get("limit") or limit),
     )
     return ChatResult(answer_result["answer"], "answer", answer_result, [*tool_calls, *answer_tools])
@@ -259,36 +259,44 @@ def _history_context(history: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _looks_like_contextual_followup(message: str) -> bool:
+def _context_has_citations(context: dict[str, Any] | None) -> bool:
+    return bool(context and context.get("citations"))
+
+
+def _looks_like_question_or_file_request(message: str) -> bool:
     text = " ".join(message.split()).strip().casefold()
     if not text:
         return False
-    markers = (
-        "it",
-        "this",
-        "that",
-        "them",
-        "above",
-        "previous",
-        "same",
-        "继续",
-        "再",
-        "上面",
-        "上文",
-        "前面",
-        "根据上文",
-        "基于上文",
-        "刚才",
-        "它",
-        "这个",
-        "那个",
-        "这些",
-        "上一",
-        "同一个",
-        "展开",
-        "哪一行",
+    if text.endswith(("?", "？")):
+        return True
+    tokens = (
+        "where",
+        "what",
+        "which",
+        "who",
+        "when",
+        "how",
+        "show",
+        "list",
+        "read",
+        "find",
+        "search",
+        "explain",
+        "summarize",
+        "compare",
+        "defined",
+        "definition",
+        "called",
+        "文件",
+        "检索",
+        "搜索",
+        "读取",
+        "总结",
+        "解释",
+        "在哪里",
+        "是什么",
     )
-    return len(text) <= 120 and any(marker in text for marker in markers)
+    return any(token in text for token in tokens)
 
 
 def _contextualize_question(question: str, context: dict[str, Any] | None) -> str:
@@ -950,8 +958,11 @@ def _answer_with_tool_loop(
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     tool_calls: list[dict[str, Any]] = []
     display_question = question
+    context_prompt = ""
+    context_hits: list[SearchHit] = []
     if conversation_context:
-        question = _contextualize_question(question, conversation_context)
+        context_prompt = _contextualize_question(question, conversation_context)
+        context_hits = _context_evidence_hits(root, conversation_context, limit=limit)
         tool_calls.append(
             {
                 "round": len(tool_calls) + 1,
@@ -959,6 +970,7 @@ def _answer_with_tool_loop(
                 "args": {"mode": "history"},
                 "result": {
                     "last_user": conversation_context.get("last_user", ""),
+                    "candidate_count": len(context_hits),
                     "citation_count": len(conversation_context.get("citations") or []),
                     "citations": conversation_context.get("citations") or [],
                 },
@@ -1008,6 +1020,8 @@ def _answer_with_tool_loop(
     )
 
     merged: dict[str, SearchHit] = {}
+    for hit in context_hits:
+        merged[hit.chunk_id] = hit
     for query in queries:
         hits = retrieve(root, query, limit=max(3, min(limit, 12)))
         tool_calls.append(
@@ -1358,7 +1372,7 @@ def _answer_with_tool_loop(
     return (
         {
             "question": display_question,
-            "contextualized_question": question if question != display_question else "",
+            "contextualized_question": context_prompt,
             "answer": answer_text,
             **split_answer,
             "citations": citations,
@@ -2794,6 +2808,8 @@ def _rank_evidence(
             inventory_bonus = max(inventory_bonus, 180)
         if hit.reason == "line_range":
             inventory_bonus = max(inventory_bonus, 160)
+        if hit.reason in {"context_citation", "context_text"} and len(terms) <= 3:
+            inventory_bonus = max(inventory_bonus, 90)
         if "inspect_candidate_files" in hit.reason and _asks_structured_inspect(question):
             inventory_bonus = max(inventory_bonus, 140)
         if needs_cross_file_coverage and hit.reason in {"candidate_file", "inspect_candidate_files"}:
@@ -3637,6 +3653,111 @@ def _row_to_search_hit(row: sqlite3.Row, *, score: float, reason: str) -> Search
         score=score,
         reason=reason,
     )
+
+
+def _context_evidence_hits(root: Path, context: dict[str, Any], *, limit: int) -> list[SearchHit]:
+    citations = [item for item in (context.get("citations") or []) if isinstance(item, dict)]
+    if not citations:
+        context_text = " ".join(
+            str(item.get("content") or "")
+            for item in (context.get("messages") or [])
+            if isinstance(item, dict)
+        )
+        terms = _keyword_terms(context_text)
+        if not terms:
+            return []
+        return [
+            SearchHit(
+                chunk_id=f"context:{hit.chunk_id}",
+                source_path=hit.source_path,
+                normalized_path=hit.normalized_path,
+                span=hit.span,
+                text=hit.text,
+                summary=hit.summary,
+                tags=[*hit.tags, "conversation_context"],
+                evidence_type=hit.evidence_type,
+                score=min(hit.score, 70),
+                reason="context_text",
+            )
+            for hit in retrieve(root, " ".join(terms[:8]), limit=limit)
+        ]
+    db_path = root / INDEX_FILENAME
+    if not db_path.exists():
+        build_index(root)
+    hits: list[SearchHit] = []
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.row_factory = sqlite3.Row
+        for citation in citations[: min(limit, 8)]:
+            source_path = str(citation.get("source_path") or "").strip()
+            span = str(citation.get("span") or "").strip()
+            if not source_path:
+                continue
+            rows = []
+            if span:
+                rows = conn.execute(
+                    """
+                    SELECT *
+                    FROM chunks
+                    WHERE source_path = ? AND span = ?
+                    ORDER BY span
+                    LIMIT 2
+                    """,
+                    (source_path, span),
+                ).fetchall()
+            if not rows:
+                rows = conn.execute(
+                    """
+                    SELECT *
+                    FROM chunks
+                    WHERE source_path = ?
+                    ORDER BY span
+                    LIMIT 2
+                    """,
+                    (source_path,),
+                ).fetchall()
+            for row in rows:
+                hit = _chunk_row_to_hit(row, score=70)
+                hits.append(
+                    SearchHit(
+                        chunk_id=f"context:{hit.chunk_id}",
+                        source_path=hit.source_path,
+                        normalized_path=hit.normalized_path,
+                        span=hit.span,
+                        text=hit.text,
+                        summary=hit.summary,
+                        tags=[*hit.tags, "conversation_context"],
+                        evidence_type=hit.evidence_type,
+                        score=hit.score,
+                        reason="context_citation",
+                    )
+                )
+    finally:
+        conn.close()
+    if hits:
+        return hits[:limit]
+    fallback_hits: list[SearchHit] = []
+    for citation in citations[: min(limit, 8)]:
+        source_path = str(citation.get("source_path") or "").strip()
+        if not source_path:
+            continue
+        span = str(citation.get("span") or "").strip()
+        summary = str(citation.get("summary") or "").strip()
+        fallback_hits.append(
+            SearchHit(
+                chunk_id=f"context:{stable_hash(source_path + span + summary)}",
+                source_path=source_path,
+                normalized_path="context://citation",
+                span=span,
+                text=summary,
+                summary=summary,
+                tags=["conversation_context"],
+                evidence_type=str(citation.get("evidence_type") or "generic"),
+                score=50,
+                reason="context_citation",
+            )
+        )
+    return fallback_hits
 
 
 def _read_mentioned_files(root: Path, question: str, *, source_root: Path | None = None, limit: int) -> list[SearchHit]:
@@ -4988,3 +5109,4 @@ def _parse_json_object(text: str) -> dict[str, Any]:
     if not isinstance(parsed, dict):
         raise TypeError("chat router must return a JSON object")
     return parsed
+

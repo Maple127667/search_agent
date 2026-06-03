@@ -13,6 +13,7 @@ import zipfile
 
 import pytest
 
+import search_agent.normalizer as normalizer
 from search_agent.indexer import build_index, inspect_path
 from search_agent.cli import main
 from search_agent.chat_agent import chat
@@ -867,6 +868,116 @@ def test_llm_failure_does_not_block_sync_and_is_indexed(tmp_path: Path) -> None:
     assert (normalized / "note.txt.md").exists()
     hits = retrieve(normalized, "normal text", limit=3)
     assert hits[0].source_path == "note.txt"
+
+
+def test_image_without_llm_is_marked_pending_not_fully_normalized(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    _write_minimal_png(source / "panel.png")
+
+    result = sync_tree(source, normalized)
+
+    assert result.manifest_count == 1
+    assert result.failed_count == 0
+    manifest = json.loads((normalized / "panel.png.manifest.json").read_text(encoding="utf-8"))
+    attrs = json.loads((normalized / "attributes" / "panel.png.attributes.json").read_text(encoding="utf-8"))
+    assert manifest["status"] == "pending"
+    assert attrs["status"] == "pending"
+    assert manifest["summary"] == "Image media; visual LLM normalization pending."
+    assert "width:1" in attrs["tags"]
+    assert retrieve(normalized, "visual LLM normalization pending", limit=3)[0].source_path == "panel.png"
+
+
+def test_sync_reuses_unchanged_normalized_file_but_rebuilds_index(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    (source / "note.txt").write_text("IncrementalReuseToken stays searchable", encoding="utf-8")
+
+    first = sync_tree(source, normalized)
+    assert first.manifest_count == 1
+    assert first.skipped_count == 0
+    (normalized / "index.sqlite").unlink()
+
+    def should_not_normalize(*_args, **_kwargs):
+        raise AssertionError("unchanged file should reuse normalized artifacts")
+
+    monkeypatch.setattr(normalizer, "normalize_file", should_not_normalize)
+    second = sync_tree(source, normalized)
+
+    assert second.manifest_count == 1
+    assert second.skipped_count == 1
+    assert (normalized / "index.sqlite").exists()
+    assert retrieve(normalized, "IncrementalReuseToken", limit=3)[0].source_path == "note.txt"
+
+
+def test_pending_media_reuses_without_llm_but_runs_when_llm_enabled(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    _write_minimal_png(source / "panel.png")
+
+    first = sync_tree(source, normalized)
+    assert first.skipped_count == 0
+    assert json.loads((normalized / "panel.png.manifest.json").read_text(encoding="utf-8"))["status"] == "pending"
+
+    second = sync_tree(source, normalized)
+    assert second.skipped_count == 1
+    assert json.loads((normalized / "panel.png.manifest.json").read_text(encoding="utf-8"))["status"] == "pending"
+
+    client = FakeVisionClient()
+    third = sync_tree(source, normalized, options=SyncOptions(llm_normalize=True), vision_client=client)
+    manifest = json.loads((normalized / "panel.png.manifest.json").read_text(encoding="utf-8"))
+
+    assert third.skipped_count == 0
+    assert client.calls == 1
+    assert manifest["status"] == "active"
+    assert "llm_normalized" in manifest["tags"]
+
+
+def test_pdf_without_text_or_llm_is_marked_pending(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    (source / "scan.pdf").write_bytes(b"%PDF-1.4\n% incomplete scanned placeholder\n")
+
+    result = sync_tree(source, normalized)
+
+    assert result.failed_count == 0
+    manifest = json.loads((normalized / "scan.pdf.manifest.json").read_text(encoding="utf-8"))
+    attrs = json.loads((normalized / "attributes" / "scan.pdf.attributes.json").read_text(encoding="utf-8"))
+    assert manifest["status"] == "pending"
+    assert attrs["status"] == "pending"
+    assert "visual_llm_pending" in attrs["tags"]
+
+
+def test_file_level_normalization_exception_does_not_abort_parallel_sync(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    (source / "broken.txt").write_text("this file raises outside normal fallback", encoding="utf-8")
+    (source / "keep.txt").write_text("KeepGoingToken remains searchable", encoding="utf-8")
+
+    real_normalize_file = normalizer.normalize_file
+
+    def raising_normalize_file(source_root, normalized_root, source_file, **kwargs):
+        if source_file.name == "broken.txt":
+            raise RuntimeError("synthetic outer normalization crash")
+        return real_normalize_file(source_root, normalized_root, source_file, **kwargs)
+
+    monkeypatch.setattr(normalizer, "normalize_file", raising_normalize_file)
+
+    result = sync_tree(source, normalized, options=SyncOptions(workers=2))
+
+    assert result.manifest_count == 2
+    assert result.failed_count == 1
+    assert result.errors and result.errors[0]["source_path"] == "broken.txt"
+    broken_manifest = json.loads((normalized / "broken.txt.manifest.json").read_text(encoding="utf-8"))
+    assert broken_manifest["status"] == "failed"
+    assert "synthetic outer normalization crash" in broken_manifest["error"]
+    assert (normalized / "keep.txt.md").exists()
+    assert retrieve(normalized, "KeepGoingToken", limit=3)[0].source_path == "keep.txt"
 
 
 def test_sync_reads_utf16_docx_pdf_pptx_and_indexes_them(tmp_path: Path) -> None:

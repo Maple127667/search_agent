@@ -1,4 +1,4 @@
-<!doctype html>
+﻿<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
@@ -147,6 +147,7 @@
                 <button id="resetWorkspaceRoot" class="button secondary">回到默认</button>
               </div>
               <label class="switch"><input id="autoSyncWorkspaceRoot" type="checkbox" checked /><span>切换后自动同步并重建索引</span></label>
+              <label class="switch"><input id="autoSyncWorkspaceRootLlm" type="checkbox" checked /><span>自动同步时启用 LLM 视觉归一化</span></label>
             </div>
           </details>
         </aside>
@@ -182,6 +183,8 @@
           <footer class="node-detail-footer">
             <span id="nodeEditHint">源文件只读；可编辑的是归一化镜像文本</span>
             <div class="node-actions">
+              <label class="switch compact"><input id="resyncNodeLlm" type="checkbox" checked /><span>LLM</span></label>
+              <button id="resyncNode" class="button secondary" disabled>重新归一化</button>
               <button id="deleteNode" class="button danger" disabled>删除文件</button>
               <button id="saveNode" class="button strong" disabled>保存镜像文件</button>
             </div>
@@ -200,7 +203,7 @@
           <div class="action-bar">
             <button id="refreshDashboard" class="button">刷新状态</button>
             <button id="startSync" class="button strong">启动同步</button>
-            <label class="switch"><input id="syncLlm" type="checkbox" /><span>LLM 归一化</span></label>
+            <label class="switch"><input id="syncLlm" type="checkbox" checked /><span>LLM 归一化</span></label>
             <button id="startIndex" class="button secondary">重建索引</button>
           </div>
           <div id="metrics" class="metrics"></div>
@@ -232,6 +235,47 @@
             </div>
             <button id="closeSettingsDrawer" class="icon-button" type="button" aria-label="关闭设置">×</button>
           </header>
+          <article class="panel theme-panel">
+            <div class="panel-title"><h3>界面主题</h3><span>仅保存在当前浏览器</span></div>
+            <div class="theme-options" role="radiogroup" aria-label="界面主题">
+              <label class="theme-option">
+                <input type="radio" name="uiTheme" value="blue-white" />
+                <span class="theme-swatch blue"></span>
+                <strong>蓝 + 白</strong>
+                <span>清爽、偏工具感，适合长时间看文件树。</span>
+              </label>
+              <label class="theme-option">
+                <input type="radio" name="uiTheme" value="pink-white" />
+                <span class="theme-swatch pink"></span>
+                <strong>粉 + 白</strong>
+                <span>更柔和，背景带很浅的粉色氛围。</span>
+              </label>
+              <label class="theme-option">
+                <input type="radio" name="uiTheme" value="purple-white" />
+                <span class="theme-swatch purple"></span>
+                <strong>紫 + 白</strong>
+                <span>轻微梦幻感，但按钮和正文仍保持淡蓝。</span>
+              </label>
+              <label class="theme-option">
+                <input type="radio" name="uiTheme" value="mint-white" />
+                <span class="theme-swatch mint"></span>
+                <strong>薄荷 + 白</strong>
+                <span>更安静，适合偏资料库和阅读场景。</span>
+              </label>
+              <label class="theme-option">
+                <input type="radio" name="uiTheme" value="peach-white" />
+                <span class="theme-swatch peach"></span>
+                <strong>暖杏 + 白</strong>
+                <span>更温暖，弱化技术工具的冷感。</span>
+              </label>
+              <label class="theme-option">
+                <input type="radio" name="uiTheme" value="gradient-white" />
+                <span class="theme-swatch gradient"></span>
+                <strong>渐变 + 白</strong>
+                <span>保留现在这版粉、蓝、紫、白渐变。</span>
+              </label>
+            </div>
+          </article>
           <div class="layout two-columns">
             <article class="panel">
               <div class="panel-title"><h3>访问令牌</h3><span>仅保存在当前浏览器</span></div>

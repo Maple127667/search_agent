@@ -1926,7 +1926,7 @@ def _cases(
         BenchmarkCase(
             "video_upload_import",
             lambda: post_upload("clip.mp4", b"fake video bytes", ["video", "benchmark"]),
-            lambda data: data["status"] == "active" and "video" in data["tags"],
+            lambda data: data["status"] == "pending" and "video" in data["tags"],
         ),
         BenchmarkCase(
             "normalized_artifact_integrity",

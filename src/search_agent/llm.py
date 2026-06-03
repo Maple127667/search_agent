@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any, Callable
 import base64
 import json
 import mimetypes
@@ -21,10 +22,22 @@ class ChatClient:
 
 
 class OpenAICompatibleClient(ChatClient):
-    def __init__(self, *, api_key: str, base_url: str, model: str) -> None:
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        base_url: str,
+        model: str,
+        usage_callback: Callable[[dict[str, Any]], None] | None = None,
+        task_category: str = "",
+        stage: str = "",
+    ) -> None:
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
         self.model = model
+        self.usage_callback = usage_callback
+        self.task_category = task_category
+        self.stage = stage
 
     @classmethod
     def from_env(
@@ -35,6 +48,9 @@ class OpenAICompatibleClient(ChatClient):
         fallback_prefix: str = "DEEPSEEK",
         default_model: str = "deepseek-v4-pro",
         model_key: str | None = None,
+        usage_callback: Callable[[dict[str, Any]], None] | None = None,
+        task_category: str = "",
+        stage: str = "",
     ) -> "OpenAICompatibleClient":
         env = dict(os.environ)
         if env_file is not None:
@@ -52,7 +68,14 @@ class OpenAICompatibleClient(ChatClient):
         if model_key:
             model = env.get(model_key, "").strip()
         model = model or env.get(f"{key_prefix}_MODEL", "").strip() or env.get(f"{fallback_prefix}_MODEL", default_model).strip()
-        return cls(api_key=api_key, base_url=base_url, model=model)
+        return cls(
+            api_key=api_key,
+            base_url=base_url,
+            model=model,
+            usage_callback=usage_callback,
+            task_category=task_category,
+            stage=stage,
+        )
 
     def chat(
         self,
@@ -86,6 +109,15 @@ class OpenAICompatibleClient(ChatClient):
         except urllib.error.URLError as exc:
             raise RuntimeError(f"LLM API request failed: {exc}") from exc
         data = json.loads(body)
+        if self.usage_callback is not None and isinstance(data.get("usage"), dict):
+            self.usage_callback(
+                {
+                    "usage": data["usage"],
+                    "model": str(data.get("model") or self.model),
+                    "task_category": self.task_category,
+                    "stage": self.stage,
+                }
+            )
         return data["choices"][0]["message"]["content"]
 
 

@@ -11,8 +11,33 @@ const localProcesses = new Map();
 let latestJobs = [];
 let processPollTimer = null;
 let processCenterOpen = false;
+let processCenterDragSuppressClick = false;
+const themeStorageKey = "searchAgentTheme";
+const defaultTheme = "gradient-white";
+const availableThemes = new Set(["blue-white", "pink-white", "purple-white", "mint-white", "peach-white", "gradient-white"]);
 
 const $ = id => document.getElementById(id);
+
+function normalizeTheme(theme) {
+  if (theme === "quad-white") return "blue-white";
+  return availableThemes.has(theme) ? theme : defaultTheme;
+}
+
+function applyTheme(theme) {
+  const normalized = normalizeTheme(theme);
+  document.body.dataset.theme = normalized;
+  localStorage.setItem(themeStorageKey, normalized);
+  document.querySelectorAll('input[name="uiTheme"]').forEach(input => {
+    input.checked = input.value === normalized;
+  });
+}
+
+function initThemeControls() {
+  applyTheme(localStorage.getItem(themeStorageKey) || defaultTheme);
+  document.querySelectorAll('input[name="uiTheme"]').forEach(input => {
+    input.addEventListener("change", () => applyTheme(input.value));
+  });
+}
 
 const tabLabels = {
   ask: ["聊天", "统一聊天入口"],
@@ -99,7 +124,7 @@ async function applyWorkspaceRoot() {
   await refreshDashboard();
   await loadTree();
   if ($("autoSyncWorkspaceRoot")?.checked) {
-    await submitJob("sync", {});
+    await submitJob("sync", { llm_normalize: $("autoSyncWorkspaceRootLlm")?.checked || false });
     await refreshDashboard();
   }
 }
@@ -219,7 +244,11 @@ async function applyLlmDefault() {
   try {
     const config = await api("/api/config/model");
     const enabled = Boolean(config.deepseek?.api_key_configured);
+    const normalizeEnabled = Boolean(config.vision?.api_key_configured || config.deepseek?.api_key_configured);
     $("askUseLlm").checked = enabled;
+    if ($("syncLlm")) $("syncLlm").checked = normalizeEnabled;
+    if ($("autoSyncWorkspaceRootLlm")) $("autoSyncWorkspaceRootLlm").checked = normalizeEnabled;
+    if ($("resyncNodeLlm")) $("resyncNodeLlm").checked = normalizeEnabled;
     $("askUseLlmLabel").textContent = enabled
       ? `使用 LLM 分流与回答（已启用：${config.deepseek.answer_model || config.deepseek.model || "answer"}）`
       : `使用 LLM 分流与回答（${config.deepseek?.api_key_error || "未配置 API Key"}）`;
@@ -237,21 +266,35 @@ async function applyLlmDefault() {
 }
 
 function renderMetrics(stats, jobs) {
+  const usage = stats.token_usage || {};
+  const byTask = usage.by_task || {};
+  const byTaskModel = usage.by_task_model || {};
+  const qaUsage = byTask.qa || {};
+  const normalizationUsage = byTask.normalization || {};
+  const normalizationModels = Object.entries(byTaskModel.normalization || {})
+    .sort((a, b) => Number((b[1] || {}).total_tokens || 0) - Number((a[1] || {}).total_tokens || 0))
+    .slice(0, 4);
   const items = [
     ["data/files 文件", stats.source_file_count, "files"],
     ["镜像文件", stats.normalized_file_count, "normalized"],
     ["证据块", stats.chunk_count, "chunks"],
-    ["后台任务", jobs.count, "jobs"]
+    ["后台任务", jobs.count, "jobs"],
+    ["问答 Token", qaUsage.total_tokens || 0, `${qaUsage.calls || 0} calls`],
+    ["归一化 Token", normalizationUsage.total_tokens || 0, `${normalizationUsage.calls || 0} calls`],
+    ...normalizationModels.map(([model, bucket]) => [
+      `归一化 · ${model}`,
+      (bucket || {}).total_tokens || 0,
+      `${(bucket || {}).calls || 0} calls`
+    ])
   ];
   $("metrics").innerHTML = items.map(([label, value, tag]) => `
     <div class="metric">
-      <b>${tag}</b>
+      <b>${escapeHtml(String(tag))}</b>
       <strong>${Number(value || 0).toLocaleString()}</strong>
-      <span>${label}</span>
+      <span>${escapeHtml(String(label))}</span>
     </div>
   `).join("");
 }
-
 function renderWorkspace(workspace, stats) {
   const rows = [
     ["data 数据根目录", workspace.data_root || "自定义分离目录"],
@@ -503,8 +546,7 @@ async function preparePendingAttachments() {
       attachments.push({
         filename: file.name,
         content_base64: content,
-        tags: ["chat_attachment"],
-        llm_normalize: $("askUseLlm").checked
+        tags: ["chat_attachment"]
       });
       statuses[index] = { label: `已就绪：${file.name}`, detail: "等待随消息提交" };
     } catch (err) {
@@ -809,6 +851,7 @@ function treeNormalizationState(entry) {
     return { status: "normalizing", label: "正在归一化" };
   }
   if (raw === "normalized") return { status: "normalized", label: "已归一化" };
+  if (raw === "pending") return { status: "pending", label: entry.normalization_label || "待视觉归一化" };
   if (raw === "failed") return { status: "failed", label: entry.normalization_error ? `归一化出现问题：${entry.normalization_error}` : "归一化出现问题" };
   return { status: "missing", label: "未归一化" };
 }
@@ -877,6 +920,7 @@ async function loadNode(path) {
   $("nodeSourceEditor").value = "";
   $("saveNode").disabled = true;
   $("deleteNode").disabled = true;
+  $("resyncNode").disabled = true;
   $("nodeDetailTitle").textContent = baseName(path);
   $("nodeOverview").innerHTML = "";
   $("nodeAttributes").textContent = "";
@@ -904,6 +948,7 @@ async function loadNode(path) {
     $("nodeEditor").readOnly = !data.editable;
     $("saveNode").disabled = !data.editable;
     $("deleteNode").disabled = data.type !== "file";
+    $("resyncNode").disabled = data.type !== "file";
     $("nodeEditHint").textContent = data.editable
       ? `当前可编辑镜像：${data.editable_path}`
       : "源文件只读；该节点暂无可编辑镜像文本";
@@ -923,6 +968,29 @@ async function saveCurrentNode() {
     await loadNode(currentNode.path);
   } catch (err) {
     showError($("nodeMeta"), err);
+  }
+}
+
+async function resyncCurrentNode() {
+  if (!currentNode || currentNode.type !== "file") return;
+  const processId = startLocalProcess("resync_file", "重新归一化", `正在重新归一化 ${currentNode.path}`);
+  $("resyncNode").disabled = true;
+  try {
+    const job = await api("/api/files/resync", {
+      method: "POST",
+      body: JSON.stringify({
+        path: currentNode.path,
+        llm_normalize: $("resyncNodeLlm")?.checked || false
+      })
+    });
+    finishLocalProcess(processId, `已提交重新归一化任务：${job.job_id}`);
+    await refreshProcessCenterData();
+    await refreshDashboard();
+  } catch (err) {
+    failLocalProcess(processId, err);
+    showError($("nodeMeta"), err);
+  } finally {
+    if (currentNode?.type === "file") $("resyncNode").disabled = false;
   }
 }
 
@@ -1145,11 +1213,124 @@ function saveTokenFrom(value) {
 }
 
 function toggleProcessCenter() {
+  if (processCenterDragSuppressClick) {
+    processCenterDragSuppressClick = false;
+    return;
+  }
   processCenterOpen = !processCenterOpen;
   $("processPanel").classList.toggle("open", processCenterOpen);
   $("processPanel").setAttribute("aria-hidden", processCenterOpen ? "false" : "true");
   $("processBubble").setAttribute("aria-expanded", processCenterOpen ? "true" : "false");
-  if (processCenterOpen) refreshProcessCenterData();
+  if (processCenterOpen) {
+    refreshProcessCenterData();
+    requestAnimationFrame(keepProcessPanelVisible);
+  }
+}
+
+function loadProcessCenterPosition() {
+  try {
+    const saved = JSON.parse(localStorage.getItem("searchAgentProcessCenterPosition") || "null");
+    if (!saved || typeof saved.left !== "number" || typeof saved.top !== "number") return null;
+    return saved;
+  } catch (_err) {
+    return null;
+  }
+}
+
+function saveProcessCenterPosition(left, top) {
+  localStorage.setItem("searchAgentProcessCenterPosition", JSON.stringify({ left, top }));
+}
+
+function clampProcessCenterPosition(left, top, rect) {
+  const margin = 12;
+  const width = rect?.width || $("processCenter").offsetWidth || 180;
+  const height = rect?.height || $("processCenter").offsetHeight || 56;
+  return {
+    left: Math.min(Math.max(margin, left), Math.max(margin, window.innerWidth - width - margin)),
+    top: Math.min(Math.max(margin, top), Math.max(margin, window.innerHeight - height - margin))
+  };
+}
+
+function applyProcessCenterPosition(position) {
+  if (!position) return;
+  const center = $("processCenter");
+  const currentRect = center.getBoundingClientRect();
+  const clamped = clampProcessCenterPosition(position.left, position.top, currentRect);
+  center.style.left = `${clamped.left}px`;
+  center.style.top = `${clamped.top}px`;
+  center.style.right = "auto";
+  center.style.bottom = "auto";
+}
+
+function keepProcessPanelVisible() {
+  if (!processCenterOpen) return;
+  const center = $("processCenter");
+  const panel = $("processPanel");
+  const margin = 12;
+  const centerRect = center.getBoundingClientRect();
+  const panelRect = panel.getBoundingClientRect();
+  let left = centerRect.left;
+  let top = centerRect.top;
+  if (panelRect.top < margin) top += margin - panelRect.top;
+  if (panelRect.left < margin) left += margin - panelRect.left;
+  if (panelRect.right > window.innerWidth - margin) left -= panelRect.right - (window.innerWidth - margin);
+  const next = clampProcessCenterPosition(left, top, centerRect);
+  center.style.left = `${next.left}px`;
+  center.style.top = `${next.top}px`;
+  center.style.right = "auto";
+  center.style.bottom = "auto";
+  saveProcessCenterPosition(next.left, next.top);
+}
+
+function installProcessCenterDrag() {
+  const center = $("processCenter");
+  const dragTargets = [$("processBubble"), $("processPanel").querySelector("header")].filter(Boolean);
+  applyProcessCenterPosition(loadProcessCenterPosition());
+  window.addEventListener("resize", () => {
+    const rect = center.getBoundingClientRect();
+    applyProcessCenterPosition({ left: rect.left, top: rect.top });
+  });
+  for (const target of dragTargets) {
+    target.addEventListener("pointerdown", event => {
+      if (event.button !== 0) return;
+      if (target !== $("processBubble") && event.target.closest("button, input, textarea, select, a")) return;
+      const startRect = center.getBoundingClientRect();
+      const startX = event.clientX;
+      const startY = event.clientY;
+      let dragging = false;
+
+      const onMove = moveEvent => {
+        const dx = moveEvent.clientX - startX;
+        const dy = moveEvent.clientY - startY;
+        if (!dragging && Math.hypot(dx, dy) < 6) return;
+        dragging = true;
+        processCenterDragSuppressClick = target === $("processBubble");
+        center.classList.add("dragging");
+        const next = clampProcessCenterPosition(startRect.left + dx, startRect.top + dy, startRect);
+        center.style.left = `${next.left}px`;
+        center.style.top = `${next.top}px`;
+        center.style.right = "auto";
+        center.style.bottom = "auto";
+      };
+
+      const onUp = () => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        center.classList.remove("dragging");
+        if (dragging) {
+          const rect = center.getBoundingClientRect();
+          saveProcessCenterPosition(rect.left, rect.top);
+          if (processCenterOpen) requestAnimationFrame(keepProcessPanelVisible);
+          window.setTimeout(() => {
+            processCenterDragSuppressClick = false;
+          }, 120);
+        }
+      };
+
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+    });
+  }
 }
 
 $("refreshDashboard").onclick = refreshDashboard;
@@ -1163,6 +1344,7 @@ $("resetWorkspaceRoot").onclick = resetWorkspaceRoot;
 $("loadTree").onclick = loadTree;
 $("saveNode").onclick = saveCurrentNode;
 $("deleteNode").onclick = deleteCurrentNode;
+$("resyncNode").onclick = resyncCurrentNode;
 $("closeNodeDetail").onclick = closeNodeDetail;
 $("nodeDetailBackdrop").onclick = closeNodeDetail;
 $("refreshSettings").onclick = refreshSettings;
@@ -1181,6 +1363,7 @@ $("saveModelConfig").onclick = saveModelConfig;
 $("loadCapabilities").onclick = loadCapabilities;
 $("processBubble").onclick = toggleProcessCenter;
 $("refreshProcessCenter").onclick = refreshProcessCenterData;
+installProcessCenterDrag();
 
 document.addEventListener("keydown", event => {
   if (event.key === "Escape" && $("filesPanel").classList.contains("open")) {
@@ -1202,6 +1385,7 @@ document.addEventListener("keydown", event => {
 
 $("apiToken").value = token;
 $("apiTokenTop").value = token;
+initThemeControls();
 renderWorkspaceRootPreview();
 renderProcessCenter();
 if (!token) setConnection("warn", "需要令牌");

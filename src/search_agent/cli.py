@@ -60,6 +60,7 @@ def main(argv: list[str] | None = None) -> int:
     sync_parser.add_argument("--video-sample-interval-seconds", type=int, default=5)
     sync_parser.add_argument("--video-max-frames", type=int, default=60)
     sync_parser.add_argument("--video-max-duration-seconds", type=int, default=600)
+    sync_parser.add_argument("--workers", type=int)
 
     index_parser = subparsers.add_parser("index")
     index_parser.add_argument("normalized")
@@ -114,6 +115,7 @@ def main(argv: list[str] | None = None) -> int:
                 video_sample_interval_seconds=args.video_sample_interval_seconds,
                 video_max_frames=args.video_max_frames,
                 video_max_duration_seconds=args.video_max_duration_seconds,
+                workers=args.workers,
             ),
             vision_client=client,
         )
