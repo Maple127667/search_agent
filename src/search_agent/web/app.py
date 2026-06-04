@@ -98,13 +98,7 @@ class ChatRequest(BaseModel):
     storage_directory: str | None = None
     attachments: list[ChatAttachment] = Field(default_factory=list, max_length=10)
     context: list[ContextItem] = Field(default_factory=list, max_length=8)
-    use_server_context: bool = True
-    remember_context: bool = True
     history: list[dict[str, Any]] = Field(default_factory=list)
-
-
-class ContextRequest(BaseModel):
-    items: list[ContextItem] = Field(default_factory=list, max_length=8)
 
 
 class SearchRequest(BaseModel):
@@ -203,8 +197,6 @@ def create_app(
     default_source = Path(default_source_root).resolve() if default_source_root else source
     normalized_base = Path(normalized_base_root).resolve() if normalized_base_root else normalized
     workspace_lock = RLock()
-    context_lock = RLock()
-    server_context: list[dict[str, Any]] = []
     env = str(Path(env_file).resolve()) if env_file else None
     config = str(Path(config_file).resolve()) if config_file else None
     source.mkdir(parents=True, exist_ok=True)
@@ -253,7 +245,7 @@ def create_app(
             return workspace
 
     def switch_workspace_root(requested_source: str, requested_normalized: str | None = None) -> WorkspaceConfig:
-        nonlocal source, normalized, workspace, server_context
+        nonlocal source, normalized, workspace
         new_source = Path(requested_source).expanduser().resolve()
         if requested_normalized:
             new_normalized = Path(requested_normalized).expanduser().resolve()
@@ -279,27 +271,7 @@ def create_app(
                 api_token=api_token,
             )
             app.state.workspace = workspace
-            with context_lock:
-                server_context = []
             return workspace
-
-    def get_server_context(limit: int = 8) -> list[dict[str, Any]]:
-        with context_lock:
-            return [dict(item) for item in server_context[-limit:]]
-
-    def set_server_context(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        nonlocal server_context
-        cleaned = _clean_context_items(items)
-        with context_lock:
-            server_context = cleaned[-8:]
-            return [dict(item) for item in server_context]
-
-    def append_server_context(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        nonlocal server_context
-        cleaned = _clean_context_items(items)
-        with context_lock:
-            server_context = [*server_context, *cleaned][-8:]
-            return [dict(item) for item in server_context]
 
     @app.middleware("http")
     async def no_store_static_assets(request: Request, call_next):
@@ -328,18 +300,16 @@ def create_app(
 
     @app.get("/api/context", dependencies=[Depends(require_token)])
     def context_get(limit: int = Query(default=8, ge=1, le=8)) -> dict:
-        items = get_server_context(limit=limit)
-        return {"items": items, "count": len(items), "limit": 8, "policy": "last_user_message_overrides_context"}
-
-    @app.put("/api/context", dependencies=[Depends(require_token)])
-    def context_put(payload: ContextRequest) -> dict:
-        items = set_server_context([_model_to_dict(item) for item in payload.items])
-        return {"items": items, "count": len(items), "limit": 8, "policy": "last_user_message_overrides_context"}
-
-    @app.delete("/api/context", dependencies=[Depends(require_token)])
-    def context_clear() -> dict:
-        items = set_server_context([])
-        return {"items": items, "count": 0, "limit": 8, "policy": "last_user_message_overrides_context"}
+        _source, normalized = current_roots()
+        items = read_context_items(normalized, limit=limit)
+        return {
+            "items": items,
+            "count": len(items),
+            "limit": limit,
+            "source": "context.sqlite",
+            "path": str(context_db_path(normalized)),
+            "policy": "stateless_chat_explicit_context",
+        }
 
     @app.put("/api/workspace/root", dependencies=[Depends(require_token)])
     def update_workspace_root(payload: WorkspaceRootRequest) -> dict:
@@ -453,7 +423,6 @@ def create_app(
         try:
             message = payload.message.strip()
             request_context = _merge_context_items(
-                get_server_context() if payload.use_server_context else [],
                 [_model_to_dict(item) for item in payload.context],
                 payload.history,
             )
@@ -518,14 +487,19 @@ def create_app(
             if isinstance(data.get("result"), dict):
                 data["result"]["llm_warnings"] = warnings
                 data["result"]["tool_calls"] = data["tool_calls"]
-        if payload.remember_context:
-            updated_context = append_server_context(
-                [
-                    {"role": "user", "content": payload.message or message},
-                    {"role": "assistant", "content": data.get("message") or "", "result": data.get("result") if isinstance(data.get("result"), dict) else None},
-                ]
-            )
-            data["context"] = {"count": len(updated_context), "items": updated_context[-8:], "limit": 8}
+        write_context_turn(
+            normalized,
+            user_message=payload.message.strip() or message,
+            assistant_message=str(data.get("message") or ""),
+            action=str(data.get("action") or result.action),
+            result=data.get("result") if isinstance(data.get("result"), dict) else {},
+        )
+        data["context"] = {
+            "stored": True,
+            "source": "context.sqlite",
+            "query": "/api/context",
+            "policy": "chat_is_stateless_context_must_be_passed_explicitly",
+        }
         write_trace_log(
             normalized,
             kind="chat",
@@ -830,19 +804,21 @@ def capability_report() -> dict:
         },
         "interfaces": {
             "chat": "/api/chat",
+            "stateless_ask": "/api/chat",
             "search": "/api/search",
             "inspect": "/api/inspect",
             "files": ["/api/files/tree", "/api/files/node"],
             "jobs": ["/api/jobs", "/api/jobs/{job_id}", "/api/jobs/{job_id}/cancel"],
             "logs": ["/api/logs/traces"],
-            "context": ["/api/context", "/api/chat context", "/api/chat use_server_context"],
+            "context": ["/api/context", "/api/chat context", "/api/chat history"],
             "openapi": ["/docs", "/openapi.json"],
         },
         "context_policy": {
             "max_items": 8,
-            "server_context": "GET/PUT/DELETE /api/context stores short-lived backend context outside the knowledge index.",
-            "request_context": "POST /api/chat accepts context:[{role,content,result?}] for external chat clients.",
-            "priority": "The latest user message is authoritative; context is reference only and is injected for contextual follow-ups.",
+            "stateless_chat": "POST /api/chat never auto-injects hidden server context; output depends on the request body plus current workspace files.",
+            "query_context": "GET /api/context reads recent persisted turns from context.sqlite so adapters can fetch and pass them explicitly.",
+            "request_context": "POST /api/chat accepts context:[{role,content,result?}] or history:[...] for external chat clients.",
+            "priority": "The latest user message is authoritative; provided context is reference only and must not override it.",
         },
         "chat_tools": [
             "select_entry",
@@ -1386,6 +1362,137 @@ def trace_log_path(normalized: Path) -> Path:
     return normalized / "_agent_workspace" / "logs" / "chat_traces.jsonl"
 
 
+def context_db_path(normalized: Path) -> Path:
+    return normalized / "_agent_workspace" / "context.sqlite"
+
+
+def write_context_turn(
+    normalized: Path,
+    *,
+    user_message: str,
+    assistant_message: str,
+    action: str,
+    result: dict[str, Any],
+) -> None:
+    path = context_db_path(normalized)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    created_at = _utc_timestamp()
+    turn_id = stable_id(f"{time.time_ns()}:{user_message}:{assistant_message}", prefix="turn_")
+    rows = [
+        {
+            "context_id": stable_id(f"{turn_id}:0:user", prefix="ctx_"),
+            "turn_id": turn_id,
+            "created_at": created_at,
+            "seq": 0,
+            "role": "user",
+            "content": user_message[:4000],
+            "action": action,
+            "result_json": "",
+        },
+        {
+            "context_id": stable_id(f"{turn_id}:1:assistant", prefix="ctx_"),
+            "turn_id": turn_id,
+            "created_at": created_at,
+            "seq": 1,
+            "role": "assistant",
+            "content": assistant_message[:4000],
+            "action": action,
+            "result_json": json.dumps(_compact_context_result(result), ensure_ascii=False, separators=(",", ":")),
+        },
+    ]
+    conn = sqlite3.connect(path)
+    try:
+        _ensure_context_schema(conn)
+        conn.executemany(
+            """
+            INSERT OR REPLACE INTO chat_context (
+                context_id, turn_id, created_at, seq, role, content, action, result_json
+            ) VALUES (
+                :context_id, :turn_id, :created_at, :seq, :role, :content, :action, :result_json
+            )
+            """,
+            rows,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def read_context_items(normalized: Path, *, limit: int = 8) -> list[dict[str, Any]]:
+    path = context_db_path(normalized)
+    if not path.exists():
+        return []
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    try:
+        _ensure_context_schema(conn)
+        rows = conn.execute(
+            """
+            SELECT role, content, action, result_json, created_at, turn_id
+            FROM chat_context
+            ORDER BY created_at DESC, seq DESC
+            LIMIT ?
+            """,
+            (max(1, min(limit, 8)),),
+        ).fetchall()
+    finally:
+        conn.close()
+    items: list[dict[str, Any]] = []
+    for row in reversed(rows):
+        item: dict[str, Any] = {
+            "role": str(row["role"]),
+            "content": str(row["content"]),
+            "created_at": str(row["created_at"]),
+            "turn_id": str(row["turn_id"]),
+        }
+        action = str(row["action"] or "")
+        if action:
+            item["action"] = action
+        result_json = str(row["result_json"] or "")
+        if result_json:
+            try:
+                result = json.loads(result_json)
+            except json.JSONDecodeError:
+                result = {}
+            if isinstance(result, dict) and result:
+                item["result"] = result
+        items.append(item)
+    return items
+
+
+def _ensure_context_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS chat_context (
+            context_id TEXT PRIMARY KEY,
+            turn_id TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            seq INTEGER NOT NULL DEFAULT 0,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL,
+            action TEXT DEFAULT '',
+            result_json TEXT DEFAULT ''
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_chat_context_created ON chat_context(created_at, seq);
+        CREATE INDEX IF NOT EXISTS idx_chat_context_turn ON chat_context(turn_id);
+        """
+    )
+
+
+def _compact_context_result(result: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "answer": str(result.get("answer") or "")[:2500],
+        "citations": _compact_citations(result.get("citations") or [], limit=12),
+        "hits": _compact_hits(result.get("hits") or [], limit=8),
+        "evidence_chain": {
+            "summary": str((result.get("evidence_chain") or {}).get("summary") or "")[:800]
+            if isinstance(result.get("evidence_chain"), dict)
+            else "",
+        },
+    }
+
+
 def write_trace_log(
     normalized: Path,
     *,
@@ -1565,8 +1672,6 @@ def _chat_trace_request(payload: ChatRequest) -> dict[str, Any]:
         "attachment_count": len(payload.attachments),
         "context_count": len(payload.context),
         "history_count": len(payload.history),
-        "use_server_context": payload.use_server_context,
-        "remember_context": payload.remember_context,
     }
 
 

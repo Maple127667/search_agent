@@ -1797,6 +1797,115 @@ def test_chat_inspects_candidate_file_attributes_for_structure_questions(tmp_pat
     assert any(citation["source_path"] == "manual.docx" and citation["span"] == "inspect" for citation in result.result["citations"])
 
 
+def test_chat_continues_from_weak_grep_to_pdf_value_evidence(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    (source / "README.md").write_text(
+        "\n".join(
+            [
+                "RoboParty design notes and project setup.",
+                "RoboParty design overview for contributors.",
+                "RoboParty design system work in progress.",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    _write_minimal_pdf(
+        source / "brand-standard.pdf",
+        "RoboParty brand standard color value is #2F80ED. Secondary color is #A855F7.",
+    )
+    sync_tree(source, normalized)
+
+    result = chat(normalized, "What is the RoboParty standard color value?", source_root=source, limit=4)
+
+    coverage_checks = [item for item in result.tool_calls if item["name"] == "coverage_check"]
+    ranked = next(item for item in result.tool_calls if item["name"] == "rank_evidence")["result"]["ranked"]
+    assert coverage_checks
+    assert ranked[0]["source_path"] == "brand-standard.pdf"
+    assert result.result["citations"][0]["source_path"] == "brand-standard.pdf"
+    assert "#2F80ED" in result.message
+    assert "brand-standard.pdf" in result.message
+
+
+def test_synced_generic_question_skips_redundant_live_source_scan(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    (source / "notes.md").write_text(
+        "# Project Notes\n\nProject summary covers onboarding, search workflow, and dashboard polish.\n",
+        encoding="utf-8",
+    )
+    sync_tree(source, normalized)
+
+    result = chat(normalized, "Summarize the project notes.", source_root=source, limit=4)
+
+    source_grep = next(item for item in result.tool_calls if item["name"] == "source_grep")
+    assert source_grep["result"]["count"] == 0
+    assert source_grep["result"]["policy"].startswith("skipped: source is synced")
+    assert any(citation["source_path"] == "notes.md" for citation in result.result["citations"])
+
+
+def test_concrete_value_gate_rejects_keyword_only_evidence(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    (source / "brand-notes.md").write_text(
+        "# Brand Notes\n\nRoboParty standard color value is tracked by design, but this note does not include the actual HEX value.\n",
+        encoding="utf-8",
+    )
+    sync_tree(source, normalized)
+
+    result = chat(normalized, "What is the RoboParty standard color value?", source_root=source, limit=4)
+
+    coverage_checks = [item for item in result.tool_calls if item["name"] == "coverage_check"]
+    assert coverage_checks[-1]["result"]["sufficient"] is False
+    assert coverage_checks[-1]["result"]["should_continue"] is False
+    assert coverage_checks[-1]["result"]["reason"] == "missing_concrete_value"
+    assert coverage_checks[-1]["result"]["stopped_reason"] == "supplement_request_repeated"
+    assert coverage_checks[-1]["result"]["concrete_value_required"] is True
+    assert coverage_checks[-1]["result"]["concrete_value_sources"] == []
+
+
+def test_followup_retrieval_uses_compact_context_without_keyword_pollution(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    (source / "control.py").write_text(
+        "MAX_LIMIT = 20\n\n"
+        "def apply_limit(value):\n"
+        "    return min(value, MAX_LIMIT)\n",
+        encoding="utf-8",
+    )
+    (source / "weak-brand.md").write_text(
+        "# Brand\n\nRoboParty standard color value is tracked, but no actual value appears here.\n",
+        encoding="utf-8",
+    )
+    (source / "weekly-01.md").write_text("# Weekly 01\n\nFinished upload flow and file tree.\n", encoding="utf-8")
+    sync_tree(source, normalized)
+
+    first = chat(normalized, "Where is apply_limit defined?", source_root=source, limit=3)
+    result = chat(
+        normalized,
+        "What is its max value?",
+        source_root=source,
+        history=[
+            {"role": "user", "content": "Where is apply_limit defined?"},
+            {"role": "assistant", "content": first.message, "result": first.result},
+        ],
+        limit=3,
+    )
+
+    assert any(item["name"] == "conversation_context" for item in result.tool_calls)
+    assert not any(item["name"] == "aggregate_evidence" for item in result.tool_calls)
+    cited_sources = {citation["source_path"] for citation in result.result["citations"]}
+    assert cited_sources == {"control.py"}
+    coverage = [item["result"] for item in result.tool_calls if item["name"] == "coverage_check"][-1]
+    assert coverage["concrete_value_required"] is True
+    assert coverage["concrete_value_sources"] == ["control.py"]
+    assert "MAX_LIMIT" in result.message
+
+
 def test_query_expansion_uses_knowledge_area_not_code_dictionary(tmp_path: Path) -> None:
     source = tmp_path / "source"
     normalized = tmp_path / "normalized"

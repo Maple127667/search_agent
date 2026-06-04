@@ -677,6 +677,33 @@ function fileToBase64(file) {
   });
 }
 
+async function loadRecentContext(limit = 8) {
+  try {
+    const data = await api(`/api/context?limit=${encodeURIComponent(limit)}`);
+    return Array.isArray(data.items) ? data.items : [];
+  } catch (_err) {
+    return [];
+  }
+}
+
+function mergeChatContext(remoteItems, localItems) {
+  const merged = [];
+  const seen = new Set();
+  for (const item of [...(remoteItems || []), ...(localItems || [])]) {
+    const role = String(item?.role || "").toLowerCase();
+    const content = String(item?.content || "").trim();
+    if (!["user", "assistant", "system"].includes(role) || !content) continue;
+    const key = `${role}\n${content}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const entry = { role, content };
+    if (item.result && typeof item.result === "object") entry.result = item.result;
+    if (item.action) entry.action = item.action;
+    merged.push(entry);
+  }
+  return merged.slice(-8);
+}
+
 async function askQuestion() {
   const processId = startLocalProcess("chat", "回答中", "正在判断意图并准备工具调用。");
   const out = $("answerOutput");
@@ -690,6 +717,8 @@ async function askQuestion() {
     updateLocalProcess(processId, pendingFiles.length ? `正在读取 ${pendingFiles.length} 个附件。` : "正在提交聊天请求。");
     const attachments = await preparePendingAttachments();
     const message = $("question").value.trim() || (attachments.length ? "请总结这些附件。" : "");
+    const recentContext = await loadRecentContext(8);
+    const requestHistory = mergeChatContext(recentContext, chatHistory.slice(-8));
     updateLocalProcess(processId, "后端正在分流意图并调用工具。");
     const data = await api("/api/chat", {
       method: "POST",
@@ -698,7 +727,7 @@ async function askQuestion() {
         use_llm: $("askUseLlm").checked,
         use_web_search: $("askUseWeb")?.checked || false,
         attachments,
-        history: chatHistory.slice(-8)
+        history: requestHistory
       })
     });
     if (attachments.length) {

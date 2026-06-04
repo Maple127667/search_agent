@@ -85,7 +85,12 @@ def chat(
     if not message:
         raise ValueError("message cannot be empty")
     conversation_context = _history_context(history or [])
-    plan = _coerce_plan(_llm_plan(router_client, message) if router_client else _heuristic_plan(message), message)
+    plan = _coerce_plan(
+        _llm_plan(router_client, message, conversation_context=conversation_context or None)
+        if router_client
+        else _heuristic_plan(message),
+        message,
+    )
     action = str(plan.get("action") or "answer")
     args = plan.get("args") if isinstance(plan.get("args"), dict) else {}
     if action == "conversation" and conversation_context and _context_has_citations(conversation_context) and _looks_like_question_or_file_request(message):
@@ -331,7 +336,29 @@ def _contextualize_question(question: str, context: dict[str, Any] | None) -> st
     return "\n".join(lines)
 
 
-def _llm_plan(client: ChatClient | None, message: str) -> dict[str, Any]:
+def _contextualized_retrieval_question(question: str, context: dict[str, Any] | None) -> str:
+    if not context:
+        return question
+    lines = [
+        f"Current user request: {question}",
+        "Use the following context only to resolve pronouns or omitted subjects; the current request remains authoritative.",
+    ]
+    last_user = str(context.get("last_user") or "").strip()
+    if last_user:
+        lines.append(f"Previous user request: {last_user[:500]}")
+    citations = [item for item in (context.get("citations") or []) if isinstance(item, dict)]
+    if citations:
+        lines.append("Prior cited evidence:")
+        for item in citations[:6]:
+            source = str(item.get("source_path") or "")
+            span = str(item.get("span") or "")
+            evidence_type = str(item.get("evidence_type") or "")
+            summary = str(item.get("summary") or "")[:180]
+            lines.append(f"- {source} {span} [{evidence_type}]: {summary}")
+    return "\n".join(line for line in lines if line.strip())
+
+
+def _llm_plan(client: ChatClient | None, message: str, *, conversation_context: dict[str, Any] | None = None) -> dict[str, Any]:
     if client is None:
         return _heuristic_plan(message)
     try:
@@ -349,10 +376,21 @@ def _llm_plan(client: ChatClient | None, message: str) -> dict[str, Any]:
                         "Use conversation for greetings, capability questions, casual chat, and non-knowledge-base discussion. "
                         "Use send_file when the user asks to send, export, download, or return a file. "
                         "Use search only for explicit evidence-search commands like '只搜索', '只列出证据', or '检索一下'. "
-                        "If the user asks a question, asks to summarize/analyze/explain, or mentions uploaded files, use answer."
+                        "If the user asks a question, asks to summarize/analyze/explain, or mentions uploaded files, use answer. "
+                        "The current message is the final instruction. Context is only reference for follow-ups, pronouns, and omitted subjects; "
+                        "never let context override or replace the current message."
                     ),
                 },
-                {"role": "user", "content": message},
+                {
+                    "role": "user",
+                    "content": json.dumps(
+                        {
+                            "current_message": message,
+                            "context": _planning_context(conversation_context),
+                        },
+                        ensure_ascii=False,
+                    ),
+                },
             ],
             max_tokens=600,
             temperature=0,
@@ -363,6 +401,33 @@ def _llm_plan(client: ChatClient | None, message: str) -> dict[str, Any]:
     if parsed.get("action") not in {"conversation", "answer", "search", "send_file", "save_memory", "save_file", "save_secret", "save_knowledge"}:
         return _heuristic_plan(message)
     return parsed
+
+
+def _planning_context(context: dict[str, Any] | None) -> dict[str, Any]:
+    if not context:
+        return {}
+    return {
+        "last_user": str(context.get("last_user") or "")[:500],
+        "last_answer": str(context.get("last_answer") or "")[:700],
+        "messages": [
+            {
+                "role": str(item.get("role") or "")[:20],
+                "content": str(item.get("content") or "")[:700],
+            }
+            for item in (context.get("messages") or [])[-8:]
+            if isinstance(item, dict)
+        ],
+        "citations": [
+            {
+                "source_path": str(item.get("source_path") or "")[:300],
+                "span": str(item.get("span") or "")[:120],
+                "evidence_type": str(item.get("evidence_type") or "")[:80],
+                "summary": str(item.get("summary") or "")[:180],
+            }
+            for item in (context.get("citations") or [])[:6]
+            if isinstance(item, dict)
+        ],
+    }
 
 
 def _heuristic_plan(message: str) -> dict[str, Any]:
@@ -976,6 +1041,8 @@ def _answer_with_tool_loop(
                 },
             }
         )
+    if context_prompt:
+        question = _contextualized_retrieval_question(display_question, conversation_context)
     analysis = _analyze_question(question, client=client)
     if conversation_context and analysis.get("intent") == "list" and not (
         _asks_file_inventory(display_question) or _asks_symbol_inventory(display_question)
@@ -1024,6 +1091,7 @@ def _answer_with_tool_loop(
         merged[hit.chunk_id] = hit
     for query in queries:
         hits = retrieve(root, query, limit=max(3, min(limit, 12)))
+        hits = _score_collected_hits("retrieve", question, analysis, hits, query=query)
         tool_calls.append(
             {
                 "round": len(tool_calls) + 1,
@@ -1045,6 +1113,7 @@ def _answer_with_tool_loop(
         queries,
         limit=max(limit, 20),
     )
+    source_grep_hits = _score_collected_hits("source_grep", question, analysis, source_grep_hits)
     for hit in source_grep_hits:
         current = merged.get(hit.chunk_id)
         if current is None or hit.score > current.score:
@@ -1060,6 +1129,7 @@ def _answer_with_tool_loop(
         )
 
     mentioned_hits = _read_mentioned_files(root, question, source_root=source_root, limit=max(limit, 20))
+    mentioned_hits = _score_collected_hits("read_mentioned_files", question, analysis, mentioned_hits)
     for hit in mentioned_hits:
         current = merged.get(hit.chunk_id)
         if current is None or hit.score > current.score:
@@ -1074,6 +1144,7 @@ def _answer_with_tool_loop(
     )
 
     candidate_hits, candidate_files = _list_candidate_files(root, question, list(merged.values()), analysis, limit=max(limit, 20))
+    candidate_hits = _score_collected_hits("list_candidate_files", question, analysis, candidate_hits)
     for hit in candidate_hits:
         current = merged.get(hit.chunk_id)
         if current is None or hit.score > current.score:
@@ -1092,6 +1163,7 @@ def _answer_with_tool_loop(
     )
 
     inspect_hits, inspections = _inspect_candidate_files(root, question, candidate_files, analysis, limit=max(limit, 12))
+    inspect_hits = _score_collected_hits("inspect_candidate_files", question, analysis, inspect_hits)
     for hit in inspect_hits:
         current = merged.get(hit.chunk_id)
         if current is None or hit.score > current.score:
@@ -1108,6 +1180,7 @@ def _answer_with_tool_loop(
     adjacent_seed_count = len(merged)
     adjacent_terms = _dedupe_queries([str(analysis.get("subject") or ""), *_keyword_terms(question)], limit=12)
     adjacent_hits = _read_adjacent_chunks(root, list(merged.values()), limit=max(limit, 20), terms=adjacent_terms)
+    adjacent_hits = _score_collected_hits("read_adjacent_chunks", question, analysis, adjacent_hits)
     for hit in adjacent_hits:
         current = merged.get(hit.chunk_id)
         if current is None or hit.score > current.score:
@@ -1124,6 +1197,7 @@ def _answer_with_tool_loop(
     aggregation: dict[str, Any] | None = None
     if _asks_line_range(display_question):
         aggregate_hits, aggregation = _aggregate_line_range(root, display_question, source_root=source_root, limit=max(limit, 20))
+        aggregate_hits = _score_collected_hits("aggregate_evidence", question, analysis, aggregate_hits)
         for hit in aggregate_hits:
             current = merged.get(hit.chunk_id)
             if current is None or hit.score > current.score:
@@ -1138,6 +1212,7 @@ def _answer_with_tool_loop(
         )
     elif analysis.get("intent") == "count":
         aggregate_hits, aggregation = _aggregate_count(root, question, list(merged.values()), analysis, limit=max(limit, 50))
+        aggregate_hits = _score_collected_hits("aggregate_evidence", question, analysis, aggregate_hits)
         for hit in aggregate_hits:
             current = merged.get(hit.chunk_id)
             if current is None or hit.score >= current.score:
@@ -1156,6 +1231,7 @@ def _answer_with_tool_loop(
         )
     elif analysis.get("intent") == "list" and _asks_file_inventory(question):
         aggregate_hits, aggregation = _aggregate_file_inventory(root, question, limit=max(limit, 50))
+        aggregate_hits = _score_collected_hits("aggregate_evidence", question, analysis, aggregate_hits)
         for hit in aggregate_hits:
             current = merged.get(hit.chunk_id)
             if current is None or hit.score > current.score:
@@ -1174,6 +1250,7 @@ def _answer_with_tool_loop(
         )
     elif analysis.get("intent") == "list" and _asks_symbol_inventory(question):
         aggregate_hits, aggregation = _aggregate_symbol_inventory(root, question, limit=max(limit, 50))
+        aggregate_hits = _score_collected_hits("aggregate_evidence", question, analysis, aggregate_hits)
         for hit in aggregate_hits:
             current = merged.get(hit.chunk_id)
             if current is None or hit.score > current.score:
@@ -1192,6 +1269,7 @@ def _answer_with_tool_loop(
         )
 
     candidate_source_paths = _candidate_source_paths(candidate_files)
+    high_value_candidate_sources = _high_value_candidate_sources(candidate_files)
     hits, ranking = _rank_evidence(
         question,
         list(merged.values()),
@@ -1213,6 +1291,7 @@ def _answer_with_tool_loop(
         analysis,
         requested_limit=limit,
         available_sources=candidate_source_paths or sorted({hit.source_path for hit in merged.values()}),
+        high_value_sources=high_value_candidate_sources,
     )
     tool_calls.append(
         {
@@ -1222,16 +1301,44 @@ def _answer_with_tool_loop(
             "result": coverage,
         }
     )
-    if coverage.get("should_continue"):
+    supplement_round = 0
+    seen_supplement_requests: set[tuple[str, tuple[str, ...]]] = set()
+    while coverage.get("should_continue") and supplement_round < 3:
+        supplement_round += 1
+        missing_sources = _string_list(coverage.get("missing_sources"))
+        supplement_key = (str(coverage.get("reason") or ""), tuple(sorted(missing_sources)))
+        if supplement_key in seen_supplement_requests:
+            coverage = {
+                **coverage,
+                "should_continue": False,
+                "stopped_reason": "supplement_request_repeated",
+                "supplement_rounds": supplement_round - 1,
+            }
+            tool_calls.append(
+                {
+                    "round": len(tool_calls) + 1,
+                    "name": "coverage_check",
+                    "args": {
+                        "intent": analysis.get("intent"),
+                        "requested_limit": limit,
+                        "stage": "supplement_stopped",
+                        "round": supplement_round,
+                    },
+                    "result": coverage,
+                }
+            )
+            break
+        seen_supplement_requests.add(supplement_key)
         supplement_hits, supplement_result = _supplement_missing_source_evidence(
             root,
             question,
             candidate_files,
             hits,
             analysis,
-            missing_sources=_string_list(coverage.get("missing_sources")),
+            missing_sources=missing_sources,
             limit=int(coverage.get("supplement_limit") or max(limit, 8)),
         )
+        supplement_result["round"] = supplement_round
         for hit in supplement_hits:
             current = merged.get(hit.chunk_id)
             if current is None or hit.score > current.score:
@@ -1240,10 +1347,35 @@ def _answer_with_tool_loop(
             {
                 "round": len(tool_calls) + 1,
                 "name": "supplement_evidence",
-                "args": {"reason": coverage.get("reason"), "limit": int(coverage.get("supplement_limit") or max(limit, 8))},
+                "args": {
+                    "reason": coverage.get("reason"),
+                    "round": supplement_round,
+                    "limit": int(coverage.get("supplement_limit") or max(limit, 8)),
+                },
                 "result": supplement_result,
             }
         )
+        if not supplement_hits:
+            coverage = {
+                **coverage,
+                "should_continue": False,
+                "stopped_reason": "supplement_found_no_new_evidence",
+                "supplement_rounds": supplement_round,
+            }
+            tool_calls.append(
+                {
+                    "round": len(tool_calls) + 1,
+                    "name": "coverage_check",
+                    "args": {
+                        "intent": analysis.get("intent"),
+                        "requested_limit": limit,
+                        "stage": "supplement_stopped",
+                        "round": supplement_round,
+                    },
+                    "result": coverage,
+                }
+            )
+            break
         hits, ranking = _rank_evidence(
             question,
             list(merged.values()),
@@ -1255,7 +1387,7 @@ def _answer_with_tool_loop(
             {
                 "round": len(tool_calls) + 1,
                 "name": "rank_evidence",
-                "args": {"intent": analysis.get("intent"), "limit": limit, "stage": "after_supplement"},
+                "args": {"intent": analysis.get("intent"), "limit": limit, "stage": "after_supplement", "round": supplement_round},
                 "result": ranking,
             }
         )
@@ -1265,12 +1397,13 @@ def _answer_with_tool_loop(
             analysis,
             requested_limit=limit,
             available_sources=candidate_source_paths or sorted({hit.source_path for hit in merged.values()}),
+            high_value_sources=high_value_candidate_sources,
         )
         tool_calls.append(
             {
                 "round": len(tool_calls) + 1,
                 "name": "coverage_check",
-                "args": {"intent": analysis.get("intent"), "requested_limit": limit, "stage": "after_supplement"},
+                "args": {"intent": analysis.get("intent"), "requested_limit": limit, "stage": "after_supplement", "round": supplement_round},
                 "result": coverage,
             }
         )
@@ -1489,8 +1622,14 @@ def _analyze_question(question: str, *, client: ChatClient | None) -> dict[str, 
                             "coverage_mode 要根据问题语义决定："
                             "direct 表示单点事实或闲聊式问答；cross_file 表示需要覆盖多个候选文件/多份资料后才能回答；"
                             "comparison 表示需要对比冲突或差异；inventory 表示需要目录/符号/数量清单。"
-                            "stop_when 写清楚什么证据条件才算够，不要用固定证据条数当停止条件。"
-                            "subject 是要查找或计数的对象，不要写答案。"
+                            "evidence_goal 要写成可验证的证据目标，例如“找到明确包含标准色值/#HEX 的品牌规范证据”，"
+                            "而不是笼统写“找到相关资料”。"
+                            "stop_when 写清楚什么证据条件才算够，不要用固定证据条数当停止条件；"
+                            "直接事实题也必须要求证据覆盖问题中的关键属性/值/对象。"
+                            "如果问题问颜色、色值、尺寸、版本、参数、价格、日期、配置值、token 等具体属性，"
+                            "stop_when 必须要求读到具体值及其出处；只有标题、文件名、粗略摘要或弱关键词匹配不算够。"
+                            "如果用户提示 PDF/手册/规范/标准/表格/图片/视频中可能有答案，"
+                            "把候选文件细读作为 stop_when 的一部分。subject 是要查找或计数的对象，不要写答案。"
                         ),
                     },
                     {"role": "user", "content": question},
@@ -1558,6 +1697,10 @@ def _plan_queries(question: str, *, client: ChatClient | None, analysis: dict[st
                             "为文件知识库问答生成 3-6 个检索 query。只返回严格 JSON："
                             "{\"queries\":[\"...\"]}。第一个 query 应保持用户原问题。"
                             "后续 query 要覆盖：主题短语、可能的文件名/路径、同义词、属性 tags、标题词、时间或数量单位。"
+                            "如果问题是具体属性/数值/标准/规范查询，query 必须同时包含对象词和属性词，"
+                            "并扩展可能的值形态，例如 color/colour/#hex/RGB/token/spec/standard/brand/VI/manual。"
+                            "如果用户暗示答案在 PDF、手册、规范、表格、图片或视频里，至少生成一个包含该文件类型或资料类型的 query。"
+                            "不要只生成宽泛主题词；宽泛词只能辅助召回，不能替代精准属性词。"
                             "如果是 count/list 问题，至少给一个能召回候选文件清单的宽查询。"
                         ),
                     },
@@ -2612,6 +2755,7 @@ def _inspect_candidate_files(
             continue
         tags = _string_list(attrs.get("tags"))[:30]
         chunks = [item for item in attrs.get("chunks") or [] if isinstance(item, dict)]
+        relevant_chunks = _relevant_file_chunks(chunks, terms, limit=4)
         symbols = _symbol_preview(attrs.get("symbol_details") or [], limit=16)
         config_keys = _string_list(attrs.get("config_keys"))[:16]
         imports = _string_list(attrs.get("imports"))[:12]
@@ -2622,7 +2766,7 @@ def _inspect_candidate_files(
                 "evidence_type": str(chunk.get("evidence_type") or ""),
                 "summary": str(chunk.get("summary") or "")[:180],
             }
-            for chunk in chunks[:8]
+            for chunk in (relevant_chunks or chunks[:8])
         ]
         inspection = {
             "source_path": str(manifest.get("source_path") or source_path),
@@ -2637,6 +2781,7 @@ def _inspect_candidate_files(
             "imports": imports[:8],
             "segment_count": len(segments) if isinstance(segments, list) else 0,
             "chunks": chunk_preview[:5],
+            "relevant_text": "\n\n".join(str(chunk.get("text") or "")[:1200] for chunk in relevant_chunks),
         }
         text = _render_inspection_evidence(inspection)
         relevance = _fuzzy_relevance(terms, text)
@@ -2657,7 +2802,40 @@ def _inspect_candidate_files(
             )
         )
         inspections.append(inspection)
+        for index, chunk in enumerate(relevant_chunks):
+            chunk_text = str(chunk.get("text") or "")
+            if not chunk_text.strip():
+                continue
+            chunk_span = str(chunk.get("span") or f"chunk:{index + 1}")
+            chunk_relevance = _fuzzy_relevance(terms, " ".join([source_path, str(chunk.get("summary") or ""), chunk_text]))
+            hits.append(
+                SearchHit(
+                    chunk_id=f"inspect_chunk:{stable_hash(source_path + ':' + chunk_span + ':' + str(index))}",
+                    source_path=source_path,
+                    normalized_path=str(inspection["normalized_path"]),
+                    span=chunk_span,
+                    text=chunk_text,
+                    summary=str(chunk.get("summary") or f"Relevant chunk from {source_path}")[:220],
+                    tags=_dedupe_queries([*tags, "inspect", "candidate_chunk"], limit=20),
+                    evidence_type=str(chunk.get("evidence_type") or candidate.get("evidence_type") or "generic"),
+                    score=120 + chunk_relevance + (120 if path_mentioned else 0),
+                    reason="inspect_candidate_files",
+                )
+            )
     return hits, inspections
+
+
+def _relevant_file_chunks(chunks: list[dict[str, Any]], terms: list[str], *, limit: int) -> list[dict[str, Any]]:
+    scored: list[tuple[float, int, dict[str, Any]]] = []
+    for index, chunk in enumerate(chunks):
+        text = str(chunk.get("text") or "")
+        summary = str(chunk.get("summary") or "")
+        haystack = " ".join([summary, text])
+        relevance = _fuzzy_relevance(terms, haystack)
+        if relevance <= 0:
+            continue
+        scored.append((relevance, index, chunk))
+    return [chunk for _score, _index, chunk in sorted(scored, key=lambda item: (-item[0], item[1]))[:limit]]
 
 
 def _asks_structured_inspect(question: str) -> bool:
@@ -2739,6 +2917,9 @@ def _render_inspection_evidence(inspection: dict[str, Any]) -> str:
             if not isinstance(chunk, dict):
                 continue
             lines.append(f"- {chunk.get('span')} [{chunk.get('evidence_type')}]: {chunk.get('summary')}")
+    if inspection.get("relevant_text"):
+        lines.append("Relevant text:")
+        lines.append(str(inspection.get("relevant_text"))[:2400])
     return "\n".join(line for line in lines if str(line).strip())
 
 
@@ -2781,6 +2962,19 @@ def _rank_evidence(
             continue
         haystack = " ".join([hit.source_path, hit.normalized_path, hit.summary, hit.text, " ".join(hit.tags)])
         relevance = _fuzzy_relevance(terms, haystack)
+        covers_focus = _hit_covers_focus_terms(question, analysis, hit)
+        focus_bonus = 0
+        if analysis.get("intent") not in {"count", "list"} and not needs_cross_file_coverage:
+            if covers_focus:
+                focus_bonus = 35
+            elif terms:
+                focus_bonus = -70
+        concrete_bonus = 0
+        if _asks_concrete_value_question(question):
+            if _hit_has_concrete_value(hit):
+                concrete_bonus = 45
+            elif not covers_focus:
+                concrete_bonus = -90
         evidence_bonus = priority.get(hit.evidence_type, 0)
         code_bonus = 0
         if wants_code:
@@ -2801,7 +2995,7 @@ def _rank_evidence(
         basename = Path(hit.source_path).name.casefold()
         path_mentioned = (source_folded and source_folded in normalized_question) or (basename and basename in normalized_question)
         mentioned_bonus = 120 if path_mentioned else 80 if "mentioned_file" in hit.reason or "mentioned_source_file" in hit.reason else 0
-        inventory_bonus = 100 if analysis.get("intent") == "list" and hit.reason == "file_inventory" else 0
+        inventory_bonus = 260 if analysis.get("intent") == "list" and hit.reason == "file_inventory" else 0
         if analysis.get("intent") == "list" and hit.reason == "symbol_inventory":
             inventory_bonus = max(inventory_bonus, 110)
         if analysis.get("intent") == "count" and "aggregate" in hit.reason:
@@ -2814,10 +3008,15 @@ def _rank_evidence(
             inventory_bonus = max(inventory_bonus, 140)
         if needs_cross_file_coverage and hit.reason in {"candidate_file", "inspect_candidate_files"}:
             inventory_bonus = max(inventory_bonus, 120 if hit.reason == "inspect_candidate_files" else 90)
+        if "inspect_candidate_files" in hit.reason:
+            inventory_bonus = max(inventory_bonus, 80)
         if analysis.get("intent") == "count" and "inspect_candidate_files" in hit.reason:
             inventory_bonus -= 120
         source_grep_bonus = 120 if "source_grep" in hit.reason and "source_newer_than_index" in hit.tags else 0
+        if "source_grep" in hit.reason and not _hit_covers_focus_terms(question, analysis, hit):
+            source_grep_bonus -= 90
         source_mentioned_bonus = 140 if "mentioned_source_file" in hit.reason and "source_newer_than_index" in hit.tags else 0
+        collector_quality = float(getattr(hit, "collector_score", 0.0) or 0.0)
         ranked.append(
             SearchHit(
                 chunk_id=hit.chunk_id,
@@ -2833,12 +3032,21 @@ def _rank_evidence(
                 + code_bonus
                 + reference_bonus
                 + relevance
+                + focus_bonus
+                + concrete_bonus
                 + path_bonus
                 + mentioned_bonus
                 + inventory_bonus
                 + source_grep_bonus
-                + source_mentioned_bonus,
+                + source_mentioned_bonus
+                + collector_quality,
+                # collector_quality is a self-grade from the evidence gatherer.
+                # It rewards deep, focused evidence and demotes rough weak matches.
+                # Keep the original score components visible in the reason chain.
                 reason=f"{hit.reason}+rank_evidence",
+                collector=hit.collector,
+                collector_score=hit.collector_score,
+                collector_notes=hit.collector_notes,
             )
         )
     ranked_all = sorted(ranked, key=lambda item: item.score, reverse=True)
@@ -2876,6 +3084,9 @@ def _rank_evidence(
                 "evidence_type": hit.evidence_type,
                 "score": hit.score,
                 "reason": hit.reason,
+                "collector": hit.collector,
+                "collector_score": hit.collector_score,
+                "collector_notes": hit.collector_notes,
             }
             for hit in ranked[: min(selected_limit, 20)]
         ],
@@ -2919,6 +3130,26 @@ def _candidate_source_paths(candidate_files: list[dict[str, Any]]) -> list[str]:
         [str(item.get("source_path") or "") for item in candidate_files if isinstance(item, dict)],
         limit=80,
     )
+
+
+def _high_value_candidate_sources(candidate_files: list[dict[str, Any]]) -> list[str]:
+    sources: list[str] = []
+    for item in candidate_files:
+        if not isinstance(item, dict):
+            continue
+        source_path = str(item.get("source_path") or "")
+        if not source_path:
+            continue
+        folded = source_path.replace("\\", "/").casefold()
+        tags = {tag.casefold() for tag in _string_list(item.get("tags"))}
+        evidence_type = str(item.get("evidence_type") or "").casefold()
+        if (
+            evidence_type in {"doc", "data", "config", "media"}
+            or folded.endswith((".pdf", ".docx", ".xlsx", ".pptx", ".md", ".txt"))
+            or tags.intersection({"pdf", "docx", "xlsx", "manual", "spec", "metadata"})
+        ):
+            sources.append(source_path)
+    return _dedupe_queries(sources, limit=40)
 
 
 def _needs_cross_file_coverage(question: str, analysis: dict[str, Any]) -> bool:
@@ -2994,7 +3225,7 @@ def _cap_low_value_duplicates(hits: list[SearchHit], *, limit: int) -> list[Sear
         is_strong = (
             hit.evidence_type in {"runtime_code", "test", "config", "memory"}
             or "mentioned_file" in hit.reason
-            or "source_grep" in hit.reason
+            or ("source_grep" in hit.reason and float(getattr(hit, "collector_score", 0.0) or 0.0) >= 70)
             or _span_start_line(hit.span) is not None
         )
         if count >= 4 and not is_strong:
@@ -3013,6 +3244,216 @@ def _cap_low_value_duplicates(hits: list[SearchHit], *, limit: int) -> list[Sear
     return selected
 
 
+def _focus_evidence_quality(question: str, analysis: dict[str, Any], hits: list[SearchHit]) -> dict[str, Any]:
+    focus_terms = _focus_terms(question, analysis)
+    if not focus_terms:
+        return {"sufficient": True, "reason": "no_focus_terms", "focus_terms": [], "covered_focus_terms": []}
+    covered: list[str] = []
+    for term in focus_terms:
+        if any(_term_in_hit(term, hit) for hit in hits):
+            covered.append(term)
+    required = min(len(focus_terms), 2 if len(focus_terms) >= 2 else 1)
+    sufficient = len(covered) >= required
+    return {
+        "sufficient": sufficient,
+        "reason": "focus_terms_covered" if sufficient else "missing_focus_terms",
+        "focus_terms": focus_terms,
+        "covered_focus_terms": covered,
+    }
+
+
+def _hit_covers_focus_terms(question: str, analysis: dict[str, Any], hit: SearchHit) -> bool:
+    focus_terms = _focus_terms(question, analysis)
+    if not focus_terms:
+        return True
+    covered = [term for term in focus_terms if _term_in_hit(term, hit)]
+    return len(covered) >= min(len(focus_terms), 2 if len(focus_terms) >= 2 else 1)
+
+
+def _focus_terms(question: str, analysis: dict[str, Any]) -> list[str]:
+    broad = {
+        "robo",
+        "robot",
+        "roboparty",
+        "party",
+        "pdf",
+        "文件",
+        "文档",
+        "里面",
+        "查找",
+        "搜索",
+        "找到",
+        "设计",
+    }
+    terms: list[str] = []
+    for term in _keyword_terms(question):
+        folded = term.casefold()
+        if folded in broad:
+            continue
+        if len(term) < 2:
+            continue
+        terms.append(term)
+    return _dedupe_queries(terms, limit=8)
+
+
+def _term_in_hit(term: str, hit: SearchHit) -> bool:
+    text = str(term).strip().casefold()
+    if not text:
+        return False
+    haystack = " ".join([hit.source_path, hit.normalized_path, hit.summary, hit.text, " ".join(hit.tags)]).casefold()
+    if text in haystack:
+        return True
+    if re.fullmatch(r"[\u4e00-\u9fff]{2,}", text):
+        chars = [char for char in text if char not in set("的一是有在我你他她它们个几多少总共请问帮把这那和或与及为")]
+        if len(chars) >= 2 and sum(1 for char in chars if char in haystack) >= min(2, len(chars)):
+            return True
+    return False
+
+
+def _score_collected_hits(
+    collector: str,
+    question: str,
+    analysis: dict[str, Any],
+    hits: list[SearchHit],
+    *,
+    query: str | None = None,
+) -> list[SearchHit]:
+    return [_with_collector_score(hit, collector, _collector_score_hit(collector, question, analysis, hit, query=query)) for hit in hits]
+
+
+def _collector_score_hit(
+    collector: str,
+    question: str,
+    analysis: dict[str, Any],
+    hit: SearchHit,
+    *,
+    query: str | None = None,
+) -> tuple[float, str]:
+    focus_terms = _focus_terms(question, analysis)
+    covered_focus = [term for term in focus_terms if _term_in_hit(term, hit)]
+    score = 35.0
+    notes: list[str] = []
+    if focus_terms:
+        focus_ratio = len(covered_focus) / max(len(focus_terms), 1)
+        score += min(30.0, 30.0 * focus_ratio)
+        notes.append(f"focus {len(covered_focus)}/{len(focus_terms)}")
+    else:
+        notes.append("no focus gate")
+    if query:
+        query_terms = _keyword_terms(query)
+        covered_query = sum(1 for term in query_terms[:8] if _term_in_hit(term, hit))
+        if query_terms:
+            score += min(12.0, 12.0 * covered_query / max(min(len(query_terms), 8), 1))
+            notes.append(f"query {covered_query}/{min(len(query_terms), 8)}")
+    if _asks_concrete_value_question(question):
+        if _hit_has_concrete_value(hit):
+            score += 24.0
+            notes.append("contains concrete value")
+        else:
+            score -= 18.0
+            notes.append("missing concrete value")
+    if hit.evidence_type in {"runtime_code", "test", "config", "memory"}:
+        score += 10.0
+        notes.append("authoritative type")
+    elif hit.evidence_type in {"doc", "data", "media"}:
+        score += 6.0
+    if collector in {"inspect_candidate_files", "read_mentioned_files", "aggregate_evidence"}:
+        score += 12.0
+        notes.append("deep read")
+    if collector == "aggregate_evidence" and analysis.get("intent") in {"count", "list", "summary"}:
+        score += 22.0
+        notes.append("aggregate gate")
+    if collector == "source_grep":
+        if covered_focus:
+            score += 4.0
+        else:
+            score -= 24.0
+            notes.append("rough grep without focus")
+    if collector == "list_candidate_files" and len(hit.text.strip()) < 80:
+        score -= 12.0
+        notes.append("candidate only")
+    if "source_newer_than_index" in hit.tags:
+        score += 10.0
+        notes.append("live newer source")
+    return max(0.0, min(100.0, score)), "; ".join(notes[:6])
+
+
+def _with_collector_score(hit: SearchHit, collector: str, scored: tuple[float, str]) -> SearchHit:
+    score, notes = scored
+    return SearchHit(
+        chunk_id=hit.chunk_id,
+        source_path=hit.source_path,
+        normalized_path=hit.normalized_path,
+        span=hit.span,
+        text=hit.text,
+        summary=hit.summary,
+        tags=hit.tags,
+        evidence_type=hit.evidence_type,
+        score=hit.score,
+        reason=hit.reason,
+        collector=collector,
+        collector_score=score,
+        collector_notes=notes,
+    )
+
+
+def _asks_concrete_value_question(question: str) -> bool:
+    lowered = question.casefold()
+    markers = (
+        "value",
+        "color",
+        "colour",
+        "hex",
+        "rgb",
+        "token",
+        "version",
+        "date",
+        "price",
+        "parameter",
+        "config",
+        "standard",
+        "spec",
+        "色值",
+        "颜色",
+        "标准色",
+        "版本",
+        "日期",
+        "价格",
+        "参数",
+        "配置",
+        "规格",
+        "规范",
+    )
+    return any(marker in lowered or marker in question for marker in markers)
+
+
+def _hit_has_concrete_value(hit: SearchHit) -> bool:
+    metadata_prefixes = (
+        "File type:",
+        "Status:",
+        "Tags:",
+        "Chunk count:",
+        "Symbols:",
+        "Imports:",
+        "Config keys:",
+        "Segments:",
+        "Chunks:",
+    )
+    raw_text = " ".join([hit.summary, hit.text])
+    text = "\n".join(
+        line
+        for line in raw_text.splitlines()
+        if not line.strip().startswith(metadata_prefixes)
+    )
+    return bool(
+        re.search(r"#[0-9A-Fa-f]{3,8}\b", text)
+        or re.search(r"\brgba?\s*\(", text, flags=re.IGNORECASE)
+        or re.search(r"\b[A-Za-z_][\w.-]*\s*[:=]\s*['\"]?(?:#[0-9A-Fa-f]{3,8}|v?\d[\w.-]*|true|false|[A-Z][A-Z0-9_]{2,})\b", text)
+        or re.search(r"\b\d+(?:\.\d+)?\s*(?:px|rem|em|kg|g|mm|cm|m|hz|khz|mhz|v|w|nm|n·m|nm|%|元|美元|rmb|usd)\b", text, flags=re.IGNORECASE)
+        or re.search(r"\bv?\d+\.\d+(?:\.\d+)?\b", text, flags=re.IGNORECASE)
+    )
+
+
 def _coverage_check(
     question: str,
     hits: list[SearchHit],
@@ -3020,12 +3461,16 @@ def _coverage_check(
     *,
     requested_limit: int,
     available_sources: list[str],
+    high_value_sources: list[str] | None = None,
 ) -> dict[str, Any]:
     selected_sources = _dedupe_queries([hit.source_path for hit in hits if hit.source_path], limit=80)
     available_sources = _dedupe_queries(available_sources, limit=80)
+    high_value_sources = _dedupe_queries(high_value_sources or [], limit=80)
     needs_cross_file = _needs_cross_file_coverage(question, analysis)
     evidence_goal = str(analysis.get("evidence_goal") or "").strip()
     stop_when = str(analysis.get("stop_when") or "").strip()
+    concrete_required = _asks_concrete_value_question(question)
+    concrete_sources = _dedupe_queries([hit.source_path for hit in hits if _hit_has_concrete_value(hit)], limit=80)
     if not hits:
         return {
             "sufficient": False,
@@ -3038,7 +3483,54 @@ def _coverage_check(
             "selected_source_count": 0,
             "selected_sources": [],
             "missing_sources": available_sources[:20],
+            "concrete_value_required": concrete_required,
+            "concrete_value_sources": concrete_sources[:30],
             "stop_policy": "没有候选证据可补读，回答阶段必须说明证据不足。",
+        }
+    focus_quality = _focus_evidence_quality(question, analysis, hits)
+    missing_high_value_sources = [
+        source for source in high_value_sources if source not in set(selected_sources)
+    ]
+    missing_concrete_sources = [
+        source for source in high_value_sources if source not in set(concrete_sources)
+    ]
+    if concrete_required and not concrete_sources:
+        return {
+            "sufficient": False,
+            "should_continue": bool(missing_concrete_sources),
+            "reason": "missing_concrete_value",
+            "evidence_goal": evidence_goal,
+            "stop_when": stop_when,
+            "needs_cross_file_coverage": needs_cross_file,
+            "available_source_count": len(available_sources),
+            "selected_source_count": len(selected_sources),
+            "selected_sources": selected_sources[:30],
+            "missing_sources": missing_concrete_sources[:30],
+            "supplement_limit": min(24, max(requested_limit, len(missing_concrete_sources) * 2, 8)),
+            "focus_terms": focus_quality["focus_terms"],
+            "covered_focus_terms": focus_quality["covered_focus_terms"],
+            "concrete_value_required": True,
+            "concrete_value_sources": [],
+            "stop_policy": "Concrete-value questions require evidence containing an actual value, not only matching filenames, headings, or rough summaries.",
+        }
+    if not focus_quality["sufficient"] and missing_high_value_sources:
+        return {
+            "sufficient": False,
+            "should_continue": True,
+            "reason": focus_quality["reason"],
+            "evidence_goal": evidence_goal,
+            "stop_when": stop_when,
+            "needs_cross_file_coverage": needs_cross_file,
+            "available_source_count": len(available_sources),
+            "selected_source_count": len(selected_sources),
+            "selected_sources": selected_sources[:30],
+            "missing_sources": missing_high_value_sources[:30],
+            "supplement_limit": min(24, max(requested_limit, len(missing_high_value_sources) * 2, 8)),
+            "focus_terms": focus_quality["focus_terms"],
+            "covered_focus_terms": focus_quality["covered_focus_terms"],
+            "concrete_value_required": concrete_required,
+            "concrete_value_sources": concrete_sources[:30],
+            "stop_policy": "直接问答也必须覆盖问题焦点；已有证据只含弱关键词时继续补读候选文件。",
         }
     if needs_cross_file:
         desired_sources = _desired_coverage_source_count(available_sources)
@@ -3057,6 +3549,8 @@ def _coverage_check(
             "selected_sources": selected_sources[:30],
             "missing_sources": missing_sources[:30],
             "supplement_limit": min(24, max(requested_limit, len(missing_sources) * 2, 8)),
+            "concrete_value_required": concrete_required,
+            "concrete_value_sources": concrete_sources[:30],
             "stop_policy": "综合/多文件问题必须优先覆盖候选 source，而不是凑满固定证据数。",
         }
     if _asks_comparison_question(question):
@@ -3073,6 +3567,8 @@ def _coverage_check(
             "selected_sources": selected_sources[:30],
             "missing_sources": [source for source in available_sources if source not in set(selected_sources)][:30],
             "supplement_limit": max(requested_limit, 8),
+            "concrete_value_required": concrete_required,
+            "concrete_value_sources": concrete_sources[:30],
         }
     return {
         "sufficient": True,
@@ -3085,6 +3581,10 @@ def _coverage_check(
         "selected_source_count": len(selected_sources),
         "selected_sources": selected_sources[:30],
         "missing_sources": [],
+        "focus_terms": focus_quality["focus_terms"],
+        "covered_focus_terms": focus_quality["covered_focus_terms"],
+        "concrete_value_required": concrete_required,
+        "concrete_value_sources": concrete_sources[:30],
         "stop_policy": "简单问题只需要足够直接的证据，不按固定数量凑证据。",
     }
 
@@ -3108,14 +3608,12 @@ def _supplement_missing_source_evidence(
 ) -> tuple[list[SearchHit], dict[str, Any]]:
     if not missing_sources:
         return [], {"count": 0, "policy": "skipped: no missing sources"}
-    selected_sources = {hit.source_path for hit in selected_hits}
     missing_set = set(missing_sources)
     candidates = [
         item
         for item in candidate_files
         if isinstance(item, dict)
         and str(item.get("source_path") or "") in missing_set
-        and str(item.get("source_path") or "") not in selected_sources
     ]
     inspect_hits, inspections = _inspect_candidate_files(root, question, candidates, analysis, limit=limit)
     return inspect_hits, {
@@ -3307,6 +3805,13 @@ def _source_grep_evidence(
     if not terms:
         return [], {"count": 0, "terms": [], "policy": "skipped: no searchable terms"}
     path_filters = _source_grep_path_filters(question)
+    if not _should_scan_source_grep(normalized_root, source_root, question, analysis, path_filters):
+        return [], {
+            "count": 0,
+            "terms": terms,
+            "path_filters": path_filters,
+            "policy": "skipped: source is synced and question does not require live source scan",
+        }
     hits: list[SearchHit] = []
     scanned_files = 0
     for path in sorted(source_root.rglob("*")):
@@ -3398,6 +3903,34 @@ def _source_grep_terms(question: str, analysis: dict[str, Any], queries: list[st
             continue
         clean_terms.append(clean)
     return _dedupe_queries(clean_terms, limit=16)
+
+
+def _should_scan_source_grep(
+    normalized_root: Path,
+    source_root: Path,
+    question: str,
+    analysis: dict[str, Any],
+    path_filters: list[str],
+) -> bool:
+    if path_filters:
+        return True
+    if _asks_code_snippet(question) or _asks_reference_location(question) or _asks_concrete_value_question(question):
+        return True
+    if str(analysis.get("coverage_mode") or "").casefold() in {"comparison"}:
+        return True
+    if _source_root_has_unindexed_or_newer_files(normalized_root, source_root):
+        return True
+    return False
+
+
+def _source_root_has_unindexed_or_newer_files(normalized_root: Path, source_root: Path) -> bool:
+    for path in sorted(source_root.rglob("*")):
+        if not _source_grep_file_allowed(source_root, path):
+            continue
+        relative_path = path.relative_to(source_root).as_posix()
+        if _source_newer_than_index(normalized_root, path, relative_path):
+            return True
+    return False
 
 
 def _source_grep_file_allowed(root: Path, path: Path) -> bool:
@@ -4086,6 +4619,10 @@ def _compose_llm_answer(
                     "如果 question 中包含上下文，必须遵循其中标注的当前最后一条用户指令；"
                     "历史上下文只能作为参考，不能覆盖或改写最后一条用户指令。"
                     "使用本地证据时必须引用 source_path 和 span；证据不足或冲突时明确说明。"
+                    "local_evidence 里的 collector、collector_score、collector_notes 是证据收集工具的自评。"
+                    "collector_score 低或 notes 表示 rough/weak/missing concrete value 的证据只能当线索，不能作为具体结论。"
+                    "回答颜色、色值、尺寸、版本、参数、日期、配置等具体值时，必须优先使用包含具体值且 collector_score 较高的证据；"
+                    "如果只有粗读、文件名、目录、摘要或弱关键词匹配，不要编造具体值，要明确说还需要细读对应文件。"
                     "web_evidence 只能用于补充外部背景、术语和最新公开信息，使用时必须引用 title 和 url，"
                     "并明确它不是本地知识库证据。不要把 web_evidence 推断成本地文件事实。"
                     "最终回答使用一个统一回复，不要拆成“简要回答/详细回答”两段。"
@@ -5040,6 +5577,9 @@ def _evidence_preview(hit: SearchHit, *, max_text: int = 700) -> dict[str, Any]:
         "summary": hit.summary,
         "text": hit.text[:max_text],
         "tags": hit.tags,
+        "collector": hit.collector,
+        "collector_score": hit.collector_score,
+        "collector_notes": hit.collector_notes,
     }
 
 

@@ -115,6 +115,8 @@ def test_web_capabilities_expose_contract_for_external_clients(tmp_path: Path) -
 
     assert unauthorized.status_code == 401
     assert capabilities["interfaces"]["chat"] == "/api/chat"
+    assert capabilities["interfaces"]["stateless_ask"] == "/api/chat"
+    assert capabilities["context_policy"]["stateless_chat"].startswith("POST /api/chat never auto-injects")
     assert capabilities["storage_model"]["source_policy"] == "read_only"
     assert "benchmark" in capabilities["storage_model"]["background_jobs"]
     assert {
@@ -1006,7 +1008,7 @@ def test_web_chat_followup_uses_history_context(tmp_path: Path) -> None:
     assert any(item["source_path"] == "driver.py" for item in followup["result"]["citations"])
 
 
-def test_web_chat_uses_server_context_automatically(tmp_path: Path) -> None:
+def test_web_chat_is_stateless_and_context_must_be_passed_explicitly(tmp_path: Path) -> None:
     source = tmp_path / "source"
     normalized = tmp_path / "normalized"
     source.mkdir()
@@ -1019,22 +1021,31 @@ def test_web_chat_uses_server_context_automatically(tmp_path: Path) -> None:
         headers=_auth(),
         json={"message": "Where is apply_limit defined?", "limit": 5},
     ).json()
-    assert first["context"]["count"] == 2
+    assert first["context"]["source"] == "context.sqlite"
+
+    stored_context = client.get("/api/context", headers=_auth()).json()
+    assert stored_context["count"] == 2
+    assert stored_context["source"] == "context.sqlite"
+    assert stored_context["policy"] == "stateless_chat_explicit_context"
+    assert any("apply_limit" in item["content"] for item in stored_context["items"])
 
     followup = client.post(
         "/api/chat",
         headers=_auth(),
         json={"message": "Where is it defined exactly?", "limit": 5},
     ).json()
+    assert not any(item["name"] == "conversation_context" for item in followup["tool_calls"])
 
-    assert followup["action"] == "answer"
-    assert any(item["name"] == "conversation_context" for item in followup["tool_calls"])
-    assert "apply_limit" in followup["message"]
-    assert any(item["source_path"] == "control.py" for item in followup["result"]["citations"])
+    contextual_followup = client.post(
+        "/api/chat",
+        headers=_auth(),
+        json={"message": "Where is it defined exactly?", "limit": 5, "history": stored_context["items"]},
+    ).json()
 
-    context = client.get("/api/context", headers=_auth()).json()
-    assert context["count"] <= 8
-    assert context["policy"] == "last_user_message_overrides_context"
+    assert contextual_followup["action"] == "answer"
+    assert any(item["name"] == "conversation_context" for item in contextual_followup["tool_calls"])
+    assert "apply_limit" in contextual_followup["message"]
+    assert any(item["source_path"] == "control.py" for item in contextual_followup["result"]["citations"])
 
 
 def test_web_chat_accepts_explicit_context_list(tmp_path: Path) -> None:
@@ -1051,8 +1062,6 @@ def test_web_chat_accepts_explicit_context_list(tmp_path: Path) -> None:
         json={
             "message": "Where is it defined exactly?",
             "limit": 5,
-            "use_server_context": False,
-            "remember_context": False,
             "context": [
                 {"role": "user", "content": "Where is send_torque defined?"},
                 {"role": "assistant", "content": "send_torque is in driver.py."},
@@ -1063,7 +1072,9 @@ def test_web_chat_accepts_explicit_context_list(tmp_path: Path) -> None:
     assert response["action"] == "answer"
     assert any(item["name"] == "conversation_context" for item in response["tool_calls"])
     assert any(item["source_path"] == "driver.py" for item in response["result"]["citations"])
-    assert client.get("/api/context", headers=_auth()).json()["count"] == 0
+    persisted = client.get("/api/context", headers=_auth()).json()
+    assert persisted["source"] == "context.sqlite"
+    assert persisted["count"] == 2
 
 
 def test_web_chat_can_save_retrieval_knowledge_and_reuse_it(tmp_path: Path) -> None:

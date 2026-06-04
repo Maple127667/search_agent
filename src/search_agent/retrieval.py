@@ -57,6 +57,9 @@ class SearchHit:
     evidence_type: str
     score: float
     reason: str
+    collector: str = ""
+    collector_score: float = 0.0
+    collector_notes: str = ""
 
     def citation(self) -> Citation:
         return Citation(
