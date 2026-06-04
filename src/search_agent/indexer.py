@@ -4,7 +4,7 @@ from pathlib import Path
 import json
 import sqlite3
 
-from .models import Attributes, Manifest
+from .models import Attributes, Manifest, stable_id
 
 
 INDEX_FILENAME = "index.sqlite"
@@ -18,13 +18,14 @@ def build_index(normalized_root: str | Path) -> Path:
     conn = sqlite3.connect(db_path)
     try:
         _create_schema(conn)
+        used_chunk_ids: set[str] = set()
         for manifest_path in sorted(root.rglob("*.manifest.json")):
             data = json.loads(manifest_path.read_text(encoding="utf-8"))
             manifest = Manifest.from_dict(data)
             attributes = _read_attributes(root, manifest)
             _insert_file(conn, manifest, manifest_path.relative_to(root).as_posix(), attributes)
             if attributes:
-                _insert_attributes(conn, manifest, attributes)
+                _insert_attributes(conn, manifest, attributes, used_chunk_ids=used_chunk_ids)
         conn.commit()
     finally:
         conn.close()
@@ -146,7 +147,7 @@ def _insert_file(conn: sqlite3.Connection, manifest: Manifest, manifest_path: st
         conn.execute("INSERT INTO tags (source_path, tag) VALUES (?, ?)", (manifest.source_path, tag))
 
 
-def _insert_attributes(conn: sqlite3.Connection, manifest: Manifest, attributes: Attributes) -> None:
+def _insert_attributes(conn: sqlite3.Connection, manifest: Manifest, attributes: Attributes, *, used_chunk_ids: set[str]) -> None:
     inserted: set[tuple[str, str]] = set()
     for item in attributes.symbol_details:
         symbol = str(item.get("name") or "")
@@ -171,6 +172,7 @@ def _insert_attributes(conn: sqlite3.Connection, manifest: Manifest, attributes:
     for tag in attributes.tags:
         conn.execute("INSERT INTO tags (source_path, tag) VALUES (?, ?)", (manifest.source_path, tag))
     for chunk in attributes.chunks:
+        chunk_id = _unique_chunk_id(chunk.chunk_id, chunk, used_chunk_ids)
         tags = " ".join(chunk.tags)
         conn.execute(
             """
@@ -179,7 +181,7 @@ def _insert_attributes(conn: sqlite3.Connection, manifest: Manifest, attributes:
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                chunk.chunk_id,
+                chunk_id,
                 chunk.source_path,
                 chunk.normalized_path,
                 chunk.span,
@@ -194,12 +196,25 @@ def _insert_attributes(conn: sqlite3.Connection, manifest: Manifest, attributes:
             INSERT INTO fts_chunks (chunk_id, source_path, normalized_path, text, summary, tags)
             VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (chunk.chunk_id, chunk.source_path, chunk.normalized_path, chunk.text, chunk.summary, tags),
+            (chunk_id, chunk.source_path, chunk.normalized_path, chunk.text, chunk.summary, tags),
         )
         conn.execute(
             """
             INSERT INTO citations (citation_id, source_path, normalized_path, span, label)
             VALUES (?, ?, ?, ?, ?)
             """,
-            (chunk.chunk_id, chunk.source_path, chunk.normalized_path, chunk.span, f"{chunk.source_path} {chunk.span}"),
+            (chunk_id, chunk.source_path, chunk.normalized_path, chunk.span, f"{chunk.source_path} {chunk.span}"),
         )
+
+
+def _unique_chunk_id(chunk_id: str, chunk: object, used_chunk_ids: set[str]) -> str:
+    if chunk_id not in used_chunk_ids:
+        used_chunk_ids.add(chunk_id)
+        return chunk_id
+    base = f"{chunk_id}:{getattr(chunk, 'source_path', '')}:{getattr(chunk, 'normalized_path', '')}:{getattr(chunk, 'span', '')}:{getattr(chunk, 'text', '')}"
+    for index in range(1, 10000):
+        candidate = stable_id(f"{base}:{index}", prefix="chk_")
+        if candidate not in used_chunk_ids:
+            used_chunk_ids.add(candidate)
+            return candidate
+    raise RuntimeError(f"Unable to allocate unique chunk id for {chunk_id}")

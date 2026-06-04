@@ -16,69 +16,63 @@
           <p>归一化检索工作台</p>
         </div>
       </div>
-      <nav class="nav">
-        <button data-tab="ask" class="active"><span>聊天</span></button>
-      </nav>
-      <div class="sidebar-footer">
-        <div class="side-card">
-          <span class="eyebrow">接口模式</span>
-          <strong>REST / OpenAPI</strong>
-          <p>主入口是统一聊天 API，文件上下文固定在可调宽右侧栏。</p>
+      <section class="session-panel" aria-label="多轮会话">
+        <div class="session-head">
+          <div>
+            <span class="eyebrow">会话</span>
+            <strong>多轮上下文</strong>
+          </div>
+          <button id="newSession" class="icon-button session-new" type="button" title="新建会话" aria-label="新建会话">+</button>
         </div>
-        <button id="openOverviewDrawer" class="settings-trigger" type="button">
-          <span>概览</span>
-          <strong>状态 / 同步 / 索引</strong>
-        </button>
-        <button id="openSettingsDrawer" class="settings-trigger" type="button">
-          <span>设置</span>
-          <strong>模型 / Token / OpenAPI</strong>
-        </button>
+        <div id="sessionList" class="session-list">
+          <button class="session-item active" type="button">
+            <span class="session-title">默认会话</span>
+            <small>等待连接</small>
+          </button>
+        </div>
+      </section>
+      <div class="sidebar-footer">
+        <div class="connection-bar">
+          <span id="connectionState" class="status-pill warn">未连接</span>
+          <button id="openOverviewDrawer" class="icon-button footer-icon" type="button" title="概览" aria-label="打开概览">◎</button>
+          <button id="openSettingsDrawer" class="icon-button footer-icon" type="button" title="设置" aria-label="打开设置">⚙</button>
+        </div>
       </div>
     </aside>
 
     <div class="workspace">
       <header class="topbar">
         <div>
-          <span class="eyebrow" id="pageEyebrow">聊天</span>
-          <h2 id="pageTitle">统一聊天入口</h2>
-        </div>
-        <div class="token-box">
-          <span id="connectionState" class="status-pill warn">未连接</span>
-          <input id="apiTokenTop" type="password" placeholder="API Token" autocomplete="off" />
-          <button id="saveTokenTop" class="button secondary">连接</button>
+          <span class="eyebrow" id="pageEyebrow">当前会话</span>
+          <h2 id="pageTitle">默认会话</h2>
         </div>
       </header>
 
       <main>
         <section id="ask" class="pane active" data-title="统一聊天入口" data-eyebrow="聊天">
-          <div class="layout ask-layout">
-            <article class="panel composer">
-              <div class="panel-title">
-                <h3>主入口</h3>
-                <span>自动分流到工具</span>
+          <article class="chat-stage">
+            <div class="chat-scroll">
+              <div id="answerMeta" class="chat-meta">新会话</div>
+              <div id="answerOutput" class="answer-box chat-empty muted">这个会话还没有消息。输入一句话，Agent 会判断是存储、检索、问答还是返回文件位置。</div>
+            </div>
+            <div id="dropZone" class="chat-composer">
+              <input id="fileInput" type="file" multiple />
+              <textarea id="question" rows="1" placeholder="给 Search Agent 发送消息"></textarea>
+              <div id="uploadStatus" class="upload-status chat-attachments"></div>
+              <div class="chat-tools">
+                <div class="chat-tool-left">
+                  <input id="askUseLlm" type="checkbox" hidden />
+                  <span id="askUseLlmLabel" hidden>LLM</span>
+                  <label class="search-toggle"><input id="askUseWeb" type="checkbox" /><span id="askUseWebLabel">智能搜索</span></label>
+                </div>
+                <div class="chat-tool-right">
+                  <button id="pickFiles" class="icon-button composer-icon" type="button" title="添加附件" aria-label="添加附件">⌕</button>
+                  <button id="askButton" class="icon-button send-button" type="button" title="发送" aria-label="发送">↑</button>
+                </div>
               </div>
-              <textarea id="question" placeholder="可以直接说：帮我记一下 IMU 安装方向 / 搜索校准证据 / 把 reports/summary.md 保存起来 / 我的 apikey 是 sk-... / 发给我 IMU 相关文件"></textarea>
-              <div id="dropZone" class="drop-zone">
-                <input id="fileInput" type="file" multiple />
-                <strong>拖入文件到聊天栏</strong>
-                <span>生成附件占位符；点击发送后，文字和文件会作为同一次聊天请求进入后端。</span>
-                <button id="pickFiles" class="button secondary" type="button">选择文件</button>
-              </div>
-              <div id="uploadStatus" class="upload-status"></div>
-              <div class="form-row">
-                <label class="switch"><input id="askUseLlm" type="checkbox" /><span id="askUseLlmLabel">使用 LLM 分流与回答</span></label>
-                <label class="switch"><input id="askUseWeb" type="checkbox" /><span id="askUseWebLabel">启用 WebSearch 工具</span></label>
-              </div>
-              <button id="askButton" class="button strong full">发送</button>
-            </article>
-            <article class="panel answer-panel">
-              <div class="panel-title">
-                <h3>Agent 输出</h3>
-                <span id="answerMeta">等待消息</span>
-              </div>
-              <div id="answerOutput" class="answer-box muted">输入一句话，Agent 会判断是存储、检索、问答还是返回文件位置。</div>
-            </article>
-          </div>
+            </div>
+            <div class="chat-disclaimer">内容由 AI 生成，请仔细甄别</div>
+          </article>
           <details id="answerDetailPanel" class="answer-detail-panel">
             <summary>
               <span>证据链与工具调用</span>

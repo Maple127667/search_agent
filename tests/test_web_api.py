@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import json
 from pathlib import Path
+import sqlite3
 import tomllib
 import time
 
@@ -49,6 +50,14 @@ class FakeVisionUploadClient:
             },
             ensure_ascii=False,
         )
+
+
+class FakeRouterTitleClient:
+    def chat(self, messages, *, max_tokens: int = 1024, temperature: float = 0.2) -> str:
+        system = str(messages[0].get("content") or "")
+        if "会话命名器" in system:
+            return json.dumps({"title": "IMU 安装资料"}, ensure_ascii=False)
+        return json.dumps({"action": "conversation", "args": {"message": "你好"}}, ensure_ascii=False)
 
 
 def test_web_health_workspace_stats_search_ask_and_inspect(tmp_path: Path) -> None:
@@ -1046,6 +1055,72 @@ def test_web_chat_is_stateless_and_context_must_be_passed_explicitly(tmp_path: P
     assert any(item["name"] == "conversation_context" for item in contextual_followup["tool_calls"])
     assert "apply_limit" in contextual_followup["message"]
     assert any(item["source_path"] == "control.py" for item in contextual_followup["result"]["citations"])
+
+
+def test_web_chat_sessions_are_isolated_and_persisted_in_sqlite(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    (source / "driver.py").write_text("def send_torque(value):\n    return value\n", encoding="utf-8")
+    (source / "control.py").write_text("def apply_limit(value):\n    return min(value, 10)\n", encoding="utf-8")
+    sync_tree(source, normalized)
+    client = TestClient(create_app(source_root=source, normalized_root=normalized, api_token="secret"))
+
+    session_a = client.post("/api/sessions", headers=_auth(), json={"title": "扭矩会话"}).json()
+    session_b = client.post("/api/sessions", headers=_auth(), json={"title": "限幅会话"}).json()
+    assert session_a["session_id"] != session_b["session_id"]
+
+    client.post(
+        "/api/chat",
+        headers=_auth(),
+        json={"session_id": session_a["session_id"], "message": "Where is send_torque defined?", "limit": 5},
+    )
+    client.post(
+        "/api/chat",
+        headers=_auth(),
+        json={"session_id": session_b["session_id"], "message": "Where is apply_limit defined?", "limit": 5},
+    )
+
+    context_a = client.get(f"/api/context?session_id={session_a['session_id']}", headers=_auth()).json()
+    context_b = client.get(f"/api/context?session_id={session_b['session_id']}", headers=_auth()).json()
+    assert context_a["count"] == 2
+    assert context_b["count"] == 2
+    assert any("send_torque" in item["content"] for item in context_a["items"])
+    assert not any("apply_limit" in item["content"] for item in context_a["items"])
+    assert any("apply_limit" in item["content"] for item in context_b["items"])
+    assert not any("send_torque" in item["content"] for item in context_b["items"])
+
+    db_path = normalized / "_agent_workspace" / "context.sqlite"
+    assert db_path.exists()
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM chat_sessions").fetchone()[0] >= 2
+        assert conn.execute("SELECT COUNT(*) FROM chat_context WHERE session_id = ?", (session_a["session_id"],)).fetchone()[0] == 2
+
+    reopened = TestClient(create_app(source_root=source, normalized_root=normalized, api_token="secret"))
+    persisted = reopened.get(f"/api/context?session_id={session_a['session_id']}", headers=_auth()).json()
+    assert persisted["count"] == 2
+    assert persisted["session"]["title"] == "扭矩会话"
+
+
+def test_web_chat_uses_llm_to_title_new_session(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    env_file = tmp_path / ".env"
+    source.mkdir()
+    sync_tree(source, normalized)
+    env_file.write_text("DEEPSEEK_API_KEY=fake-key\n", encoding="utf-8")
+    monkeypatch.setattr("search_agent.web.app._planner_client", lambda *_args, **_kwargs: FakeRouterTitleClient())
+    monkeypatch.setattr("search_agent.web.app._answer_client", lambda *_args, **_kwargs: FakeRouterTitleClient())
+    client = TestClient(create_app(source_root=source, normalized_root=normalized, env_file=env_file, api_token="secret"))
+    session = client.post("/api/sessions", headers=_auth(), json={"title": "新会话"}).json()
+
+    response = client.post(
+        "/api/chat",
+        headers=_auth(),
+        json={"session_id": session["session_id"], "message": "帮我分析 IMU 安装资料", "use_llm": True},
+    ).json()
+
+    assert response["context"]["session"]["title"] == "IMU 安装资料"
 
 
 def test_web_chat_accepts_explicit_context_list(tmp_path: Path) -> None:

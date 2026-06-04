@@ -5,6 +5,8 @@ let latestStats = null;
 let pendingFiles = [];
 let llmDefaultApplied = false;
 let chatHistory = [];
+let sessions = [];
+let currentSessionId = localStorage.getItem("searchAgentSessionId") || "default";
 let workspaceRootValue = "";
 const treeExpanded = new Set([""]);
 const localProcesses = new Map();
@@ -89,10 +91,6 @@ function mergePlainObjects(base, patch) {
   }
   return result;
 }
-
-const tabLabels = {
-  ask: ["聊天", "统一聊天入口"],
-};
 
 function headers() {
   const h = { "Content-Type": "application/json" };
@@ -316,15 +314,112 @@ function renderChips(items, extraClass = "") {
   return (items || []).slice(0, 8).map(item => `<span class="chip ${extraClass}">${escapeHtml(item)}</span>`).join("");
 }
 
-document.querySelectorAll(".nav button").forEach(button => {
-  button.addEventListener("click", () => {
-    document.querySelectorAll(".nav button").forEach(item => item.classList.toggle("active", item === button));
-    document.querySelectorAll(".pane").forEach(pane => pane.classList.toggle("active", pane.id === button.dataset.tab));
-    const [eyebrow, title] = tabLabels[button.dataset.tab] || ["", ""];
-    $("pageEyebrow").textContent = eyebrow;
-    $("pageTitle").textContent = title;
+function sessionLabel(session) {
+  return String(session?.title || "新会话").trim() || "新会话";
+}
+
+function renderSessions() {
+  const target = $("sessionList");
+  if (!target) return;
+  if (!sessions.length) {
+    target.innerHTML = `
+      <button class="session-item active" type="button" data-session-id="default">
+        <span class="session-title">默认会话</span>
+        <small>暂无本地上下文</small>
+      </button>
+    `;
+    currentSessionId = "default";
+    $("pageTitle").textContent = "默认会话";
+    return;
+  }
+  if (!sessions.some(item => item.session_id === currentSessionId)) {
+    currentSessionId = sessions[0].session_id || "default";
+    localStorage.setItem("searchAgentSessionId", currentSessionId);
+  }
+  target.innerHTML = sessions.map(session => {
+    const id = escapeHtml(session.session_id || "default");
+    const title = escapeHtml(sessionLabel(session));
+    const count = Number(session.message_count || 0);
+    const preview = escapeHtml(brief(session.last_message || (count ? `${count} 条上下文` : "暂无上下文"), 42));
+    return `
+      <button class="session-item ${session.session_id === currentSessionId ? "active" : ""}" type="button" data-session-id="${id}" title="${title}">
+        <span class="session-title">${title}</span>
+        <small>${count ? `${count} 条上下文 · ${preview}` : "暂无上下文"}</small>
+      </button>
+    `;
+  }).join("");
+  target.querySelectorAll(".session-item").forEach(item => {
+    item.addEventListener("click", () => selectSession(item.dataset.sessionId || "default"));
   });
-});
+  const active = sessions.find(item => item.session_id === currentSessionId);
+  $("pageEyebrow").textContent = "当前会话";
+  $("pageTitle").textContent = sessionLabel(active);
+}
+
+async function loadSessions() {
+  try {
+    const data = await api("/api/sessions");
+    sessions = Array.isArray(data.items) ? data.items : [];
+    renderSessions();
+    await loadSessionContext(currentSessionId);
+  } catch (_err) {
+    renderSessions();
+  }
+}
+
+async function createSession() {
+  try {
+    const session = await api("/api/sessions", {
+      method: "POST",
+      body: JSON.stringify({ title: "新会话" })
+    });
+    sessions = [session, ...sessions.filter(item => item.session_id !== session.session_id)];
+    await selectSession(session.session_id || "default", { skipFetchSessions: true });
+  } catch (err) {
+    showError($("answerOutput"), err);
+  }
+}
+
+async function selectSession(sessionId) {
+  currentSessionId = sessionId || "default";
+  localStorage.setItem("searchAgentSessionId", currentSessionId);
+  renderSessions();
+  await loadSessionContext(currentSessionId);
+}
+
+async function loadSessionContext(sessionId = currentSessionId) {
+  const items = await loadRecentContext(8, sessionId);
+  chatHistory = mergeChatContext(items, []);
+  renderChatTranscript(chatHistory);
+  const active = sessions.find(item => item.session_id === currentSessionId);
+  $("pageTitle").textContent = sessionLabel(active);
+  $("answerMeta").textContent = items.length ? `已读取 ${items.length} 条上文` : "新会话";
+}
+
+function renderChatTranscript(items) {
+  const out = $("answerOutput");
+  out.className = "answer-box";
+  if (!items.length) {
+    out.classList.add("muted", "chat-empty");
+    out.textContent = "这个会话还没有消息。输入一句话，Agent 会判断是存储、检索、问答还是返回文件位置。";
+    return;
+  }
+  out.innerHTML = `<div class="chat-transcript">${
+    items.map(item => `
+      <div class="chat-message ${escapeHtml(item.role || "user")}">
+        <strong>${item.role === "assistant" ? "Agent" : item.role === "system" ? "系统" : "你"}</strong>
+        <p>${escapeHtml(item.content || "")}</p>
+      </div>
+    `).join("")
+  }</div>`;
+}
+
+function resizeQuestionBox() {
+  const box = $("question");
+  if (!box) return;
+  box.style.height = "auto";
+  box.style.height = `${Math.max(42, box.scrollHeight)}px`;
+}
 
 async function refreshDashboard() {
   const out = $("dashboardOutput");
@@ -358,19 +453,15 @@ async function applyLlmDefault() {
     if ($("syncLlm")) $("syncLlm").checked = normalizeEnabled;
     if ($("autoSyncWorkspaceRootLlm")) $("autoSyncWorkspaceRootLlm").checked = normalizeEnabled;
     if ($("resyncNodeLlm")) $("resyncNodeLlm").checked = normalizeEnabled;
-    $("askUseLlmLabel").textContent = enabled
-      ? `使用 LLM 分流与回答（已启用：${config.deepseek.answer_model || config.deepseek.model || "answer"}）`
-      : `使用 LLM 分流与回答（${config.deepseek?.api_key_error || "未配置 API Key"}）`;
+    $("askUseLlmLabel").textContent = enabled ? "LLM 已启用" : "LLM 未配置";
     if ($("askUseWeb")) {
       $("askUseWeb").checked = Boolean(config.web_search?.enabled);
-      $("askUseWebLabel").textContent = config.web_search?.enabled
-        ? `启用 WebSearch 工具（${config.web_search.provider || "duckduckgo"}）`
-        : "启用 WebSearch 工具（未启用）";
+      $("askUseWebLabel").textContent = "智能搜索";
     }
     llmDefaultApplied = true;
   } catch (_err) {
-    $("askUseLlmLabel").textContent = "使用 LLM 分流与回答（配置未读取）";
-    if ($("askUseWebLabel")) $("askUseWebLabel").textContent = "启用 WebSearch 工具（配置未读取）";
+    $("askUseLlmLabel").textContent = "LLM";
+    if ($("askUseWebLabel")) $("askUseWebLabel").textContent = "智能搜索";
   }
 }
 
@@ -637,9 +728,7 @@ function stageFiles(fileList) {
     label: `附件：${file.name}`,
     detail: `${file.size} bytes · 将随下一条消息一起发送`
   })));
-  $("answerOutput").className = "answer-box";
-  $("answerOutput").textContent = `已添加 ${pendingFiles.length} 个附件。写好文字后点击“发送”，后端会一次性接收文字和文件。`;
-  $("answerMeta").textContent = "附件占位符已生成";
+  $("answerMeta").textContent = `已添加 ${pendingFiles.length} 个附件`;
 }
 
 async function preparePendingAttachments() {
@@ -677,9 +766,10 @@ function fileToBase64(file) {
   });
 }
 
-async function loadRecentContext(limit = 8) {
+async function loadRecentContext(limit = 8, sessionId = currentSessionId) {
   try {
-    const data = await api(`/api/context?limit=${encodeURIComponent(limit)}`);
+    const params = new URLSearchParams({ limit: String(limit), session_id: sessionId || "default" });
+    const data = await api(`/api/context?${params.toString()}`);
     return Array.isArray(data.items) ? data.items : [];
   } catch (_err) {
     return [];
@@ -707,7 +797,7 @@ function mergeChatContext(remoteItems, localItems) {
 async function askQuestion() {
   const processId = startLocalProcess("chat", "回答中", "正在判断意图并准备工具调用。");
   const out = $("answerOutput");
-  out.className = "answer-box";
+  out.className = "answer-box chat-empty muted";
   out.textContent = "正在判断意图并调用工具...";
   $("answerMeta").textContent = "处理中";
   $("answerDetailSummary").textContent = "正在构建证据链";
@@ -717,13 +807,21 @@ async function askQuestion() {
     updateLocalProcess(processId, pendingFiles.length ? `正在读取 ${pendingFiles.length} 个附件。` : "正在提交聊天请求。");
     const attachments = await preparePendingAttachments();
     const message = $("question").value.trim() || (attachments.length ? "请总结这些附件。" : "");
-    const recentContext = await loadRecentContext(8);
+    $("question").value = "";
+    resizeQuestionBox();
+    renderChatTranscript([
+      ...chatHistory,
+      { role: "user", content: message },
+      { role: "assistant", content: "正在判断意图并调用工具..." }
+    ]);
+    const recentContext = await loadRecentContext(8, currentSessionId);
     const requestHistory = mergeChatContext(recentContext, chatHistory.slice(-8));
     updateLocalProcess(processId, "后端正在分流意图并调用工具。");
     const data = await api("/api/chat", {
       method: "POST",
       body: JSON.stringify({
         message,
+        session_id: currentSessionId,
         use_llm: $("askUseLlm").checked,
         use_web_search: $("askUseWeb")?.checked || false,
         attachments,
@@ -743,7 +841,14 @@ async function askQuestion() {
     chatHistory.push({ role: "user", content: message });
     chatHistory.push({ role: "assistant", content: data.message || "", action: data.action, result });
     chatHistory = chatHistory.slice(-12);
-    out.textContent = result.answer || data.message || "";
+    renderChatTranscript(chatHistory);
+    if (data.context?.session) {
+      const updated = data.context.session;
+      sessions = [updated, ...sessions.filter(item => item.session_id !== updated.session_id)];
+      renderSessions();
+    } else {
+      await loadSessions();
+    }
     $("answerMeta").textContent = `${actionLabel(data.action)} · ${(result.citations || []).length} 条引用 · ${(result.hits || []).length} 条命中`;
     $("answerDetailSummary").textContent = `${(result.evidence_chain?.steps || []).length} 个步骤 · ${(result.citations || []).length} 条引用 · ${(result.hits || []).length} 条命中`;
     renderEvidenceChain(result.evidence_chain || {}, data.tool_calls || []);
@@ -1303,14 +1408,12 @@ async function loadModelConfig() {
     $("visionApiKey").value = "";
     if (config.deepseek.api_key_configured) {
       $("askUseLlm").checked = true;
-      $("askUseLlmLabel").textContent = `使用 LLM 分流与回答（已启用：${config.deepseek.answer_model || config.deepseek.model || "answer"}）`;
+      $("askUseLlmLabel").textContent = "LLM 已启用";
       llmDefaultApplied = true;
     }
     if ($("askUseWeb")) {
       $("askUseWeb").checked = Boolean(config.web_search?.enabled);
-      $("askUseWebLabel").textContent = config.web_search?.enabled
-        ? `启用 WebSearch 工具（${config.web_search.provider || "duckduckgo"}）`
-        : "启用 WebSearch 工具（未启用）";
+      $("askUseWebLabel").textContent = "智能搜索";
     }
     $("modelConfigStatus").textContent = `持久化配置：${config.persistent_target || config.config_file || config.env_file || "未配置"}。API Key 不会回显；填写新 key 才会覆盖。`;
     showJson(out, config);
@@ -1348,9 +1451,9 @@ function saveTokenFrom(value) {
   token = value || "";
   localStorage.setItem("searchAgentToken", token);
   $("apiToken").value = token;
-  $("apiTokenTop").value = token;
   refreshDashboard();
   loadUiConfig();
+  loadSessions();
 }
 
 function toggleProcessCenter() {
@@ -1490,6 +1593,7 @@ $("deleteNode").onclick = deleteCurrentNode;
 $("resyncNode").onclick = resyncCurrentNode;
 $("closeNodeDetail").onclick = closeNodeDetail;
 $("nodeDetailBackdrop").onclick = closeNodeDetail;
+$("newSession").onclick = createSession;
 $("refreshSettings").onclick = refreshSettings;
 $("openFilesPanel").onclick = openFilesPanel;
 $("closeFilesPanel").onclick = closeFilesPanel;
@@ -1500,7 +1604,6 @@ $("openSettingsDrawer").onclick = openSettingsDrawer;
 $("closeSettingsDrawer").onclick = closeSettingsDrawer;
 $("settingsBackdrop").onclick = closeSettingsDrawer;
 $("saveToken").onclick = () => saveTokenFrom($("apiToken").value);
-$("saveTokenTop").onclick = () => saveTokenFrom($("apiTokenTop").value);
 $("loadModelConfig").onclick = loadModelConfig;
 $("saveModelConfig").onclick = saveModelConfig;
 $("loadCapabilities").onclick = loadCapabilities;
@@ -1527,13 +1630,13 @@ document.addEventListener("keydown", event => {
 });
 
 $("apiToken").value = token;
-$("apiTokenTop").value = token;
 initThemeControls();
 renderWorkspaceRootPreview();
 renderProcessCenter();
 if (!token) setConnection("warn", "需要令牌");
 refreshDashboard();
 refreshProcessCenterData();
+loadSessions();
 
 const dropZone = $("dropZone");
 for (const eventName of ["dragenter", "dragover"]) {
@@ -1553,6 +1656,8 @@ for (const eventName of ["dragleave", "drop"]) {
 dropZone.addEventListener("drop", event => uploadFiles(event.dataTransfer.files));
 
 const questionBox = $("question");
+questionBox.addEventListener("input", resizeQuestionBox);
+resizeQuestionBox();
 for (const eventName of ["dragenter", "dragover"]) {
   questionBox.addEventListener(eventName, event => {
     if (!event.dataTransfer?.files?.length) return;

@@ -18,6 +18,7 @@ from search_agent.indexer import build_index, inspect_path
 from search_agent.cli import main
 from search_agent.chat_agent import chat
 from search_agent.memory import save_memory
+from search_agent.models import Attributes, Chunk, Manifest
 from search_agent.normalizer import SyncOptions, sync_tree
 from search_agent.retrieval import SearchHit
 from search_agent.retrieval import ask, retrieve
@@ -2353,6 +2354,56 @@ def test_index_can_be_deleted_and_rebuilt_and_inspect_reads_schema(tmp_path: Pat
     with sqlite3.connect(rebuilt) as conn:
         count = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
     assert count >= 1
+
+
+def test_index_rebuild_keeps_chunks_when_chunk_ids_collide(tmp_path: Path) -> None:
+    normalized = tmp_path / "normalized"
+    normalized.mkdir()
+    duplicate_id = "chk_duplicate"
+    for name, text in [("a.md", "AlphaDuplicateNeedle"), ("b.md", "BetaDuplicateNeedle")]:
+        attrs = Attributes(
+            source_path=name,
+            normalized_path=f"{name}.md",
+            file_type="markdown",
+            summary=text,
+            tags=["collision"],
+            chunks=[
+                Chunk(
+                    chunk_id=duplicate_id,
+                    source_path=name,
+                    normalized_path=f"{name}.md",
+                    span="L1-L1",
+                    text=text,
+                    summary=text,
+                    tags=["collision"],
+                    evidence_type="doc",
+                )
+            ],
+        )
+        manifest = Manifest(
+            source_path=name,
+            normalized_path=f"{name}.md",
+            file_type="markdown",
+            summary=text,
+            tags=["collision"],
+            attributes_path=f"{name}.attributes.json",
+            chunk_ids=[duplicate_id],
+            size=len(text),
+            mtime_ns=1,
+        )
+        (normalized / f"{name}.attributes.json").write_text(json.dumps(attrs.to_dict(), ensure_ascii=False), encoding="utf-8")
+        (normalized / f"{name}.manifest.json").write_text(json.dumps(manifest.to_dict(), ensure_ascii=False), encoding="utf-8")
+
+    index_path = build_index(normalized)
+
+    with sqlite3.connect(index_path) as conn:
+        chunks = conn.execute("SELECT chunk_id, source_path, text FROM chunks ORDER BY source_path").fetchall()
+        fts_count = conn.execute("SELECT COUNT(*) FROM fts_chunks").fetchone()[0]
+    assert len(chunks) == 2
+    assert fts_count == 2
+    assert chunks[0][0] == duplicate_id
+    assert chunks[1][0] != duplicate_id
+    assert {row[2] for row in chunks} == {"AlphaDuplicateNeedle", "BetaDuplicateNeedle"}
 
 
 def test_sync_prunes_deleted_source_mirror_but_keeps_agent_memory(tmp_path: Path) -> None:

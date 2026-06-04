@@ -44,7 +44,7 @@ from ..normalizer import (
     sync_tree,
 )
 from ..retrieval import ask, retrieve
-from ..secrets import list_secrets, save_secret
+from ..secrets import list_secrets, looks_like_secret, save_secret
 from ..token_usage import record_token_usage, token_usage_summary
 from ..web_search import web_search_client_from_env
 from .jobs import JobManager
@@ -92,6 +92,7 @@ class ContextItem(BaseModel):
 
 class ChatRequest(BaseModel):
     message: str = ""
+    session_id: str | None = None
     limit: int = Field(default=8, ge=1, le=50)
     use_llm: bool = False
     use_web_search: bool = False
@@ -99,6 +100,10 @@ class ChatRequest(BaseModel):
     attachments: list[ChatAttachment] = Field(default_factory=list, max_length=10)
     context: list[ContextItem] = Field(default_factory=list, max_length=8)
     history: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class SessionCreateRequest(BaseModel):
+    title: str | None = None
 
 
 class SearchRequest(BaseModel):
@@ -298,14 +303,38 @@ def create_app(
     def get_workspace() -> dict:
         return _model_to_dict(current_workspace())
 
-    @app.get("/api/context", dependencies=[Depends(require_token)])
-    def context_get(limit: int = Query(default=8, ge=1, le=8)) -> dict:
+    @app.get("/api/sessions", dependencies=[Depends(require_token)])
+    def sessions_get() -> dict:
         _source, normalized = current_roots()
-        items = read_context_items(normalized, limit=limit)
+        items = list_context_sessions(normalized)
+        return {
+            "items": items,
+            "count": len(items),
+            "source": "context.sqlite",
+            "path": str(context_db_path(normalized)),
+        }
+
+    @app.post("/api/sessions", dependencies=[Depends(require_token)])
+    def sessions_create(payload: SessionCreateRequest | None = None) -> dict:
+        _source, normalized = current_roots()
+        title = (payload.title if payload else None) or "新会话"
+        return create_context_session(normalized, title=title)
+
+    @app.get("/api/context", dependencies=[Depends(require_token)])
+    def context_get(limit: int = Query(default=8, ge=1, le=8), session_id: str | None = Query(default=None)) -> dict:
+        _source, normalized = current_roots()
+        try:
+            clean_session_id = _safe_session_id(session_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        items = read_context_items(normalized, limit=limit, session_id=clean_session_id)
+        session = get_context_session(normalized, clean_session_id)
         return {
             "items": items,
             "count": len(items),
             "limit": limit,
+            "session": session,
+            "session_id": clean_session_id,
             "source": "context.sqlite",
             "path": str(context_db_path(normalized)),
             "policy": "stateless_chat_explicit_context",
@@ -422,6 +451,7 @@ def create_app(
         uploaded: list[dict] = []
         try:
             message = payload.message.strip()
+            session_id = _safe_session_id(payload.session_id)
             request_context = _merge_context_items(
                 [_model_to_dict(item) for item in payload.context],
                 payload.history,
@@ -457,6 +487,7 @@ def create_app(
             )
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         data = result.to_dict()
+        session_id = _safe_session_id(payload.session_id)
         if uploaded:
             data["attachments"] = uploaded
             data["tool_calls"].insert(
@@ -487,8 +518,16 @@ def create_app(
             if isinstance(data.get("result"), dict):
                 data["result"]["llm_warnings"] = warnings
                 data["result"]["tool_calls"] = data["tool_calls"]
-        write_context_turn(
+        existing_session = get_context_session(normalized, session_id)
+        session_title = _title_for_session(
+            payload.message.strip() or message,
+            existing_session,
+            router_client if payload.use_llm else None,
+        )
+        session = write_context_turn(
             normalized,
+            session_id=session_id,
+            title=session_title,
             user_message=payload.message.strip() or message,
             assistant_message=str(data.get("message") or ""),
             action=str(data.get("action") or result.action),
@@ -498,6 +537,8 @@ def create_app(
             "stored": True,
             "source": "context.sqlite",
             "query": "/api/context",
+            "session": session,
+            "session_id": session_id,
             "policy": "chat_is_stateless_context_must_be_passed_explicitly",
         }
         write_trace_log(
@@ -810,13 +851,16 @@ def capability_report() -> dict:
             "files": ["/api/files/tree", "/api/files/node"],
             "jobs": ["/api/jobs", "/api/jobs/{job_id}", "/api/jobs/{job_id}/cancel"],
             "logs": ["/api/logs/traces"],
-            "context": ["/api/context", "/api/chat context", "/api/chat history"],
+            "sessions": ["/api/sessions", "/api/context?session_id=..."],
+            "context": ["/api/context", "/api/chat session_id", "/api/chat context", "/api/chat history"],
             "openapi": ["/docs", "/openapi.json"],
         },
         "context_policy": {
             "max_items": 8,
+            "persistence": "Chat turns are stored in _agent_workspace/context.sqlite under a session_id.",
+            "sessions": "GET/POST /api/sessions manages independent local single-user conversations.",
             "stateless_chat": "POST /api/chat never auto-injects hidden server context; output depends on the request body plus current workspace files.",
-            "query_context": "GET /api/context reads recent persisted turns from context.sqlite so adapters can fetch and pass them explicitly.",
+            "query_context": "GET /api/context?session_id=... reads recent persisted turns from context.sqlite so adapters can fetch and pass them explicitly.",
             "request_context": "POST /api/chat accepts context:[{role,content,result?}] or history:[...] for external chat clients.",
             "priority": "The latest user message is authoritative; provided context is reference only and must not override it.",
         },
@@ -1369,18 +1413,22 @@ def context_db_path(normalized: Path) -> Path:
 def write_context_turn(
     normalized: Path,
     *,
+    session_id: str,
+    title: str | None,
     user_message: str,
     assistant_message: str,
     action: str,
     result: dict[str, Any],
-) -> None:
+) -> dict[str, Any]:
     path = context_db_path(normalized)
     path.parent.mkdir(parents=True, exist_ok=True)
+    session_id = _safe_session_id(session_id)
     created_at = _utc_timestamp()
     turn_id = stable_id(f"{time.time_ns()}:{user_message}:{assistant_message}", prefix="turn_")
     rows = [
         {
             "context_id": stable_id(f"{turn_id}:0:user", prefix="ctx_"),
+            "session_id": session_id,
             "turn_id": turn_id,
             "created_at": created_at,
             "seq": 0,
@@ -1391,6 +1439,7 @@ def write_context_turn(
         },
         {
             "context_id": stable_id(f"{turn_id}:1:assistant", prefix="ctx_"),
+            "session_id": session_id,
             "turn_id": turn_id,
             "created_at": created_at,
             "seq": 1,
@@ -1401,39 +1450,63 @@ def write_context_turn(
         },
     ]
     conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
     try:
         _ensure_context_schema(conn)
+        _ensure_context_session(conn, session_id, title=title, now=created_at)
         conn.executemany(
             """
             INSERT OR REPLACE INTO chat_context (
-                context_id, turn_id, created_at, seq, role, content, action, result_json
+                context_id, session_id, turn_id, created_at, seq, role, content, action, result_json
             ) VALUES (
-                :context_id, :turn_id, :created_at, :seq, :role, :content, :action, :result_json
+                :context_id, :session_id, :turn_id, :created_at, :seq, :role, :content, :action, :result_json
             )
             """,
             rows,
         )
+        conn.execute(
+            """
+            UPDATE chat_sessions
+            SET updated_at = ?,
+                message_count = message_count + 2,
+                last_message = ?
+            WHERE session_id = ?
+            """,
+            (created_at, user_message[:500], session_id),
+        )
         conn.commit()
+        return _row_to_session(
+            conn.execute(
+                """
+                SELECT session_id, title, created_at, updated_at, message_count, last_message
+                FROM chat_sessions
+                WHERE session_id = ?
+                """,
+                (session_id,),
+            ).fetchone()
+        )
     finally:
         conn.close()
 
 
-def read_context_items(normalized: Path, *, limit: int = 8) -> list[dict[str, Any]]:
+def read_context_items(normalized: Path, *, limit: int = 8, session_id: str | None = None) -> list[dict[str, Any]]:
     path = context_db_path(normalized)
     if not path.exists():
         return []
+    session_id = _safe_session_id(session_id)
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     try:
         _ensure_context_schema(conn)
         rows = conn.execute(
             """
-            SELECT role, content, action, result_json, created_at, turn_id
+            SELECT role, content, action, result_json, created_at, turn_id, session_id
             FROM chat_context
+            WHERE session_id = ?
             ORDER BY created_at DESC, seq DESC
             LIMIT ?
             """,
-            (max(1, min(limit, 8)),),
+            (session_id, max(1, min(limit, 8))),
         ).fetchall()
     finally:
         conn.close()
@@ -1444,6 +1517,7 @@ def read_context_items(normalized: Path, *, limit: int = 8) -> list[dict[str, An
             "content": str(row["content"]),
             "created_at": str(row["created_at"]),
             "turn_id": str(row["turn_id"]),
+            "session_id": str(row["session_id"] or session_id),
         }
         action = str(row["action"] or "")
         if action:
@@ -1460,11 +1534,88 @@ def read_context_items(normalized: Path, *, limit: int = 8) -> list[dict[str, An
     return items
 
 
+def list_context_sessions(normalized: Path) -> list[dict[str, Any]]:
+    path = context_db_path(normalized)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    try:
+        _ensure_context_schema(conn)
+        _ensure_context_session(conn, "default", title="默认会话")
+        rows = conn.execute(
+            """
+            SELECT session_id, title, created_at, updated_at, message_count, last_message
+            FROM chat_sessions
+            ORDER BY updated_at DESC, created_at DESC
+            """
+        ).fetchall()
+        conn.commit()
+        return [_row_to_session(row) for row in rows]
+    finally:
+        conn.close()
+
+
+def get_context_session(normalized: Path, session_id: str | None = None) -> dict[str, Any]:
+    path = context_db_path(normalized)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    session_id = _safe_session_id(session_id)
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    try:
+        _ensure_context_schema(conn)
+        _ensure_context_session(conn, session_id, title="默认会话" if session_id == "default" else "新会话")
+        row = conn.execute(
+            """
+            SELECT session_id, title, created_at, updated_at, message_count, last_message
+            FROM chat_sessions
+            WHERE session_id = ?
+            """,
+            (session_id,),
+        ).fetchone()
+        conn.commit()
+        return _row_to_session(row)
+    finally:
+        conn.close()
+
+
+def create_context_session(normalized: Path, *, title: str = "新会话") -> dict[str, Any]:
+    session_id = stable_id(f"{time.time_ns()}:{title}", prefix="sess_")
+    path = context_db_path(normalized)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    try:
+        _ensure_context_schema(conn)
+        _ensure_context_session(conn, session_id, title=title[:80] or "新会话")
+        row = conn.execute(
+            """
+            SELECT session_id, title, created_at, updated_at, message_count, last_message
+            FROM chat_sessions
+            WHERE session_id = ?
+            """,
+            (session_id,),
+        ).fetchone()
+        conn.commit()
+        return _row_to_session(row)
+    finally:
+        conn.close()
+
+
 def _ensure_context_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(
         """
+        CREATE TABLE IF NOT EXISTS chat_sessions (
+            session_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            message_count INTEGER NOT NULL DEFAULT 0,
+            last_message TEXT DEFAULT ''
+        );
+
         CREATE TABLE IF NOT EXISTS chat_context (
             context_id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL DEFAULT 'default',
             turn_id TEXT NOT NULL,
             created_at TEXT NOT NULL,
             seq INTEGER NOT NULL DEFAULT 0,
@@ -1474,10 +1625,166 @@ def _ensure_context_schema(conn: sqlite3.Connection) -> None:
             result_json TEXT DEFAULT ''
         );
 
+        CREATE INDEX IF NOT EXISTS idx_chat_sessions_updated ON chat_sessions(updated_at);
+        CREATE INDEX IF NOT EXISTS idx_chat_context_session_created ON chat_context(session_id, created_at, seq);
         CREATE INDEX IF NOT EXISTS idx_chat_context_created ON chat_context(created_at, seq);
         CREATE INDEX IF NOT EXISTS idx_chat_context_turn ON chat_context(turn_id);
         """
     )
+    columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(chat_context)").fetchall()}
+    if "session_id" not in columns:
+        conn.execute("ALTER TABLE chat_context ADD COLUMN session_id TEXT NOT NULL DEFAULT 'default'")
+    _migrate_default_context_session(conn)
+
+
+def _migrate_default_context_session(conn: sqlite3.Connection) -> None:
+    count = int(conn.execute("SELECT COUNT(*) FROM chat_context WHERE session_id = 'default'").fetchone()[0])
+    if count <= 0:
+        return
+    now = _utc_timestamp()
+    existing = conn.execute("SELECT 1 FROM chat_sessions WHERE session_id = 'default'").fetchone()
+    if existing:
+        return
+    first_created = conn.execute("SELECT MIN(created_at) FROM chat_context WHERE session_id = 'default'").fetchone()[0] or now
+    last_created = conn.execute("SELECT MAX(created_at) FROM chat_context WHERE session_id = 'default'").fetchone()[0] or now
+    last_message = (
+        conn.execute(
+            """
+            SELECT content
+            FROM chat_context
+            WHERE session_id = 'default' AND role = 'user'
+            ORDER BY created_at DESC, seq DESC
+            LIMIT 1
+            """
+        ).fetchone()
+        or [""]
+    )[0]
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO chat_sessions (
+            session_id, title, created_at, updated_at, message_count, last_message
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        ("default", "默认会话", first_created, last_created, count, str(last_message or "")[:500]),
+    )
+
+
+def _ensure_context_session(conn: sqlite3.Connection, session_id: str, *, title: str | None = None, now: str | None = None) -> None:
+    now = now or _utc_timestamp()
+    clean_title = (title or ("默认会话" if session_id == "default" else "新会话")).strip()[:80] or "新会话"
+    existing = conn.execute("SELECT title FROM chat_sessions WHERE session_id = ?", (session_id,)).fetchone()
+    if existing is None:
+        conn.execute(
+            """
+            INSERT INTO chat_sessions (
+                session_id, title, created_at, updated_at, message_count, last_message
+            ) VALUES (?, ?, ?, ?, 0, '')
+            """,
+            (session_id, clean_title, now, now),
+        )
+        return
+    current_title = str(existing[0] or "")
+    if title and current_title in {"", "新会话", "默认会话"}:
+        conn.execute(
+            "UPDATE chat_sessions SET title = ?, updated_at = ? WHERE session_id = ?",
+            (clean_title, now, session_id),
+        )
+
+
+def _row_to_session(row: sqlite3.Row | None) -> dict[str, Any]:
+    if row is None:
+        return {
+            "session_id": "default",
+            "title": "默认会话",
+            "created_at": "",
+            "updated_at": "",
+            "message_count": 0,
+            "last_message": "",
+        }
+    return {
+        "session_id": str(row["session_id"]),
+        "title": str(row["title"] or "新会话"),
+        "created_at": str(row["created_at"] or ""),
+        "updated_at": str(row["updated_at"] or ""),
+        "message_count": int(row["message_count"] or 0),
+        "last_message": str(row["last_message"] or ""),
+    }
+
+
+def _title_for_session(message: str, existing_session: dict[str, Any], client: Any | None) -> str | None:
+    current_title = str(existing_session.get("title") or "").strip()
+    message_count = int(existing_session.get("message_count") or 0)
+    if message_count > 0 and current_title not in {"", "新会话", "默认会话"}:
+        return current_title
+    if looks_like_secret(message):
+        return "敏感信息记录"
+    if client is not None:
+        try:
+            content = client.chat(
+                [
+                    {
+                        "role": "system",
+                        "content": (
+                            "你是本地检索助手的会话命名器。只根据用户第一条消息生成一个简短中文标题。"
+                            "要求：最多 12 个汉字或 24 个英文字符；不要输出解释；不要包含 API key、token、密码、手机号等敏感值；"
+                            "如果消息主要是在记录敏感信息，标题必须是“敏感信息记录”。"
+                            "严格返回 JSON：{\"title\":\"...\"}"
+                        ),
+                    },
+                    {"role": "user", "content": message[:1200]},
+                ],
+                max_tokens=80,
+                temperature=0,
+            )
+            title = _extract_session_title(content)
+            if title:
+                return title
+        except Exception:
+            pass
+    return _fallback_session_title(message)
+
+
+def _extract_session_title(content: str) -> str:
+    text = str(content or "").strip()
+    if not text:
+        return ""
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", text, flags=re.S)
+        if not match:
+            return _clean_session_title(text)
+        try:
+            data = json.loads(match.group(0))
+        except json.JSONDecodeError:
+            return _clean_session_title(text)
+    if not isinstance(data, dict):
+        return ""
+    return _clean_session_title(str(data.get("title") or ""))
+
+
+def _fallback_session_title(message: str) -> str:
+    text = re.sub(r"\s+", " ", str(message or "")).strip()
+    text = re.sub(r"^(帮我|请|麻烦|记一下|搜索|查询|问一下|我想知道|告诉我)", "", text).strip()
+    if not text:
+        return "新会话"
+    return _clean_session_title(text[:24]) or "新会话"
+
+
+def _clean_session_title(title: str) -> str:
+    text = re.sub(r"\s+", " ", str(title or "")).strip().strip("`\"'“”‘’。,.，：:；;")
+    if not text or looks_like_secret(text):
+        return ""
+    return text[:80]
+
+
+def _safe_session_id(session_id: str | None) -> str:
+    value = str(session_id or "default").strip()
+    if not value:
+        return "default"
+    if len(value) > 80 or not re.fullmatch(r"[A-Za-z0-9_.:-]+", value):
+        raise ValueError("Invalid session_id")
+    return value
 
 
 def _compact_context_result(result: dict[str, Any]) -> dict[str, Any]:
