@@ -445,8 +445,7 @@ def create_app(
     def chat_endpoint(payload: ChatRequest) -> dict:
         started = time.perf_counter()
         source, normalized = current_roots()
-        router_client, router_error = _optional_client(lambda env_file: _planner_client(env_file, normalized, config), env) if payload.use_llm else (None, None)
-        answer_client, answer_error = _optional_client(lambda env_file: _answer_client(env_file, normalized, config), env) if payload.use_llm else (None, None)
+        agent_client, agent_error = _optional_client(lambda env_file: _answer_client(env_file, normalized, config), env) if payload.use_llm else (None, None)
         web_search_client, web_search_error = _optional_client(lambda env_file: _web_search_client(env_file, config), env) if payload.use_web_search else (None, None)
         uploaded: list[dict] = []
         try:
@@ -469,8 +468,8 @@ def create_app(
                 normalized,
                 message,
                 source_root=source,
-                router_client=router_client,
-                answer_client=answer_client,
+                router_client=agent_client,
+                answer_client=agent_client,
                 web_search_client=web_search_client,
                 storage_directory=payload.storage_directory,
                 history=request_context,
@@ -504,7 +503,7 @@ def create_app(
             if isinstance(data.get("result"), dict):
                 data["result"]["attachments"] = uploaded
                 data["result"]["tool_calls"] = data["tool_calls"]
-        warnings = [item for item in (router_error, answer_error, web_search_error) if item]
+        warnings = [item for item in (agent_error, web_search_error) if item]
         if warnings:
             data["llm_warnings"] = warnings
             data["tool_calls"].append(
@@ -518,11 +517,12 @@ def create_app(
             if isinstance(data.get("result"), dict):
                 data["result"]["llm_warnings"] = warnings
                 data["result"]["tool_calls"] = data["tool_calls"]
+        _attach_request_timing(data, _elapsed_ms(started))
         existing_session = get_context_session(normalized, session_id)
         session_title = _title_for_session(
             payload.message.strip() or message,
             existing_session,
-            router_client if payload.use_llm else None,
+            agent_client if payload.use_llm else None,
         )
         session = write_context_turn(
             normalized,
@@ -1984,6 +1984,18 @@ def _chat_trace_request(payload: ChatRequest) -> dict[str, Any]:
 
 def _elapsed_ms(started: float) -> int:
     return int((time.perf_counter() - started) * 1000)
+
+
+def _attach_request_timing(data: dict[str, Any], elapsed_ms: int) -> None:
+    data["elapsed_ms"] = elapsed_ms
+    result = data.get("result")
+    if not isinstance(result, dict):
+        return
+    timing = result.get("timing")
+    if not isinstance(timing, dict):
+        timing = {}
+        result["timing"] = timing
+    timing["request_total_ms"] = elapsed_ms
 
 
 def _utc_timestamp() -> str:

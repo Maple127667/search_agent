@@ -123,6 +123,180 @@ class FakeStoragePlannerClient:
         return "{}"
 
 
+class SingleModelConversationClient:
+    def __init__(self) -> None:
+        self.messages = []
+
+    def chat(self, messages, *, max_tokens=1024, temperature=0.2):
+        self.messages.append(messages)
+        system = messages[0]["content"]
+        if "Route the user message" in system:
+            return json.dumps(
+                {
+                    "needs_tools": True,
+                    "tool_requests": [
+                        {
+                            "tool": "conversation",
+                            "arguments": {"message": "Which agreement should I sign?"},
+                            "reason": "General advice question; no local evidence needed.",
+                        }
+                    ],
+                }
+            )
+        return "Native single-model conversation answer."
+
+
+class SingleModelSearchThenReadClient:
+    def __init__(self) -> None:
+        self.messages = []
+
+    def chat(self, messages, *, max_tokens=1024, temperature=0.2):
+        self.messages.append(messages)
+        system = messages[0]["content"]
+        user = messages[-1]["content"]
+        payload = {}
+        if isinstance(user, str) and user.strip().startswith("{"):
+            payload = json.loads(user)
+        if "Route the user message" in system:
+            return json.dumps({"action": "answer", "args": {"question": "Explain SearchToolTopic."}})
+        if "Agent bootstrap planner" in system:
+            return json.dumps(
+                {
+                    "analysis": {
+                        "intent": "qa",
+                        "subject": "SearchToolTopic",
+                        "unit": "",
+                        "needs_inventory": False,
+                        "coverage_mode": "direct",
+                        "evidence_goal": "Follow tool-discovered file clues.",
+                        "stop_when": "DeepSearchNeedle appears in a file mirror.",
+                    },
+                    "queries": ["SearchToolTopic"],
+                    "needs_tools": False,
+                    "tool_requests": [],
+                }
+            )
+        if "final-answer protocol guard" in system:
+            return json.dumps({"needs_tools": False, "reason": "final answer is complete", "tool_requests": []})
+        if "evidence_window" in payload:
+            evidence_text = json.dumps(payload.get("local_evidence", []), ensure_ascii=False)
+            assert "DeepSearchNeedle" in evidence_text
+            assert '"span": "file_mirror"' in evidence_text
+            return "SearchToolTopic is explained by DeepSearchNeedle in hidden/target.md."
+        if "coverage" in payload and "local_evidence" in payload:
+            evidence_text = json.dumps(payload.get("local_evidence", []), ensure_ascii=False)
+            if "DeepSearchNeedle" in evidence_text:
+                return json.dumps({"needs_tools": False, "reason": "final mirror evidence is present", "tool_requests": []})
+            if "hidden/target.md" in evidence_text:
+                return json.dumps(
+                    {
+                        "needs_tools": True,
+                        "reason": "Need the whole target mirror before answering.",
+                        "tool_requests": [
+                            {"tool": "read_file_mirrors", "paths": ["hidden/target.md"], "reason": "Read the target file mirror."}
+                        ],
+                    }
+                )
+            if "BridgeNeedle" in evidence_text:
+                return json.dumps(
+                    {
+                        "needs_tools": True,
+                        "reason": "Need to search the bridge clue.",
+                        "tool_requests": [
+                            {"tool": "search_queries", "queries": ["BridgeNeedle"], "reason": "Follow the next clue."}
+                        ],
+                    }
+                )
+            return json.dumps({"needs_tools": False, "reason": "no useful clue", "tool_requests": []})
+        if "project_map" in payload:
+            return json.dumps({"needs_tools": False, "reason": "use default collection first", "tool_requests": []})
+        if '"queries"' in system:
+            return json.dumps({"queries": ["SearchToolTopic"]})
+        if "coverage_mode" in system:
+            return json.dumps(
+                {
+                    "intent": "qa",
+                    "subject": "SearchToolTopic",
+                    "unit": "",
+                    "needs_inventory": False,
+                    "coverage_mode": "direct",
+                    "evidence_goal": "Follow tool-discovered file clues.",
+                    "stop_when": "DeepSearchNeedle appears in a file mirror.",
+                }
+            )
+        return "{}"
+
+
+class SingleModelComposeToolClient:
+    def __init__(self) -> None:
+        self.messages = []
+
+    def chat(self, messages, *, max_tokens=1024, temperature=0.2):
+        self.messages.append(messages)
+        system = messages[0]["content"]
+        user = messages[-1]["content"]
+        payload = {}
+        if isinstance(user, str) and user.strip().startswith("{"):
+            payload = json.loads(user)
+        if "Route the user message" in system:
+            return json.dumps({"action": "answer", "args": {"question": "Explain ComposeToolTopic."}})
+        if "Agent bootstrap planner" in system:
+            return json.dumps(
+                {
+                    "analysis": {
+                        "intent": "qa",
+                        "subject": "ComposeToolTopic",
+                        "unit": "",
+                        "needs_inventory": False,
+                        "coverage_mode": "direct",
+                        "evidence_goal": "Let final answer compose request tools if needed.",
+                        "stop_when": "ComposeNeedle appears in a file mirror.",
+                    },
+                    "queries": ["ComposeToolTopic"],
+                    "needs_tools": True,
+                    "tool_requests": [
+                        {"tool": "read_file_mirrors", "paths": ["overview.md"], "reason": "Seed compose with topic overview."}
+                    ],
+                }
+            )
+        if "project_map" in payload:
+            return json.dumps({"needs_tools": False, "reason": "use default collection first", "tool_requests": []})
+        if "coverage" in payload and "local_evidence" in payload:
+            return json.dumps({"needs_tools": False, "reason": "compose stage should decide", "tool_requests": []})
+        if "final-answer protocol guard" in system:
+            return json.dumps({"needs_tools": False, "reason": "final answer is complete", "tool_requests": []})
+        if "evidence_window" in payload:
+            evidence_text = json.dumps(payload.get("local_evidence", []), ensure_ascii=False)
+            if "ComposeNeedle" in evidence_text:
+                assert '"span": "file_mirror"' in evidence_text
+                return "ComposeToolTopic is implemented with ComposeNeedle in impl/compose.md."
+            return json.dumps(
+                {
+                    "needs_tools": True,
+                    "reason": "The current evidence only has the topic overview; search the bridge and read the target.",
+                    "tool_requests": [
+                        {"tool": "search_queries", "queries": ["ComposeBridge"], "reason": "Find the next clue."},
+                        {"tool": "read_file_mirrors", "paths": ["impl/compose.md"], "reason": "Read compose implementation."},
+                    ],
+                }
+            )
+        if '"queries"' in system:
+            return json.dumps({"queries": ["ComposeToolTopic"]})
+        if "coverage_mode" in system:
+            return json.dumps(
+                {
+                    "intent": "qa",
+                    "subject": "ComposeToolTopic",
+                    "unit": "",
+                    "needs_inventory": False,
+                    "coverage_mode": "direct",
+                    "evidence_goal": "Let compose request tools if needed.",
+                    "stop_when": "ComposeNeedle appears in a file mirror.",
+                }
+            )
+        return "{}"
+
+
 class StrategicRetrievalClient:
     def __init__(self) -> None:
         self.messages = []
@@ -1983,6 +2157,103 @@ def test_storage_plan_uses_dynamic_directory_without_user_namespace(tmp_path: Pa
     assert "_agent_workspace/users/" not in saved.result["path"]
     assert any(item["name"] == "storage_plan" for item in saved.tool_calls)
     assert (normalized / saved.result["path"]).exists()
+
+
+def test_single_configured_model_handles_native_conversation(tmp_path: Path) -> None:
+    normalized = tmp_path / "normalized"
+    normalized.mkdir()
+    client = SingleModelConversationClient()
+
+    result = chat(
+        normalized,
+        "Which agreement should I sign?",
+        router_client=client,
+        limit=5,
+    )
+
+    assert result.action == "conversation"
+    assert result.message == "Native single-model conversation answer."
+    assert len(client.messages) >= 2
+    compose_message = next(item for item in result.tool_calls if item["name"] == "compose_message")
+    assert compose_message["args"]["use_llm"] is True
+    assert "retrieve" not in [item["name"] for item in result.tool_calls]
+
+
+def test_single_model_can_search_then_read_with_tools(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    (source / "overview.md").write_text(
+        "# SearchToolTopic\n\nSearchToolTopic points to BridgeNeedle for implementation details.\n",
+        encoding="utf-8",
+    )
+    (source / "bridge.md").write_text(
+        "# Bridge\n\nBridgeNeedle points to hidden/target.md.\n",
+        encoding="utf-8",
+    )
+    target_dir = source / "hidden"
+    target_dir.mkdir()
+    (target_dir / "target.md").write_text(
+        "# Target\n\nDeepSearchNeedle is the final implementation detail.\n",
+        encoding="utf-8",
+    )
+    sync_tree(source, normalized)
+    client = SingleModelSearchThenReadClient()
+
+    result = chat(
+        normalized,
+        "Explain SearchToolTopic.",
+        source_root=source,
+        router_client=client,
+        limit=4,
+    )
+
+    requested_tools = [
+        tool
+        for call in result.tool_calls
+        if call["name"] in {"llm_requested_tool", "compose_requested_tool"}
+        for tool in call["result"].get("tools", [])
+    ]
+    assert "search_queries" in requested_tools
+    assert "read_file_mirrors" in requested_tools
+    assert "DeepSearchNeedle" in result.message
+    assert any(citation["source_path"] == "hidden/target.md" for citation in result.result["citations"])
+
+
+def test_compose_stage_can_request_multiple_tools_before_answering(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    (source / "overview.md").write_text(
+        "# ComposeToolTopic\n\nComposeToolTopic has a deferred implementation clue.\n",
+        encoding="utf-8",
+    )
+    (source / "bridge.md").write_text(
+        "# Bridge\n\nComposeBridge for ComposeToolTopic points to impl/compose.md.\n",
+        encoding="utf-8",
+    )
+    impl_dir = source / "impl"
+    impl_dir.mkdir()
+    (impl_dir / "compose.md").write_text(
+        "# Compose implementation\n\nComposeNeedle is the final compose-stage implementation detail.\n",
+        encoding="utf-8",
+    )
+    sync_tree(source, normalized)
+    client = SingleModelComposeToolClient()
+
+    result = chat(
+        normalized,
+        "Explain ComposeToolTopic.",
+        source_root=source,
+        router_client=client,
+        limit=4,
+    )
+
+    compose_tool_calls = [call for call in result.tool_calls if call["name"] == "compose_requested_tool"]
+    compose_tools = [tool for call in compose_tool_calls for tool in call["result"].get("tools", [])]
+    assert set(compose_tools) == {"search_queries", "read_file_mirrors"}
+    assert "ComposeNeedle" in result.message
+    assert any(citation["source_path"] == "impl/compose.md" for citation in result.result["citations"])
 
 
 def test_code_implementation_question_returns_code_block(tmp_path: Path) -> None:

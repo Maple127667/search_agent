@@ -367,6 +367,24 @@ textarea { width: 100%; min-height: 180px; resize: vertical; line-height: 1.55; 
 .chain-citation code { color: var(--code); word-break: break-word; }
 .chain-citation span { color: var(--muted); font-size: 12px; }
 .chain-citation p { margin: 0; line-height: 1.5; }
+.collector-timing {
+  margin: 12px 0 14px; padding: 12px; border: 1px solid var(--line-soft);
+  border-radius: 8px; background: rgba(255,255,255,.78);
+}
+.collector-timing header {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px;
+}
+.collector-timing h4 { margin: 0; color: var(--ink); font-size: 13px; }
+.collector-list { display: grid; gap: 7px; }
+.collector-row {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
+  padding: 9px 10px; border: 1px solid var(--line-soft); border-radius: 8px; background: #fff;
+}
+.collector-row strong { display: block; color: var(--ink); font-size: 13px; }
+.collector-row span { display: block; margin-top: 3px; color: var(--muted); font-size: 12px; }
+.collector-row code { white-space: nowrap; color: #4f86dd; background: #eef6ff; border-radius: 999px; padding: 4px 8px; }
+.collector-subrows { display: flex; flex-wrap: wrap; gap: 6px 10px; margin-top: 6px; }
+.collector-subrows span { margin: 0; }
 .compact-empty { min-height: 72px; }
 .chat-route-panel { margin-top: 0; }
 .tool-call-list { display: grid; gap: 10px; }

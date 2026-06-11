@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import configparser
 from dataclasses import asdict, dataclass
 import hashlib
@@ -10,8 +11,46 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import time
 import tomllib
 
+from .agent_protocol import (
+    AGENT_TOOL_NAMES,
+    ENTRY_TOOL_NAMES,
+    agent_tool_request_key as _llm_tool_request_key,
+    agent_tool_protocol_text as _agent_tool_protocol_text,
+    agent_tool_response_format as _agent_tool_response_format,
+    agent_tool_specs as _agent_tool_specs,
+    append_entry_tool_executed as _append_entry_tool_executed,
+    append_tool_call as _append_tool_call,
+    clean_tool_requested_path as _clean_tool_requested_path,
+    compose_answer_system_prompt as _compose_answer_system_prompt,
+    entry_for_action as _entry_for_action,
+    entry_plan_from_tool_response as _entry_plan_from_tool_response,
+    entry_tool_request_payload as _entry_tool_request_payload,
+    entry_tool_specs as _entry_tool_specs,
+    parse_agent_tool_requests as _llm_tool_requests,
+    redact_args as _redact_args,
+    renumber_tool_calls as _renumber_tool_calls,
+    tool_result as _tool_result,
+    tool_scheduler_system_prompt as _tool_scheduler_system_prompt,
+)
+from .agent_runtime import (
+    AgentAnswerPreparation,
+    AgentComposeResult,
+    AgentPlanningResult,
+    AgentToolContext,
+    AgentToolExecutor,
+    AgentToolLoopResult,
+    AgentToolRoundResult,
+    AgentToolState,
+    EvidenceCollectionResult,
+    append_agent_tool_request,
+    append_agent_tool_stop,
+    merge_file_evidence_records as _merge_file_evidence_records,
+    run_agent_tool_loop,
+    stopped_tool_round,
+)
 from .indexer import INDEX_FILENAME, build_index, inspect_path
 from .llm import ChatClient
 from .memory import save_agent_file, save_memory, save_query_expansion
@@ -52,7 +91,6 @@ ENGLISH_QUERY_STOPWORDS = {
     "with",
 }
 
-
 @dataclass(frozen=True, slots=True)
 class ChatResult:
     message: str
@@ -85,9 +123,10 @@ def chat(
     if not message:
         raise ValueError("message cannot be empty")
     conversation_context = _history_context(history or [])
+    agent_client = router_client or answer_client
     plan = _coerce_plan(
-        _llm_plan(router_client, message, conversation_context=conversation_context or None)
-        if router_client
+        _llm_plan(agent_client, message, conversation_context=conversation_context or None)
+        if agent_client
         else _heuristic_plan(message),
         message,
     )
@@ -100,14 +139,22 @@ def chat(
         {
             "round": 0,
             "name": "select_entry",
-            "args": {"message": message},
+            "args": {"message": _redact_message_for_log(message)},
             "result": {"entry": _entry_for_action(action), "action": action, "args": _redact_args(args)},
         }
     ]
+    tool_calls.append(
+        {
+            "round": len(tool_calls),
+            "name": "agent_entry_tool_request",
+            "args": {"available_tools": ENTRY_TOOL_NAMES},
+            "result": _entry_tool_request_payload(action, args),
+        }
+    )
     root = Path(normalized_root).resolve()
     source = Path(source_root).resolve() if source_root else None
     storage_plan = (
-        _plan_storage(action, args, message, client=router_client, preferred_category=storage_directory)
+        _plan_storage(action, args, message, client=agent_client, preferred_category=storage_directory)
         if action in {"save_secret", "save_file", "save_memory", "save_knowledge"}
         else {}
     )
@@ -119,17 +166,20 @@ def chat(
                 "args": {"action": action},
                 "result": storage_plan,
             }
-        )
+    )
 
     if action == "conversation":
-        message_text = _conversation_response(message, answer_client)
-        tool_calls.append(
-            {
-                "round": 1,
-                "name": "compose_message",
-                "args": {"message": message, "use_llm": answer_client is not None},
-                "result": {"answer_chars": len(message_text)},
-            }
+        message_text = _conversation_response(message, agent_client)
+        _append_tool_call(
+            tool_calls,
+            "compose_message",
+            {"message": message, "use_llm": agent_client is not None},
+            {"answer_chars": len(message_text)},
+        )
+        _append_entry_tool_executed(
+            tool_calls,
+            "conversation",
+            {"answer_chars": len(message_text), "citation_count": 0, "tool_count": 0},
         )
         result = {
             "answer": message_text,
@@ -148,7 +198,8 @@ def chat(
             scope=str(args.get("scope") or storage_plan.get("category") or "general"),
             tags=_dedupe_strings([*_string_list(args.get("tags")), *_string_list(storage_plan.get("tags"))]),
         )
-        tool_calls.append({"round": len(tool_calls), "name": "save_secret", "args": _redact_args(args), "result": _tool_result(item)})
+        _append_tool_call(tool_calls, "save_secret", _redact_args(args), _tool_result(item))
+        _append_entry_tool_executed(tool_calls, "save_secret", item)
         return ChatResult("已保存到敏感信息库。", action, item, tool_calls)
 
     if action == "save_knowledge":
@@ -159,8 +210,9 @@ def chat(
             note=str(args.get("note") or message),
         )
         build_index(root)
-        tool_calls.append({"round": len(tool_calls), "name": "save_query_expansion", "args": args, "result": _tool_result(item)})
-        tool_calls.append({"round": len(tool_calls), "name": "build_index", "args": {}, "result": {"ok": True}})
+        _append_tool_call(tool_calls, "save_query_expansion", args, _tool_result(item))
+        _append_tool_call(tool_calls, "build_index", {}, {"ok": True})
+        _append_entry_tool_executed(tool_calls, "save_knowledge", item)
         return ChatResult("已保存为检索扩展知识。", action, item, tool_calls)
 
     if action == "save_file":
@@ -171,8 +223,9 @@ def chat(
             tags=_dedupe_strings([*_string_list(args.get("tags")), *_string_list(storage_plan.get("tags"))]),
         )
         build_index(root)
-        tool_calls.append({"round": len(tool_calls), "name": "save_file", "args": args, "result": _tool_result(item)})
-        tool_calls.append({"round": len(tool_calls), "name": "build_index", "args": {}, "result": {"ok": True}})
+        _append_tool_call(tool_calls, "save_file", args, _tool_result(item))
+        _append_tool_call(tool_calls, "build_index", {}, {"ok": True})
+        _append_entry_tool_executed(tool_calls, "save_file", item)
         return ChatResult(f"已保存文件：{item['path']}", action, item, tool_calls)
 
     if action == "save_memory":
@@ -185,17 +238,23 @@ def chat(
             tags=_dedupe_strings([*_string_list(args.get("tags")), *_string_list(storage_plan.get("tags"))]),
         )
         build_index(root)
-        tool_calls.append({"round": len(tool_calls), "name": "save_memory", "args": args, "result": _tool_result(item)})
-        tool_calls.append({"round": len(tool_calls), "name": "build_index", "args": {}, "result": {"ok": True}})
+        _append_tool_call(tool_calls, "save_memory", args, _tool_result(item))
+        _append_tool_call(tool_calls, "build_index", {}, {"ok": True})
+        _append_entry_tool_executed(tool_calls, "save_memory", item)
         return ChatResult("已保存为长期记忆。", action, item, tool_calls)
 
     if action in {"search", "send_file"}:
         query = str(args.get("query") or message)
         hits = retrieve(root, query, limit=int(args.get("limit") or limit))
-        tool_calls.append({"round": 1, "name": "retrieve", "args": {"query": query, "limit": int(args.get("limit") or limit)}, "result": _hits_result(hits)})
+        _append_tool_call(tool_calls, "retrieve", {"query": query, "limit": int(args.get("limit") or limit)}, _hits_result(hits))
         result: dict[str, Any] = {"hits": [asdict(hit) for hit in hits], "count": len(hits)}
         if action == "send_file":
             result["files"] = _file_candidates(hits)
+        _append_entry_tool_executed(
+            tool_calls,
+            action,
+            {"query": query, "count": len(hits), "file_count": len(result.get("files") or [])},
+        )
         return ChatResult(
             f"找到 {len(hits)} 条相关证据。" if action == "search" else f"找到 {len(result['files'])} 个候选文件。",
             action,
@@ -208,12 +267,26 @@ def chat(
         root,
         question,
         source_root=source,
-        client=answer_client,
+        client=agent_client,
         web_search_client=web_search_client,
         conversation_context=conversation_context or None,
         limit=int(args.get("limit") or limit),
     )
-    return ChatResult(answer_result["answer"], "answer", answer_result, [*tool_calls, *answer_tools])
+    combined_tool_calls = [*tool_calls, *answer_tools]
+    _append_entry_tool_executed(
+        combined_tool_calls,
+        "answer",
+        {
+            "answer_chars": len(str(answer_result.get("answer") or "")),
+            "citation_count": len(answer_result.get("citations") or []),
+            "hit_count": len(answer_result.get("hits") or []),
+            "tool_count": len(answer_tools),
+            "timing": answer_result.get("timing") or {},
+        },
+    )
+    answer_result["tool_calls"] = combined_tool_calls
+    _renumber_tool_calls(combined_tool_calls)
+    return ChatResult(answer_result["answer"], "answer", answer_result, combined_tool_calls)
 
 
 def _history_context(history: list[dict[str, Any]]) -> dict[str, Any]:
@@ -367,16 +440,17 @@ def _llm_plan(client: ChatClient | None, message: str, *, conversation_context: 
                 {
                     "role": "system",
                     "content": (
-                        "Route the user message to one tool. Return strict JSON only: "
-                        "{\"action\":\"conversation|answer|search|send_file|save_memory|save_file|save_secret|save_knowledge\", \"args\":{...}}. "
+                        "Route the user message to one entry tool. Return strict JSON only. "
+                        "Preferred schema: {\"needs_tools\":true,\"tool_requests\":[{\"tool\":\"conversation|answer|search|send_file|save_memory|save_file|save_secret|save_knowledge\",\"arguments\":{...},\"reason\":\"...\"}]}. "
+                        "Legacy schema is still accepted: {\"action\":\"conversation|answer|search|send_file|save_memory|save_file|save_secret|save_knowledge\", \"args\":{...}}. "
                         "Use save_secret for API keys, tokens, passwords, sk-* values, or credentials. "
                         "Use save_knowledge when the user teaches retrieval synonyms, aliases, query expansion rules, or says one term should be searched as another; args should include triggers and terms arrays. "
                         "Use save_file only when the user asks to create/save a named .md/.json/.txt file. "
                         "Use save_memory for durable preferences, facts, decisions, and notes. "
-                        "Use conversation for greetings, capability questions, casual chat, and non-knowledge-base discussion. "
+                        "Use conversation for greetings, capability questions, casual chat, general knowledge questions, advice, reasoning, and any non-knowledge-base discussion that does not need local files. "
                         "Use send_file when the user asks to send, export, download, or return a file. "
                         "Use search only for explicit evidence-search commands like '只搜索', '只列出证据', or '检索一下'. "
-                        "If the user asks a question, asks to summarize/analyze/explain, or mentions uploaded files, use answer. "
+                        "Use answer only when the user asks about local files, uploaded attachments, project/codebase contents, saved memories, evidence, citations, or explicitly asks to search/summarize/analyze the local knowledge base. "
                         "The current message is the final instruction. Context is only reference for follow-ups, pronouns, and omitted subjects; "
                         "never let context override or replace the current message."
                     ),
@@ -387,6 +461,7 @@ def _llm_plan(client: ChatClient | None, message: str, *, conversation_context: 
                         {
                             "current_message": message,
                             "context": _planning_context(conversation_context),
+                            "available_tools": _entry_tool_specs(),
                         },
                         ensure_ascii=False,
                     ),
@@ -398,7 +473,10 @@ def _llm_plan(client: ChatClient | None, message: str, *, conversation_context: 
         parsed = _parse_json_object(response)
     except Exception:
         return _heuristic_plan(message)
-    if parsed.get("action") not in {"conversation", "answer", "search", "send_file", "save_memory", "save_file", "save_secret", "save_knowledge"}:
+    planned = _entry_plan_from_tool_response(parsed)
+    if planned:
+        return planned
+    if parsed.get("action") not in set(ENTRY_TOOL_NAMES):
         return _heuristic_plan(message)
     return parsed
 
@@ -466,26 +544,14 @@ def _heuristic_plan(message: str) -> dict[str, Any]:
 
 def _coerce_plan(plan: dict[str, Any], message: str) -> dict[str, Any]:
     action = str(plan.get("action") or "answer")
+    if action not in set(ENTRY_TOOL_NAMES):
+        return _heuristic_plan(message)
     if action in {"answer", "search"} and _is_conversation_request(message):
         return {"action": "conversation", "args": {"message": message}}
     if action == "search" and not _is_pure_search_request(message):
         args = plan.get("args") if isinstance(plan.get("args"), dict) else {}
         return {"action": "answer", "args": {"question": str(args.get("query") or args.get("question") or message)}}
     return plan
-
-
-def _entry_for_action(action: str) -> str:
-    if action == "conversation":
-        return "native_chat"
-    if action == "answer":
-        return "file_qa"
-    if action in {"save_secret", "save_file", "save_memory", "save_knowledge"}:
-        return "storage"
-    if action == "send_file":
-        return "send_file"
-    if action == "search":
-        return "search_only"
-    return "file_qa"
 
 
 def _plan_storage(
@@ -1021,7 +1087,204 @@ def _answer_with_tool_loop(
     web_search_client: WebSearchClient | None = None,
     conversation_context: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    agent_started = time.perf_counter()
     tool_calls: list[dict[str, Any]] = []
+    plan = _prepare_agent_planning(
+        root,
+        question,
+        tool_calls,
+        client=client,
+        limit=limit,
+        web_search_client=web_search_client,
+        conversation_context=conversation_context,
+    )
+    display_question = plan.display_question
+    question = plan.question
+    context_prompt = plan.context_prompt
+    context_hits = plan.context_hits
+    analysis = plan.analysis
+    project_map = plan.project_map
+    queries = plan.queries
+    web_results = plan.web_results
+    initial_tool_decision = plan.initial_tool_decision
+
+    collected, initial_web_results = _run_initial_agent_evidence(
+        root,
+        plan,
+        tool_calls,
+        source_root=source_root,
+        web_search_client=web_search_client,
+        limit=limit,
+    )
+    web_results.extend(initial_web_results)
+    merged = collected.merged
+    candidate_files = collected.candidate_files
+    file_mirror_evidence = collected.file_mirror_evidence
+    collector_batches = collected.collector_batches
+    collection_elapsed_ms = collected.collection_elapsed_ms
+    collector_sum_ms = collected.collector_sum_ms
+
+    aggregation = _run_deterministic_aggregation(
+        root,
+        display_question,
+        question,
+        analysis,
+        merged,
+        tool_calls,
+        source_root=source_root,
+        limit=limit,
+    )
+
+    ranked_state = _rank_and_check_coverage(
+        question,
+        analysis,
+        merged,
+        tool_calls,
+        candidate_files=candidate_files,
+        file_mirror_evidence=file_mirror_evidence,
+        limit=limit,
+    )
+    supplement_state = _run_coverage_supplement_loop(
+        root,
+        question,
+        analysis,
+        merged,
+        tool_calls,
+        ranked_state,
+        limit=limit,
+    )
+    hits = supplement_state.hits
+    coverage = supplement_state.coverage
+    candidate_files = supplement_state.candidate_files
+    candidate_source_paths = supplement_state.candidate_source_paths
+    high_value_candidate_sources = supplement_state.high_value_candidate_sources
+    file_mirror_evidence = supplement_state.file_mirror_evidence
+
+    if client is not None and (hits or merged):
+        agent_tool_state = AgentToolState(
+            hits=hits,
+            coverage=coverage,
+            candidate_files=candidate_files,
+            candidate_source_paths=candidate_source_paths,
+            high_value_candidate_sources=high_value_candidate_sources,
+            file_mirror_evidence=file_mirror_evidence,
+        )
+        llm_loop = _run_llm_evidence_tool_loop(
+            root,
+            question,
+            analysis,
+            merged,
+            tool_calls,
+            agent_tool_state,
+            client=client,
+            limit=limit,
+            source_root=source_root,
+            web_search_client=web_search_client,
+        )
+        web_results.extend(llm_loop.web_results)
+        agent_tool_state = llm_loop.state
+        hits = agent_tool_state.hits
+        coverage = agent_tool_state.coverage
+        candidate_files = agent_tool_state.candidate_files
+        candidate_source_paths = agent_tool_state.candidate_source_paths
+        high_value_candidate_sources = agent_tool_state.high_value_candidate_sources
+        file_mirror_evidence = agent_tool_state.file_mirror_evidence
+
+    answer_preparation = _prepare_agent_answer_context(
+        root,
+        question,
+        analysis,
+        hits,
+        project_map,
+        web_results,
+        tool_calls,
+        source_root=source_root,
+        limit=limit,
+    )
+    read_only_checks = answer_preparation.read_only_checks
+
+    compose_result = _compose_agent_answer_stage(
+        root,
+        question,
+        display_question,
+        analysis,
+        merged,
+        tool_calls,
+        AgentToolState(
+            hits=hits,
+            coverage=coverage,
+            candidate_files=candidate_files,
+            candidate_source_paths=candidate_source_paths,
+            high_value_candidate_sources=high_value_candidate_sources,
+            file_mirror_evidence=file_mirror_evidence,
+        ),
+        client=client,
+        queries=queries,
+        aggregation=aggregation,
+        read_only_checks=read_only_checks,
+        web_results=web_results,
+        project_map=project_map,
+        limit=limit,
+        source_root=source_root,
+        web_search_client=web_search_client,
+    )
+    answer_text = compose_result.answer_text
+    web_results.extend(compose_result.web_results)
+    agent_tool_state = compose_result.state
+    hits = agent_tool_state.hits
+    coverage = agent_tool_state.coverage
+    candidate_files = agent_tool_state.candidate_files
+    candidate_source_paths = agent_tool_state.candidate_source_paths
+    high_value_candidate_sources = agent_tool_state.high_value_candidate_sources
+    file_mirror_evidence = agent_tool_state.file_mirror_evidence
+    compose_elapsed_ms = compose_result.elapsed_ms
+    tool_calls.append(
+        {
+            "round": len(tool_calls) + 1,
+            "name": "compose_answer",
+            "args": {"evidence_count": len(hits), "use_llm": client is not None},
+            "result": {"answer_chars": len(answer_text), "elapsed_ms": compose_elapsed_ms},
+        }
+    )
+
+    citations = _citations(hits)
+    split_answer = _split_answer_for_display(answer_text, citations, hits, tool_calls)
+    agent_total_ms = _elapsed_ms(agent_started)
+    return (
+        {
+            "question": display_question,
+            "contextualized_question": context_prompt,
+            "answer": answer_text,
+            **split_answer,
+            "citations": citations,
+            "web_citations": [_web_result_preview(item, max_text=220) for item in web_results[:5]],
+            "hits": [asdict(hit) for hit in hits],
+            "file_evidence": file_mirror_evidence,
+            "read_only_checks": read_only_checks,
+            "tool_calls": tool_calls,
+            "query_plan": queries,
+            "collector_batches": collector_batches,
+            "timing": {
+                "agent_total_ms": agent_total_ms,
+                "collection_ms": collection_elapsed_ms,
+                "collector_sum_ms": collector_sum_ms,
+                "compose_ms": compose_elapsed_ms,
+            },
+        },
+        tool_calls,
+    )
+
+
+def _prepare_agent_planning(
+    root: Path,
+    question: str,
+    tool_calls: list[dict[str, Any]],
+    *,
+    client: ChatClient | None,
+    limit: int,
+    web_search_client: WebSearchClient | None = None,
+    conversation_context: dict[str, Any] | None = None,
+) -> AgentPlanningResult:
     display_question = question
     context_prompt = ""
     context_hits: list[SearchHit] = []
@@ -1043,7 +1306,17 @@ def _answer_with_tool_loop(
         )
     if context_prompt:
         question = _contextualized_retrieval_question(display_question, conversation_context)
-    analysis = _analyze_question(question, client=client)
+    bootstrap = _llm_bootstrap_agent(client, question, conversation_context=conversation_context) if client is not None else {}
+    if bootstrap:
+        tool_calls.append(
+            {
+                "round": len(tool_calls) + 1,
+                "name": "agent_bootstrap",
+                "args": {"available_tools": AGENT_TOOL_NAMES},
+                "result": bootstrap,
+            }
+        )
+    analysis = bootstrap.get("analysis") if isinstance(bootstrap.get("analysis"), dict) else _analyze_question(question, client=client)
     if conversation_context and analysis.get("intent") == "list" and not (
         _asks_file_inventory(display_question) or _asks_symbol_inventory(display_question)
     ):
@@ -1051,17 +1324,15 @@ def _answer_with_tool_loop(
     tool_calls.append({"round": len(tool_calls) + 1, "name": "analyze_question", "args": {"question": question}, "result": analysis})
     project_map = _project_map(root, question, analysis)
     tool_calls.append({"round": len(tool_calls) + 1, "name": "project_map", "args": {"question": question}, "result": project_map})
-    queries = _plan_queries(question, client=client, analysis=analysis)
+    bootstrap_queries = _string_list(bootstrap.get("queries"))
+    queries = bootstrap_queries or _plan_queries(question, client=client, analysis=analysis)
     tool_calls.append({"round": len(tool_calls) + 1, "name": "plan_queries", "args": {"question": question, "analysis": analysis}, "result": {"queries": queries}})
     queries = _expand_queries(root, question, queries, project_map, analysis)
     web_results: list[WebSearchResult] = []
-    web_expansion_terms: list[str] = []
-    web_blocked_reason = ""
     if web_search_client is not None:
         web_expansion = _web_search_for_expansion(web_search_client, question, queries)
         web_results = web_expansion["results"]
         web_expansion_terms = web_expansion["terms"]
-        web_blocked_reason = web_expansion.get("blocked_reason", "")
         if web_expansion_terms:
             queries = _dedupe_queries([*queries, " ".join(web_expansion_terms[:12])], limit=10)
         tool_calls.append(
@@ -1072,7 +1343,7 @@ def _answer_with_tool_loop(
                 "result": {
                     "count": len(web_results),
                     "terms": web_expansion_terms[:24],
-                    "blocked_reason": web_blocked_reason,
+                    "blocked_reason": web_expansion.get("blocked_reason", ""),
                     "results": [_web_result_preview(item) for item in web_results[:5]],
                 },
             }
@@ -1086,122 +1357,143 @@ def _answer_with_tool_loop(
         }
     )
 
-    merged: dict[str, SearchHit] = {}
-    for hit in context_hits:
-        merged[hit.chunk_id] = hit
-    for query in queries:
-        hits = retrieve(root, query, limit=max(3, min(limit, 12)))
-        hits = _score_collected_hits("retrieve", question, analysis, hits, query=query)
+    initial_tool_decision: dict[str, Any] = {}
+    bootstrap_tool_decision = bootstrap.get("tool_decision") if isinstance(bootstrap.get("tool_decision"), dict) else {}
+    if bootstrap_tool_decision:
+        initial_tool_decision = bootstrap_tool_decision
         tool_calls.append(
             {
                 "round": len(tool_calls) + 1,
-                "name": "retrieve",
-                "args": {"query": query, "limit": max(3, min(limit, 12))},
-                "result": _hits_result(hits),
+                "name": "agent_initial_tool_request",
+                "args": {"available_tools": AGENT_TOOL_NAMES, "source": "agent_bootstrap"},
+                "result": initial_tool_decision,
             }
         )
-        for hit in hits:
-            current = merged.get(hit.chunk_id)
-            if current is None or hit.score > current.score:
-                merged[hit.chunk_id] = hit
-
-    source_grep_hits, source_grep_result = _source_grep_evidence(
-        root,
-        source_root,
-        question,
-        analysis,
-        queries,
-        limit=max(limit, 20),
-    )
-    source_grep_hits = _score_collected_hits("source_grep", question, analysis, source_grep_hits)
-    for hit in source_grep_hits:
-        current = merged.get(hit.chunk_id)
-        if current is None or hit.score > current.score:
-            merged[hit.chunk_id] = hit
-    if source_root is not None:
+    elif client is not None:
+        initial_tool_decision = _llm_select_initial_tools(
+            client,
+            question,
+            analysis=analysis,
+            queries=queries,
+            project_map=project_map,
+            conversation_context=conversation_context,
+        )
         tool_calls.append(
             {
                 "round": len(tool_calls) + 1,
-                "name": "source_grep",
-                "args": {"policy": "read-only source_root text scan", "limit": max(limit, 20)},
-                "result": source_grep_result,
+                "name": "agent_initial_tool_request",
+                "args": {"available_tools": AGENT_TOOL_NAMES},
+                "result": initial_tool_decision,
             }
         )
-
-    mentioned_hits = _read_mentioned_files(root, question, source_root=source_root, limit=max(limit, 20))
-    mentioned_hits = _score_collected_hits("read_mentioned_files", question, analysis, mentioned_hits)
-    for hit in mentioned_hits:
-        current = merged.get(hit.chunk_id)
-        if current is None or hit.score > current.score:
-            merged[hit.chunk_id] = hit
-    tool_calls.append(
-        {
-            "round": len(tool_calls) + 1,
-            "name": "read_mentioned_files",
-            "args": {"question": question, "limit": max(limit, 20)},
-            "result": {"count": len(mentioned_hits), "evidence": [_evidence_preview(hit) for hit in mentioned_hits[:10]]},
-        }
+    return AgentPlanningResult(
+        display_question=display_question,
+        question=question,
+        context_prompt=context_prompt,
+        context_hits=context_hits,
+        analysis=analysis,
+        project_map=project_map,
+        queries=queries,
+        web_results=web_results,
+        initial_tool_decision=initial_tool_decision,
     )
 
-    candidate_hits, candidate_files = _list_candidate_files(root, question, list(merged.values()), analysis, limit=max(limit, 20))
-    candidate_hits = _score_collected_hits("list_candidate_files", question, analysis, candidate_hits)
-    for hit in candidate_hits:
-        current = merged.get(hit.chunk_id)
-        if current is None or hit.score > current.score:
-            merged[hit.chunk_id] = hit
+
+def _run_initial_agent_evidence(
+    root: Path,
+    plan: AgentPlanningResult,
+    tool_calls: list[dict[str, Any]],
+    *,
+    source_root: Path | None = None,
+    web_search_client: WebSearchClient | None = None,
+    limit: int,
+) -> tuple[EvidenceCollectionResult, list[WebSearchResult]]:
+    initial_requests = _llm_tool_requests(plan.initial_tool_decision)
+    if initial_requests:
+        merged = {hit.chunk_id: hit for hit in plan.context_hits}
+        initial_started = time.perf_counter()
+        initial_hits, initial_files, initial_web_results, initial_execution = _execute_llm_tool_requests(
+            root,
+            plan.question,
+            initial_requests,
+            analysis=plan.analysis,
+            limit=max(limit, 8),
+            source_root=source_root,
+            web_search_client=web_search_client,
+        )
+        _merge_hits(merged, initial_hits)
+        candidate_files = _merge_candidate_files([], initial_files)
+        collector_batches = [
+            batch
+            for collection in initial_execution.get("collections", [])
+            if isinstance(collection, dict)
+            for batch in collection.get("collectors", [])
+            if isinstance(batch, dict)
+        ]
+        collection_elapsed_ms = _elapsed_ms(initial_started)
+        tool_calls.append(
+            {
+                "round": len(tool_calls) + 1,
+                "name": "agent_initial_requested_tool",
+                "args": {"request_count": len(initial_requests)},
+                "result": initial_execution,
+            }
+        )
+        return (
+            EvidenceCollectionResult(
+                merged=merged,
+                candidate_files=candidate_files,
+                file_mirror_evidence=initial_files,
+                collector_batches=collector_batches,
+                tool_calls=[],
+                collection_elapsed_ms=collection_elapsed_ms,
+                collector_sum_ms=sum(int(batch.get("elapsed_ms") or 0) for batch in collector_batches),
+            ),
+            initial_web_results,
+        )
+
     tool_calls.append(
         {
             "round": len(tool_calls) + 1,
-            "name": "list_candidate_files",
-            "args": {
-                "subject": analysis.get("subject"),
-                "intent": analysis.get("intent"),
-                "limit": max(limit, 20),
+            "name": "agent_initial_tool_fallback",
+            "args": {"available_tools": AGENT_TOOL_NAMES},
+            "result": {
+                "tool": "collect_evidence",
+                "reason": "no valid initial tool request; use default evidence collection for compatibility",
+                "queries": plan.queries,
             },
-            "result": {"count": len(candidate_files), "files": candidate_files[:20]},
         }
     )
-
-    inspect_hits, inspections = _inspect_candidate_files(root, question, candidate_files, analysis, limit=max(limit, 12))
-    inspect_hits = _score_collected_hits("inspect_candidate_files", question, analysis, inspect_hits)
-    for hit in inspect_hits:
-        current = merged.get(hit.chunk_id)
-        if current is None or hit.score > current.score:
-            merged[hit.chunk_id] = hit
-    tool_calls.append(
-        {
-            "round": len(tool_calls) + 1,
-            "name": "inspect_candidate_files",
-            "args": {"file_count": len(candidate_files), "limit": max(limit, 12)},
-            "result": {"count": len(inspections), "files": inspections[:12]},
-        }
+    collected = _collect_initial_evidence(
+        root,
+        plan.question,
+        plan.analysis,
+        plan.queries,
+        source_root=source_root,
+        context_hits=plan.context_hits,
+        limit=limit,
+        round_start=len(tool_calls),
     )
+    tool_calls.extend(collected.tool_calls)
+    return collected, []
 
-    adjacent_seed_count = len(merged)
-    adjacent_terms = _dedupe_queries([str(analysis.get("subject") or ""), *_keyword_terms(question)], limit=12)
-    adjacent_hits = _read_adjacent_chunks(root, list(merged.values()), limit=max(limit, 20), terms=adjacent_terms)
-    adjacent_hits = _score_collected_hits("read_adjacent_chunks", question, analysis, adjacent_hits)
-    for hit in adjacent_hits:
-        current = merged.get(hit.chunk_id)
-        if current is None or hit.score > current.score:
-            merged[hit.chunk_id] = hit
-    tool_calls.append(
-        {
-            "round": len(tool_calls) + 1,
-            "name": "read_adjacent_chunks",
-            "args": {"seed_count": adjacent_seed_count, "limit": max(limit, 20)},
-            "result": {"count": len(adjacent_hits), "evidence": [_evidence_preview(hit) for hit in adjacent_hits[:10]]},
-        }
-    )
 
+def _run_deterministic_aggregation(
+    root: Path,
+    display_question: str,
+    question: str,
+    analysis: dict[str, Any],
+    merged: dict[str, SearchHit],
+    tool_calls: list[dict[str, Any]],
+    *,
+    source_root: Path | None = None,
+    limit: int,
+) -> dict[str, Any] | None:
     aggregation: dict[str, Any] | None = None
     if _asks_line_range(display_question):
         aggregate_hits, aggregation = _aggregate_line_range(root, display_question, source_root=source_root, limit=max(limit, 20))
         aggregate_hits = _score_collected_hits("aggregate_evidence", question, analysis, aggregate_hits)
-        for hit in aggregate_hits:
-            current = merged.get(hit.chunk_id)
-            if current is None or hit.score > current.score:
-                merged[hit.chunk_id] = hit
+        _merge_aggregate_hits(merged, aggregate_hits, replace_on_equal=False)
         tool_calls.append(
             {
                 "round": len(tool_calls) + 1,
@@ -1213,10 +1505,7 @@ def _answer_with_tool_loop(
     elif analysis.get("intent") == "count":
         aggregate_hits, aggregation = _aggregate_count(root, question, list(merged.values()), analysis, limit=max(limit, 50))
         aggregate_hits = _score_collected_hits("aggregate_evidence", question, analysis, aggregate_hits)
-        for hit in aggregate_hits:
-            current = merged.get(hit.chunk_id)
-            if current is None or hit.score >= current.score:
-                merged[hit.chunk_id] = hit
+        _merge_aggregate_hits(merged, aggregate_hits, replace_on_equal=True)
         tool_calls.append(
             {
                 "round": len(tool_calls) + 1,
@@ -1232,10 +1521,7 @@ def _answer_with_tool_loop(
     elif analysis.get("intent") == "list" and _asks_file_inventory(question):
         aggregate_hits, aggregation = _aggregate_file_inventory(root, question, limit=max(limit, 50))
         aggregate_hits = _score_collected_hits("aggregate_evidence", question, analysis, aggregate_hits)
-        for hit in aggregate_hits:
-            current = merged.get(hit.chunk_id)
-            if current is None or hit.score > current.score:
-                merged[hit.chunk_id] = hit
+        _merge_aggregate_hits(merged, aggregate_hits, replace_on_equal=False)
         tool_calls.append(
             {
                 "round": len(tool_calls) + 1,
@@ -1251,10 +1537,7 @@ def _answer_with_tool_loop(
     elif analysis.get("intent") == "list" and _asks_symbol_inventory(question):
         aggregate_hits, aggregation = _aggregate_symbol_inventory(root, question, limit=max(limit, 50))
         aggregate_hits = _score_collected_hits("aggregate_evidence", question, analysis, aggregate_hits)
-        for hit in aggregate_hits:
-            current = merged.get(hit.chunk_id)
-            if current is None or hit.score > current.score:
-                merged[hit.chunk_id] = hit
+        _merge_aggregate_hits(merged, aggregate_hits, replace_on_equal=False)
         tool_calls.append(
             {
                 "round": len(tool_calls) + 1,
@@ -1267,9 +1550,434 @@ def _answer_with_tool_loop(
                 "result": aggregation,
             }
         )
+    return aggregation
 
-    candidate_source_paths = _candidate_source_paths(candidate_files)
-    high_value_candidate_sources = _high_value_candidate_sources(candidate_files)
+
+def _merge_aggregate_hits(merged: dict[str, SearchHit], hits: list[SearchHit], *, replace_on_equal: bool) -> None:
+    for hit in hits:
+        current = merged.get(hit.chunk_id)
+        if current is None or hit.score > current.score or (replace_on_equal and hit.score == current.score):
+            merged[hit.chunk_id] = hit
+
+
+def _collect_initial_evidence(
+    root: Path,
+    question: str,
+    analysis: dict[str, Any],
+    queries: list[str],
+    *,
+    source_root: Path | None,
+    context_hits: list[SearchHit],
+    limit: int,
+    round_start: int,
+) -> EvidenceCollectionResult:
+    merged: dict[str, SearchHit] = {}
+    for hit in context_hits:
+        merged[hit.chunk_id] = hit
+    tool_calls: list[dict[str, Any]] = []
+    next_round = round_start
+
+    def add_tool_call(name: str, args: dict[str, Any], result: dict[str, Any]) -> None:
+        nonlocal next_round
+        next_round += 1
+        tool_calls.append({"round": next_round, "name": name, "args": args, "result": result})
+
+    collector_batches: list[dict[str, Any]] = []
+    collector_batch_started = time.perf_counter()
+
+    retrieve_started = time.perf_counter()
+    retrieve_results = _parallel_retrieve_queries(root, question, analysis, queries, limit=max(3, min(limit, 12)))
+    query_file_candidates = _merge_query_file_candidates(retrieve_results)
+    collector_batches.append(
+        _collector_batch_result(
+            "retrieve",
+            retrieve_started,
+            parallel=len(queries) > 1,
+            worker_count=min(len(queries), 6) if queries else 0,
+            query_count=len(queries),
+            hit_count=sum(len(item["hits"]) for item in retrieve_results),
+            file_count=len(query_file_candidates),
+            error_count=sum(1 for item in retrieve_results if item["result"].get("error")),
+        )
+    )
+    for item in retrieve_results:
+        add_tool_call(
+            "retrieve",
+            {"query": item["query"], "limit": item["limit"], "parallel": item["parallel"]},
+            item["result"],
+        )
+        _merge_hits(merged, item["hits"])
+
+    read_collectors_started = time.perf_counter()
+    source_grep_hits, source_grep_result, mentioned_hits, mentioned_result, read_batch = _parallel_read_collectors(
+        root,
+        question,
+        analysis,
+        queries,
+        source_root=source_root,
+        limit=max(limit, 20),
+    )
+    collector_batches.append(
+        {
+            **read_batch,
+            "elapsed_ms": _elapsed_ms(read_collectors_started),
+            "collectors": [
+                {
+                    "collector": "source_grep",
+                    "elapsed_ms": source_grep_result.get("elapsed_ms", 0),
+                    "hit_count": len(source_grep_hits),
+                    "enabled": source_root is not None,
+                },
+                {
+                    "collector": "read_mentioned_files",
+                    "elapsed_ms": mentioned_result.get("elapsed_ms", 0),
+                    "hit_count": len(mentioned_hits),
+                    "enabled": True,
+                },
+            ],
+        }
+    )
+    _merge_hits(merged, source_grep_hits)
+    if source_root is not None:
+        add_tool_call(
+            "source_grep",
+            {"policy": "read-only source_root text scan", "limit": max(limit, 20), "parallel": True},
+            source_grep_result,
+        )
+
+    _merge_hits(merged, mentioned_hits)
+    add_tool_call(
+        "read_mentioned_files",
+        {"question": question, "limit": max(limit, 20), "parallel": True},
+        {**mentioned_result, "evidence": [_evidence_preview(hit) for hit in mentioned_hits[:10]]},
+    )
+
+    candidate_started = time.perf_counter()
+    candidate_hits, candidate_files = _list_candidate_files(root, question, list(merged.values()), analysis, limit=max(limit, 20))
+    candidate_files = _merge_candidate_files(candidate_files, query_file_candidates)
+    candidate_hits = _score_collected_hits("list_candidate_files", question, analysis, candidate_hits)
+    candidate_elapsed = _elapsed_ms(candidate_started)
+    collector_batches.append(
+        {
+            "collector": "list_candidate_files",
+            "elapsed_ms": candidate_elapsed,
+            "parallel": False,
+            "worker_count": 1,
+            "hit_count": len(candidate_hits),
+            "file_count": len(candidate_files),
+        }
+    )
+    _merge_hits(merged, candidate_hits)
+    add_tool_call(
+        "list_candidate_files",
+        {
+            "subject": analysis.get("subject"),
+            "intent": analysis.get("intent"),
+            "limit": max(limit, 20),
+        },
+        {"count": len(candidate_files), "files": candidate_files[:20], "elapsed_ms": candidate_elapsed},
+    )
+
+    inspect_started = time.perf_counter()
+    inspect_hits, inspections = _inspect_candidate_files(root, question, candidate_files, analysis, limit=max(limit, 12))
+    inspect_hits = _score_collected_hits("inspect_candidate_files", question, analysis, inspect_hits)
+    inspect_elapsed = _elapsed_ms(inspect_started)
+    collector_batches.append(
+        {
+            "collector": "inspect_candidate_files",
+            "elapsed_ms": inspect_elapsed,
+            "parallel": len(candidate_files) > 1,
+            "worker_count": min(len(candidate_files[: max(limit, 12)]), 6),
+            "hit_count": len(inspect_hits),
+            "file_count": len(inspections),
+        }
+    )
+    _merge_hits(merged, inspect_hits)
+    add_tool_call(
+        "inspect_candidate_files",
+        {"file_count": len(candidate_files), "limit": max(limit, 12), "parallel": len(candidate_files) > 1},
+        {"count": len(inspections), "files": inspections[:12], "elapsed_ms": inspect_elapsed},
+    )
+
+    file_mirror_started = time.perf_counter()
+    file_mirror_hits, file_mirror_evidence = _read_file_mirrors(root, question, candidate_files, analysis, limit=max(limit, 20))
+    file_mirror_elapsed = _elapsed_ms(file_mirror_started)
+    collector_batches.append(
+        {
+            "collector": "read_file_mirrors",
+            "elapsed_ms": file_mirror_elapsed,
+            "parallel": len(candidate_files) > 1,
+            "worker_count": min(len(candidate_files[: max(limit, 20)]), 6),
+            "hit_count": len(file_mirror_hits),
+            "file_count": len(file_mirror_evidence),
+        }
+    )
+    _merge_hits(merged, file_mirror_hits)
+    add_tool_call(
+        "read_file_mirrors",
+        {"file_count": len(candidate_files), "limit": max(limit, 20), "parallel": len(candidate_files) > 1},
+        {
+            "count": len(file_mirror_hits),
+            "files": file_mirror_evidence[:20],
+            "evidence": [_evidence_preview(hit) for hit in file_mirror_hits[:10]],
+            "elapsed_ms": file_mirror_elapsed,
+        },
+    )
+
+    collection_elapsed_ms = _elapsed_ms(collector_batch_started)
+    collector_sum_ms = sum(int(item.get("elapsed_ms") or 0) for item in collector_batches)
+    add_tool_call(
+        "collector_batch",
+        {"stage": "initial_evidence_collection", "tool": "collect_evidence"},
+        {
+            "elapsed_ms": collection_elapsed_ms,
+            "sum_elapsed_ms": collector_sum_ms,
+            "collector_count": len(collector_batches),
+            "collectors": collector_batches,
+        },
+    )
+    return EvidenceCollectionResult(
+        merged=merged,
+        candidate_files=candidate_files,
+        file_mirror_evidence=file_mirror_evidence,
+        collector_batches=collector_batches,
+        tool_calls=tool_calls,
+        collection_elapsed_ms=collection_elapsed_ms,
+        collector_sum_ms=collector_sum_ms,
+    )
+
+
+def _run_agent_tool_round(
+    root: Path,
+    question: str,
+    analysis: dict[str, Any],
+    merged: dict[str, SearchHit],
+    tool_calls: list[dict[str, Any]],
+    state: AgentToolState,
+    decision: dict[str, Any],
+    seen_requests: set[tuple[str, tuple[str, ...]]],
+    *,
+    request_event: str,
+    execute_event: str,
+    stop_event: str,
+    stage: str,
+    round_index: int,
+    limit: int,
+    source_root: Path | None = None,
+    web_search_client: WebSearchClient | None = None,
+) -> AgentToolRoundResult:
+    requests = _llm_tool_requests(decision)
+    append_agent_tool_request(tool_calls, name=request_event, round_index=round_index, decision=decision)
+    if not requests:
+        return stopped_tool_round(state)
+
+    request_key = _llm_tool_request_key(requests)
+    if request_key in seen_requests:
+        append_agent_tool_stop(
+            tool_calls,
+            name=stop_event,
+            round_index=round_index,
+            reason="repeated_tool_request",
+            extra={"request_key": list(request_key)},
+        )
+        return stopped_tool_round(state)
+    seen_requests.add(request_key)
+
+    requested_hits, requested_files, requested_web_results, execution = _execute_llm_tool_requests(
+        root,
+        question,
+        requests,
+        analysis=analysis,
+        limit=max(limit, 8),
+        source_root=source_root,
+        web_search_client=web_search_client,
+    )
+    tool_calls.append(
+        {
+            "round": len(tool_calls) + 1,
+            "name": execute_event,
+            "args": {"round": round_index, "request_count": len(requests)},
+            "result": execution,
+        }
+    )
+    if not requested_hits and not requested_web_results:
+        return stopped_tool_round(state, executed=True)
+
+    for hit in requested_hits:
+        current = merged.get(hit.chunk_id)
+        if current is None or hit.score > current.score:
+            merged[hit.chunk_id] = hit
+
+    candidate_files = state.candidate_files
+    candidate_source_paths = state.candidate_source_paths
+    high_value_candidate_sources = state.high_value_candidate_sources
+    file_mirror_evidence = state.file_mirror_evidence
+    if requested_hits:
+        candidate_source_paths = _dedupe_queries(
+            [*candidate_source_paths, *[hit.source_path for hit in requested_hits if hit.source_path]],
+            limit=80,
+        )
+    if requested_files:
+        candidate_files = _merge_candidate_files(candidate_files, requested_files)
+        candidate_source_paths = _dedupe_queries(
+            [*_candidate_source_paths(candidate_files), *[hit.source_path for hit in requested_hits if hit.source_path]],
+            limit=80,
+        )
+        high_value_candidate_sources = _high_value_candidate_sources(candidate_files)
+        file_mirror_evidence = _merge_file_evidence_records(file_mirror_evidence, requested_files)
+
+    ranked_state = _rank_and_check_coverage(
+        question,
+        analysis,
+        merged,
+        tool_calls,
+        candidate_files=candidate_files,
+        file_mirror_evidence=file_mirror_evidence,
+        limit=limit,
+        candidate_source_paths=candidate_source_paths,
+        high_value_candidate_sources=high_value_candidate_sources,
+        stage=stage,
+        round_index=round_index,
+    )
+    return AgentToolRoundResult(
+        state=ranked_state,
+        executed=True,
+        added_evidence=True,
+        stop=False,
+        web_results=requested_web_results,
+    )
+
+
+def _run_coverage_supplement_loop(
+    root: Path,
+    question: str,
+    analysis: dict[str, Any],
+    merged: dict[str, SearchHit],
+    tool_calls: list[dict[str, Any]],
+    initial_state: AgentToolState,
+    *,
+    limit: int,
+) -> AgentToolState:
+    coverage = initial_state.coverage
+    hits = initial_state.hits
+    supplement_round_limit = _supplement_round_limit(coverage, analysis)
+    supplement_round = 0
+    seen_supplement_requests: set[tuple[str, tuple[str, ...]]] = set()
+
+    while coverage.get("should_continue") and supplement_round < supplement_round_limit:
+        supplement_round += 1
+        missing_sources = _string_list(coverage.get("missing_sources"))
+        supplement_key = (str(coverage.get("reason") or ""), tuple(sorted(missing_sources)))
+        if supplement_key in seen_supplement_requests:
+            coverage = {
+                **coverage,
+                "should_continue": False,
+                "stopped_reason": "supplement_request_repeated",
+                "supplement_rounds": supplement_round - 1,
+            }
+            _append_supplement_coverage_stop(
+                tool_calls,
+                analysis,
+                coverage,
+                limit=limit,
+                round_index=supplement_round,
+            )
+            break
+        seen_supplement_requests.add(supplement_key)
+        supplement_limit = int(coverage.get("supplement_limit") or max(limit, 8))
+        supplement_hits, supplement_result = _supplement_missing_source_evidence(
+            root,
+            question,
+            initial_state.candidate_files,
+            hits,
+            analysis,
+            missing_sources=missing_sources,
+            limit=supplement_limit,
+        )
+        supplement_result["round"] = supplement_round
+        for hit in supplement_hits:
+            current = merged.get(hit.chunk_id)
+            if current is None or hit.score > current.score:
+                merged[hit.chunk_id] = hit
+        tool_calls.append(
+            {
+                "round": len(tool_calls) + 1,
+                "name": "supplement_evidence",
+                "args": {
+                    "reason": coverage.get("reason"),
+                    "round": supplement_round,
+                    "limit": supplement_limit,
+                    "max_rounds": supplement_round_limit,
+                },
+                "result": supplement_result,
+            }
+        )
+        if not supplement_hits:
+            coverage = {
+                **coverage,
+                "should_continue": False,
+                "stopped_reason": "supplement_found_no_new_evidence",
+                "supplement_rounds": supplement_round,
+            }
+            _append_supplement_coverage_stop(
+                tool_calls,
+                analysis,
+                coverage,
+                limit=limit,
+                round_index=supplement_round,
+            )
+            break
+        ranked_state = _rank_and_check_coverage(
+            question,
+            analysis,
+            merged,
+            tool_calls,
+            candidate_files=initial_state.candidate_files,
+            file_mirror_evidence=initial_state.file_mirror_evidence,
+            limit=limit,
+            stage="after_supplement",
+            round_index=supplement_round,
+        )
+        hits = ranked_state.hits
+        coverage = ranked_state.coverage
+
+    if coverage.get("should_continue") and supplement_round >= supplement_round_limit:
+        coverage = {
+            **coverage,
+            "should_continue": False,
+            "stopped_reason": "adaptive_supplement_round_limit_reached",
+            "supplement_rounds": supplement_round,
+            "max_rounds": supplement_round_limit,
+        }
+        _append_supplement_coverage_stop(
+            tool_calls,
+            analysis,
+            coverage,
+            limit=limit,
+            round_index=supplement_round,
+        )
+
+    return initial_state.replace(hits=hits, coverage=coverage)
+
+
+def _rank_and_check_coverage(
+    question: str,
+    analysis: dict[str, Any],
+    merged: dict[str, SearchHit],
+    tool_calls: list[dict[str, Any]],
+    *,
+    candidate_files: list[dict[str, Any]],
+    file_mirror_evidence: list[dict[str, Any]],
+    limit: int,
+    candidate_source_paths: list[str] | None = None,
+    high_value_candidate_sources: list[str] | None = None,
+    stage: str | None = None,
+    round_index: int | None = None,
+) -> AgentToolState:
+    candidate_source_paths = candidate_source_paths if candidate_source_paths is not None else _candidate_source_paths(candidate_files)
+    high_value_candidate_sources = (
+        high_value_candidate_sources if high_value_candidate_sources is not None else _high_value_candidate_sources(candidate_files)
+    )
     hits, ranking = _rank_evidence(
         question,
         list(merged.values()),
@@ -1277,11 +1985,19 @@ def _answer_with_tool_loop(
         limit=limit,
         candidate_sources=candidate_source_paths,
     )
+    rank_args: dict[str, Any] = {"intent": analysis.get("intent"), "limit": limit}
+    coverage_args: dict[str, Any] = {"intent": analysis.get("intent"), "requested_limit": limit}
+    if stage is not None:
+        rank_args["stage"] = stage
+        coverage_args["stage"] = stage
+    if round_index is not None:
+        rank_args["round"] = round_index
+        coverage_args["round"] = round_index
     tool_calls.append(
         {
             "round": len(tool_calls) + 1,
             "name": "rank_evidence",
-            "args": {"intent": analysis.get("intent"), "limit": limit},
+            "args": rank_args,
             "result": ranking,
         }
     )
@@ -1297,116 +2013,32 @@ def _answer_with_tool_loop(
         {
             "round": len(tool_calls) + 1,
             "name": "coverage_check",
-            "args": {"intent": analysis.get("intent"), "requested_limit": limit},
+            "args": coverage_args,
             "result": coverage,
         }
     )
-    supplement_round = 0
-    seen_supplement_requests: set[tuple[str, tuple[str, ...]]] = set()
-    while coverage.get("should_continue") and supplement_round < 3:
-        supplement_round += 1
-        missing_sources = _string_list(coverage.get("missing_sources"))
-        supplement_key = (str(coverage.get("reason") or ""), tuple(sorted(missing_sources)))
-        if supplement_key in seen_supplement_requests:
-            coverage = {
-                **coverage,
-                "should_continue": False,
-                "stopped_reason": "supplement_request_repeated",
-                "supplement_rounds": supplement_round - 1,
-            }
-            tool_calls.append(
-                {
-                    "round": len(tool_calls) + 1,
-                    "name": "coverage_check",
-                    "args": {
-                        "intent": analysis.get("intent"),
-                        "requested_limit": limit,
-                        "stage": "supplement_stopped",
-                        "round": supplement_round,
-                    },
-                    "result": coverage,
-                }
-            )
-            break
-        seen_supplement_requests.add(supplement_key)
-        supplement_hits, supplement_result = _supplement_missing_source_evidence(
-            root,
-            question,
-            candidate_files,
-            hits,
-            analysis,
-            missing_sources=missing_sources,
-            limit=int(coverage.get("supplement_limit") or max(limit, 8)),
-        )
-        supplement_result["round"] = supplement_round
-        for hit in supplement_hits:
-            current = merged.get(hit.chunk_id)
-            if current is None or hit.score > current.score:
-                merged[hit.chunk_id] = hit
-        tool_calls.append(
-            {
-                "round": len(tool_calls) + 1,
-                "name": "supplement_evidence",
-                "args": {
-                    "reason": coverage.get("reason"),
-                    "round": supplement_round,
-                    "limit": int(coverage.get("supplement_limit") or max(limit, 8)),
-                },
-                "result": supplement_result,
-            }
-        )
-        if not supplement_hits:
-            coverage = {
-                **coverage,
-                "should_continue": False,
-                "stopped_reason": "supplement_found_no_new_evidence",
-                "supplement_rounds": supplement_round,
-            }
-            tool_calls.append(
-                {
-                    "round": len(tool_calls) + 1,
-                    "name": "coverage_check",
-                    "args": {
-                        "intent": analysis.get("intent"),
-                        "requested_limit": limit,
-                        "stage": "supplement_stopped",
-                        "round": supplement_round,
-                    },
-                    "result": coverage,
-                }
-            )
-            break
-        hits, ranking = _rank_evidence(
-            question,
-            list(merged.values()),
-            analysis,
-            limit=limit,
-            candidate_sources=candidate_source_paths,
-        )
-        tool_calls.append(
-            {
-                "round": len(tool_calls) + 1,
-                "name": "rank_evidence",
-                "args": {"intent": analysis.get("intent"), "limit": limit, "stage": "after_supplement", "round": supplement_round},
-                "result": ranking,
-            }
-        )
-        coverage = _coverage_check(
-            question,
-            hits,
-            analysis,
-            requested_limit=limit,
-            available_sources=candidate_source_paths or sorted({hit.source_path for hit in merged.values()}),
-            high_value_sources=high_value_candidate_sources,
-        )
-        tool_calls.append(
-            {
-                "round": len(tool_calls) + 1,
-                "name": "coverage_check",
-                "args": {"intent": analysis.get("intent"), "requested_limit": limit, "stage": "after_supplement", "round": supplement_round},
-                "result": coverage,
-            }
-        )
+    return AgentToolState(
+        hits=hits,
+        coverage=coverage,
+        candidate_files=candidate_files,
+        candidate_source_paths=candidate_source_paths,
+        high_value_candidate_sources=high_value_candidate_sources,
+        file_mirror_evidence=file_mirror_evidence,
+    )
+
+
+def _prepare_agent_answer_context(
+    root: Path,
+    question: str,
+    analysis: dict[str, Any],
+    hits: list[SearchHit],
+    project_map: dict[str, Any],
+    web_results: list[WebSearchResult],
+    tool_calls: list[dict[str, Any]],
+    *,
+    source_root: Path | None = None,
+    limit: int,
+) -> AgentAnswerPreparation:
     verification = _verify_evidence(question, hits, analysis)
     tool_calls.append(
         {
@@ -1444,24 +2076,67 @@ def _answer_with_tool_loop(
                 "result": {"count": len(web_results), "results": [_web_result_preview(item) for item in web_results[:5]]},
             }
         )
+    return AgentAnswerPreparation(verification=verification, read_only_checks=read_only_checks)
 
-    if not hits and not web_results:
+
+def _compose_agent_answer_stage(
+    root: Path,
+    question: str,
+    display_question: str,
+    analysis: dict[str, Any],
+    merged: dict[str, SearchHit],
+    tool_calls: list[dict[str, Any]],
+    initial_state: AgentToolState,
+    *,
+    client: ChatClient | None,
+    queries: list[str],
+    aggregation: dict[str, Any] | None,
+    read_only_checks: dict[str, Any],
+    web_results: list[WebSearchResult],
+    project_map: dict[str, Any],
+    limit: int,
+    source_root: Path | None = None,
+    web_search_client: WebSearchClient | None = None,
+) -> AgentComposeResult:
+    compose_started = time.perf_counter()
+    answer_text = ""
+    state = initial_state
+    stage_web_results: list[WebSearchResult] = []
+    if not initial_state.hits and not web_results:
         answer_text = "我做了多轮检索，但没有找到足够证据。请确认文件已经上传、同步并完成索引。"
     elif client is not None:
         try:
             answer_text = _compose_llm_answer(
                 client,
                 question,
-                hits,
+                initial_state.hits,
                 analysis=analysis,
                 aggregation=aggregation,
                 read_only_checks=read_only_checks,
                 web_results=web_results,
             )
+            answer_text, compose_loop = _run_compose_answer_tool_loop(
+                root,
+                question,
+                analysis,
+                merged,
+                tool_calls,
+                answer_text,
+                initial_state,
+                client=client,
+                aggregation=aggregation,
+                read_only_checks=read_only_checks,
+                web_results=web_results,
+                limit=limit,
+                source_root=source_root,
+                web_search_client=web_search_client,
+            )
+            stage_web_results.extend(compose_loop.web_results)
+            state = compose_loop.state
         except Exception as exc:
             answer_text = _compose_fallback_answer(
                 question,
-                hits,
+                initial_state.hits,
                 queries,
                 analysis=analysis,
                 aggregation=aggregation,
@@ -1482,7 +2157,7 @@ def _answer_with_tool_loop(
     else:
         answer_text = _compose_fallback_answer(
             question,
-            hits,
+            initial_state.hits,
             queries,
             analysis=analysis,
             aggregation=aggregation,
@@ -1491,32 +2166,506 @@ def _answer_with_tool_loop(
             project_map=project_map,
             display_question=display_question,
         )
+    return AgentComposeResult(
+        answer_text=answer_text,
+        state=state,
+        web_results=stage_web_results,
+        elapsed_ms=_elapsed_ms(compose_started),
+    )
+
+
+def _append_supplement_coverage_stop(
+    tool_calls: list[dict[str, Any]],
+    analysis: dict[str, Any],
+    coverage: dict[str, Any],
+    *,
+    limit: int,
+    round_index: int,
+) -> None:
     tool_calls.append(
         {
             "round": len(tool_calls) + 1,
-            "name": "compose_answer",
-            "args": {"evidence_count": len(hits), "use_llm": client is not None},
-            "result": {"answer_chars": len(answer_text)},
+            "name": "coverage_check",
+            "args": {
+                "intent": analysis.get("intent"),
+                "requested_limit": limit,
+                "stage": "supplement_stopped",
+                "round": round_index,
+            },
+            "result": coverage,
         }
     )
 
-    citations = _citations(hits)
-    split_answer = _split_answer_for_display(answer_text, citations, hits, tool_calls)
-    return (
-        {
-            "question": display_question,
-            "contextualized_question": context_prompt,
-            "answer": answer_text,
-            **split_answer,
-            "citations": citations,
-            "web_citations": [_web_result_preview(item, max_text=220) for item in web_results[:5]],
-            "hits": [asdict(hit) for hit in hits],
-            "read_only_checks": read_only_checks,
-            "tool_calls": tool_calls,
-            "query_plan": queries,
-        },
-        tool_calls,
+
+def _run_llm_evidence_tool_loop(
+    root: Path,
+    question: str,
+    analysis: dict[str, Any],
+    merged: dict[str, SearchHit],
+    tool_calls: list[dict[str, Any]],
+    initial_state: AgentToolState,
+    *,
+    client: ChatClient,
+    limit: int,
+    source_root: Path | None = None,
+    web_search_client: WebSearchClient | None = None,
+) -> AgentToolLoopResult:
+    round_limit = _agent_tool_round_limit(agent_tool_stage="evidence", coverage=initial_state.coverage, analysis=analysis)
+
+    def decide_evidence_tools(state: AgentToolState, round_index: int) -> dict[str, Any]:
+        decision_hits = state.hits or _tool_gate_context_hits(list(merged.values()), limit=max(limit, 8))
+        return _llm_request_additional_tools(
+            client,
+            question,
+            decision_hits,
+            analysis=analysis,
+            coverage=state.coverage,
+            read_only_checks=None,
+        )
+
+    def execute_evidence_tool_round(
+        state: AgentToolState,
+        tool_decision: dict[str, Any],
+        seen_requests: set[tuple[str, tuple[str, ...]]],
+        round_index: int,
+    ) -> AgentToolRoundResult:
+        return _run_agent_tool_round(
+            root,
+            question,
+            analysis,
+            merged,
+            tool_calls,
+            state,
+            tool_decision,
+            seen_requests,
+            request_event="llm_tool_request",
+            execute_event="llm_requested_tool",
+            stop_event="llm_tool_request_stop",
+            stage="after_llm_tool_request",
+            round_index=round_index,
+            limit=limit,
+            source_root=source_root,
+            web_search_client=web_search_client,
+        )
+
+    def stop_evidence_on_budget(state: AgentToolState, rounds: int) -> None:
+        tool_calls.append(
+            {
+                "round": len(tool_calls) + 1,
+                "name": "llm_tool_request_stop",
+                "args": {"round": rounds, "max_rounds": round_limit},
+                "result": {"reason": "agent_tool_round_budget_reached"},
+            }
+        )
+
+    return run_agent_tool_loop(
+        initial_state=initial_state,
+        max_rounds=round_limit,
+        decide=decide_evidence_tools,
+        execute_round=execute_evidence_tool_round,
+        on_budget_reached=stop_evidence_on_budget,
     )
+
+
+def _run_compose_answer_tool_loop(
+    root: Path,
+    question: str,
+    analysis: dict[str, Any],
+    merged: dict[str, SearchHit],
+    tool_calls: list[dict[str, Any]],
+    initial_answer: str,
+    initial_state: AgentToolState,
+    *,
+    client: ChatClient,
+    aggregation: dict[str, Any] | None,
+    read_only_checks: dict[str, Any],
+    web_results: list[WebSearchResult],
+    limit: int,
+    source_root: Path | None = None,
+    web_search_client: WebSearchClient | None = None,
+) -> tuple[str, AgentToolLoopResult]:
+    answer_text = initial_answer
+    round_limit = _agent_tool_round_limit(agent_tool_stage="compose", coverage=initial_state.coverage, analysis=analysis)
+    guard_started = False
+    compose_round_web_results: list[WebSearchResult] = []
+
+    def visible_web_results() -> list[WebSearchResult]:
+        return [*web_results, *compose_round_web_results]
+
+    def decide_compose_tools(state: AgentToolState, round_index: int) -> dict[str, Any]:
+        nonlocal guard_started
+        compose_tool_decision = _tool_request_from_answer_text(answer_text)
+        if not compose_tool_decision:
+            compose_tool_decision = _llm_guard_final_answer_tool_request(
+                client,
+                question,
+                answer_text,
+                state.hits,
+                analysis=analysis,
+                coverage=state.coverage,
+                read_only_checks=read_only_checks,
+                web_results=visible_web_results(),
+            )
+            if compose_tool_decision:
+                guard_started = True
+                tool_calls.append(
+                    {
+                        "round": len(tool_calls) + 1,
+                        "name": "compose_answer_guard",
+                        "args": {"policy": "final answers that still need tools must become tool calls"},
+                        "result": compose_tool_decision,
+                    }
+                )
+        return compose_tool_decision
+
+    def execute_compose_tool_round(
+        state: AgentToolState,
+        tool_decision: dict[str, Any],
+        seen_requests: set[tuple[str, tuple[str, ...]]],
+        round_index: int,
+    ) -> AgentToolRoundResult:
+        return _run_agent_tool_round(
+            root,
+            question,
+            analysis,
+            merged,
+            tool_calls,
+            state,
+            tool_decision,
+            seen_requests,
+            request_event="compose_tool_request",
+            execute_event="compose_requested_tool",
+            stop_event="compose_tool_request_stop",
+            stage="after_compose_tool_request",
+            round_index=round_index,
+            limit=limit,
+            source_root=source_root,
+            web_search_client=web_search_client,
+        )
+
+    def after_compose_tool_round(round_result: AgentToolRoundResult, round_index: int) -> None:
+        nonlocal answer_text
+        compose_round_web_results.extend(round_result.web_results)
+        if round_result.stop:
+            return
+        answer_text = _compose_llm_answer(
+            client,
+            question,
+            round_result.state.hits,
+            analysis=analysis,
+            aggregation=aggregation,
+            read_only_checks=read_only_checks,
+            web_results=visible_web_results(),
+        )
+
+    def stop_compose_on_budget(state: AgentToolState, rounds: int) -> None:
+        final_decision = _tool_request_from_answer_text(answer_text)
+        if not final_decision and guard_started:
+            final_decision = _llm_guard_final_answer_tool_request(
+                client,
+                question,
+                answer_text,
+                state.hits,
+                analysis=analysis,
+                coverage=state.coverage,
+                read_only_checks=read_only_checks,
+                web_results=visible_web_results(),
+            )
+        if final_decision:
+            tool_calls.append(
+                {
+                    "round": len(tool_calls) + 1,
+                    "name": "compose_tool_request_stop",
+                    "args": {"round": rounds, "max_rounds": round_limit},
+                    "result": {"reason": "agent_tool_round_budget_reached", "pending_decision": final_decision},
+                }
+            )
+
+    loop_result = run_agent_tool_loop(
+        initial_state=initial_state,
+        max_rounds=round_limit,
+        decide=decide_compose_tools,
+        execute_round=execute_compose_tool_round,
+        after_round=after_compose_tool_round,
+        on_budget_reached=stop_compose_on_budget,
+        stop_on_empty_decision=True,
+    )
+    return answer_text, loop_result
+
+
+def _tool_gate_context_hits(hits: list[SearchHit], *, limit: int) -> list[SearchHit]:
+    if limit <= 0:
+        return []
+    ordered = sorted(hits, key=lambda hit: hit.score, reverse=True)
+    return _diverse_source_hits(ordered, limit=limit, per_source_cap=2)
+
+
+def _parallel_retrieve_queries(
+    root: Path,
+    question: str,
+    analysis: dict[str, Any],
+    queries: list[str],
+    *,
+    limit: int,
+) -> list[dict[str, Any]]:
+    if not queries:
+        return []
+    workers = min(len(queries), 6)
+    if workers <= 1:
+        started = time.perf_counter()
+        hits = _score_collected_hits("retrieve", question, analysis, retrieve(root, queries[0], limit=limit), query=queries[0])
+        accepted_hits, file_gate = _gate_query_hits_by_file(question, analysis, hits, query=queries[0])
+        result = _hits_result(hits)
+        result["elapsed_ms"] = _elapsed_ms(started)
+        result["searched_files"] = file_gate["searched_files"]
+        result["accepted_files"] = file_gate["accepted_files"]
+        result["rejected_files"] = file_gate["rejected_files"]
+        return [{"query": queries[0], "limit": limit, "parallel": False, "hits": accepted_hits, "raw_hits": hits, "file_gate": file_gate, "result": result}]
+
+    results: dict[int, dict[str, Any]] = {}
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = {
+            executor.submit(_timed_retrieve, root, query, limit): (index, query)
+            for index, query in enumerate(queries)
+        }
+        for future in as_completed(futures):
+            index, query = futures[future]
+            try:
+                raw_hits, elapsed_ms = future.result()
+                hits = _score_collected_hits("retrieve", question, analysis, raw_hits, query=query)
+                accepted_hits, file_gate = _gate_query_hits_by_file(question, analysis, hits, query=query)
+                result = _hits_result(hits)
+                result["elapsed_ms"] = elapsed_ms
+                result["searched_files"] = file_gate["searched_files"]
+                result["accepted_files"] = file_gate["accepted_files"]
+                result["rejected_files"] = file_gate["rejected_files"]
+            except Exception as exc:
+                hits = []
+                accepted_hits = []
+                file_gate = {"searched_files": [], "accepted_files": [], "rejected_files": []}
+                result = {"count": 0, "evidence": [], "elapsed_ms": 0, "error": str(exc)[:500]}
+            results[index] = {
+                "query": query,
+                "limit": limit,
+                "parallel": True,
+                "hits": accepted_hits,
+                "raw_hits": hits,
+                "file_gate": file_gate,
+                "result": result,
+            }
+    return [results[index] for index in sorted(results)]
+
+
+def _timed_retrieve(root: Path, query: str, limit: int) -> tuple[list[SearchHit], int]:
+    started = time.perf_counter()
+    return retrieve(root, query, limit=limit), _elapsed_ms(started)
+
+
+def _gate_query_hits_by_file(
+    question: str,
+    analysis: dict[str, Any],
+    hits: list[SearchHit],
+    *,
+    query: str,
+) -> tuple[list[SearchHit], dict[str, Any]]:
+    grouped: dict[str, list[SearchHit]] = {}
+    for hit in hits:
+        if not hit.source_path:
+            continue
+        grouped.setdefault(hit.source_path, []).append(hit)
+    threshold = _file_candidate_threshold(question, analysis)
+    accepted_hits: list[SearchHit] = []
+    searched_files: list[dict[str, Any]] = []
+    accepted_files: list[dict[str, Any]] = []
+    rejected_files: list[dict[str, Any]] = []
+    for source_path, source_hits in grouped.items():
+        confidence, reason = _file_candidate_confidence(question, analysis, source_path, source_hits, query=query)
+        best_hit = max(source_hits, key=lambda item: item.score)
+        record = {
+            "source_path": source_path,
+            "normalized_path": best_hit.normalized_path,
+            "evidence_type": best_hit.evidence_type,
+            "summary": best_hit.summary,
+            "confidence": round(confidence, 1),
+            "threshold": threshold,
+            "query": query,
+            "reason": reason,
+            "hit_count": len(source_hits),
+        }
+        searched_files.append(record)
+        if confidence >= threshold:
+            accepted_files.append(record)
+            accepted_hits.extend(
+                _with_collector_score(
+                    hit,
+                    "retrieve",
+                    (max(float(hit.collector_score or 0.0), confidence), _append_note(hit.collector_notes, f"file gate {confidence:.0f}: {reason}")),
+                )
+                for hit in source_hits
+            )
+        else:
+            rejected_files.append(record)
+    searched_files.sort(key=lambda item: float(item.get("confidence") or 0), reverse=True)
+    accepted_files.sort(key=lambda item: float(item.get("confidence") or 0), reverse=True)
+    rejected_files.sort(key=lambda item: float(item.get("confidence") or 0), reverse=True)
+    return accepted_hits, {
+        "threshold": threshold,
+        "searched_files": searched_files[:30],
+        "accepted_files": accepted_files[:30],
+        "rejected_files": rejected_files[:30],
+    }
+
+
+def _file_candidate_threshold(question: str, analysis: dict[str, Any]) -> int:
+    if _asks_code_snippet(question) or _asks_reference_location(question):
+        return 36
+    if _asks_concrete_value_question(question):
+        return 58
+    if _needs_cross_file_coverage(question, analysis) or str(analysis.get("intent") or "").casefold() in {"summary", "count", "list"}:
+        return 42
+    if _asks_comparison_question(question):
+        return 44
+    return 48
+
+
+def _file_candidate_confidence(
+    question: str,
+    analysis: dict[str, Any],
+    source_path: str,
+    hits: list[SearchHit],
+    *,
+    query: str,
+) -> tuple[float, str]:
+    focus_terms = _focus_terms(question, analysis)
+    query_terms = _keyword_terms(query)
+    haystack = " ".join(
+        [
+            source_path,
+            *[hit.normalized_path for hit in hits[:6]],
+            *[hit.summary for hit in hits[:6]],
+            *[hit.text[:1800] for hit in hits[:4]],
+            *[" ".join(hit.tags) for hit in hits[:4]],
+        ]
+    )
+    focus_hits = [term for term in focus_terms if _term_in_text(term, haystack)]
+    focus_ratio = len(focus_hits) / max(len(focus_terms), 1) if focus_terms else 1.0
+    query_hits = [term for term in query_terms[:10] if _term_in_text(term, haystack)]
+    query_ratio = len(query_hits) / max(min(len(query_terms), 10), 1) if query_terms else 0.0
+    relevance = _fuzzy_relevance(focus_terms or _keyword_terms(question), haystack)
+    query_relevance = _fuzzy_relevance(query_terms, haystack)
+    best_collector = max((float(hit.collector_score or 0.0) for hit in hits), default=0.0)
+    confidence = (
+        best_collector * 0.4
+        + min(relevance, 55.0) * 0.55
+        + min(query_relevance, 55.0) * 0.85
+        + focus_ratio * 18.0
+        + query_ratio * 18.0
+    )
+    reasons = [
+        f"focus {len(focus_hits)}/{len(focus_terms)}",
+        f"query {len(query_hits)}/{min(len(query_terms), 10)}",
+        f"collector {best_collector:.0f}",
+        f"hits {len(hits)}",
+    ]
+    if _path_mentioned(question, source_path):
+        confidence += 32
+        reasons.append("explicit path")
+    has_authoritative = any(hit.evidence_type in {"runtime_code", "test", "config", "memory"} for hit in hits)
+    if has_authoritative:
+        confidence += 14
+        reasons.append("authoritative type")
+    if _asks_code_snippet(question) or _asks_reference_location(question):
+        if any(hit.evidence_type == "runtime_code" for hit in hits):
+            confidence += 34
+            reasons.append("runtime code for code question")
+        elif any(hit.evidence_type == "doc" for hit in hits):
+            confidence -= 14
+            reasons.append("doc weaker for code question")
+    if len(hits) >= 2:
+        confidence += min(10, len(hits) * 2)
+        reasons.append("multiple chunks")
+    if _asks_concrete_value_question(question):
+        if any(_hit_has_concrete_value(hit) for hit in hits):
+            confidence += 18
+            reasons.append("contains concrete value")
+        else:
+            confidence -= 30
+            reasons.append("missing concrete value")
+    return max(0.0, min(100.0, confidence)), "; ".join(reasons[:8])
+
+
+def _term_in_text(term: str, text: str) -> bool:
+    folded = text.casefold()
+    value = str(term or "").strip().casefold()
+    if not value:
+        return False
+    if value in folded:
+        return True
+    if re.fullmatch(r"[\u4e00-\u9fff]{2,}", value):
+        chars = [char for char in value if char not in set("的一是有在我你他她它们个几多少总共请问帮把这那和或与及为")]
+        return len(chars) >= 2 and sum(1 for char in chars if char in folded) >= min(2, len(chars))
+    return False
+
+
+def _parallel_read_collectors(
+    root: Path,
+    question: str,
+    analysis: dict[str, Any],
+    queries: list[str],
+    *,
+    source_root: Path | None,
+    limit: int,
+) -> tuple[list[SearchHit], dict[str, Any], list[SearchHit], dict[str, Any], dict[str, Any]]:
+    def source_grep_task() -> tuple[list[SearchHit], dict[str, Any]]:
+        started = time.perf_counter()
+        hits, result = _source_grep_evidence(root, source_root, question, analysis, queries, limit=limit)
+        result = {**result, "elapsed_ms": _elapsed_ms(started)}
+        return _score_collected_hits("source_grep", question, analysis, hits), result
+
+    def mentioned_files_task() -> tuple[list[SearchHit], dict[str, Any]]:
+        started = time.perf_counter()
+        hits = _read_mentioned_files(root, question, source_root=source_root, limit=limit)
+        scored = _score_collected_hits("read_mentioned_files", question, analysis, hits)
+        return scored, {"count": len(scored), "elapsed_ms": _elapsed_ms(started)}
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        source_future = executor.submit(source_grep_task)
+        mentioned_future = executor.submit(mentioned_files_task)
+        try:
+            source_hits, source_result = source_future.result()
+        except Exception as exc:
+            source_hits = []
+            source_result = {"count": 0, "evidence": [], "elapsed_ms": 0, "error": str(exc)[:500]}
+        try:
+            mentioned_hits, mentioned_result = mentioned_future.result()
+        except Exception as exc:
+            mentioned_hits = []
+            mentioned_result = {"count": 0, "elapsed_ms": 0, "error": str(exc)[:500]}
+    return source_hits, source_result, mentioned_hits, mentioned_result, {
+        "collector": "parallel_read_collectors",
+        "parallel": True,
+        "worker_count": 2,
+        "hit_count": len(source_hits) + len(mentioned_hits),
+    }
+
+
+def _collector_batch_result(
+    collector: str,
+    started: float,
+    **values: Any,
+) -> dict[str, Any]:
+    return {"collector": collector, "elapsed_ms": _elapsed_ms(started), **values}
+
+
+def _elapsed_ms(started: float) -> int:
+    return int((time.perf_counter() - started) * 1000)
+
+
+def _merge_hits(target: dict[str, SearchHit], hits: list[SearchHit]) -> None:
+    for hit in hits:
+        current = target.get(hit.chunk_id)
+        if current is None or hit.score > current.score:
+            target[hit.chunk_id] = hit
 
 
 def _split_answer_for_display(
@@ -1566,6 +2715,7 @@ def _evidence_chain_steps(tool_calls: list[dict[str, Any]]) -> list[dict[str, An
         "list_candidate_files": "列出候选文件",
         "inspect_candidate_files": "检查候选文件结构",
         "read_adjacent_chunks": "读取相邻证据块",
+        "read_file_mirrors": "读取文件镜像",
         "aggregate_evidence": "聚合证据",
         "rank_evidence": "精排证据",
         "verify_evidence": "验证证据",
@@ -1574,6 +2724,17 @@ def _evidence_chain_steps(tool_calls: list[dict[str, Any]]) -> list[dict[str, An
         "web_search": "WebSearch 辅助",
         "compose_answer": "组织最终回答",
     }
+    names.update(
+        {
+            "llm_tool_request": "Agent 判断是否继续调用工具",
+            "llm_requested_tool": "执行 Agent 请求的工具",
+            "compose_tool_request": "最终回答模型请求工具",
+            "compose_requested_tool": "执行最终回答模型请求的工具",
+            "agent_initial_tool_request": "Agent 首轮选择工具",
+            "agent_initial_requested_tool": "执行 Agent 首轮工具",
+            "agent_initial_tool_fallback": "默认首轮证据收集",
+        }
+    )
     steps: list[dict[str, Any]] = []
     for call in tool_calls:
         name = str(call.get("name") or "")
@@ -1638,24 +2799,7 @@ def _analyze_question(question: str, *, client: ChatClient | None) -> dict[str, 
                 temperature=0,
             )
             parsed = _parse_json_object(response)
-            intent = str(parsed.get("intent") or "qa")
-            if intent not in {"qa", "count", "list", "summary"}:
-                intent = "qa"
-            if intent == "list" and _asks_specific_evidence_lookup(question):
-                intent = "qa"
-            coverage_mode = str(parsed.get("coverage_mode") or "").strip().casefold()
-            if coverage_mode not in {"direct", "cross_file", "comparison", "inventory"}:
-                coverage_mode = _default_coverage_mode(question, intent)
-            return {
-                "intent": intent,
-                "subject": str(parsed.get("subject") or _guess_subject(question)).strip(),
-                "unit": str(parsed.get("unit") or _guess_unit(question)).strip(),
-                "needs_inventory": bool(parsed.get("needs_inventory", intent in {"count", "list"}))
-                and intent in {"count", "list"},
-                "coverage_mode": coverage_mode,
-                "evidence_goal": str(parsed.get("evidence_goal") or "").strip()[:300],
-                "stop_when": str(parsed.get("stop_when") or "").strip()[:300],
-            }
+            return _normalize_analysis_payload(question, parsed)
         except Exception:
             pass
     if _looks_like_count_question(question):
@@ -1673,6 +2817,95 @@ def _analyze_question(question: str, *, client: ChatClient | None) -> dict[str, 
         "evidence_goal": "",
         "stop_when": "",
     }
+
+
+def _normalize_analysis_payload(question: str, parsed: dict[str, Any]) -> dict[str, Any]:
+    intent = str(parsed.get("intent") or "qa")
+    if intent not in {"qa", "count", "list", "summary"}:
+        intent = "qa"
+    if intent == "list" and _asks_specific_evidence_lookup(question):
+        intent = "qa"
+    coverage_mode = str(parsed.get("coverage_mode") or "").strip().casefold()
+    if coverage_mode not in {"direct", "cross_file", "comparison", "inventory"}:
+        coverage_mode = _default_coverage_mode(question, intent)
+    return {
+        "intent": intent,
+        "subject": str(parsed.get("subject") or _guess_subject(question)).strip(),
+        "unit": str(parsed.get("unit") or _guess_unit(question)).strip(),
+        "needs_inventory": bool(parsed.get("needs_inventory", intent in {"count", "list"}))
+        and intent in {"count", "list"},
+        "coverage_mode": coverage_mode,
+        "evidence_goal": str(parsed.get("evidence_goal") or "").strip()[:300],
+        "stop_when": str(parsed.get("stop_when") or "").strip()[:300],
+    }
+
+
+def _llm_bootstrap_agent(
+    client: ChatClient,
+    question: str,
+    *,
+    conversation_context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    try:
+        response = client.chat(
+            [
+                {
+                    "role": "system",
+                    "content": (
+                        _tool_scheduler_system_prompt("bootstrap")
+                        + "\n\n"
+                        +
+                        "Agent bootstrap planner. Return strict JSON only. "
+                        "You may provide analysis, planned query strings, and an optional initial tool decision. "
+                        "Use the latest user instruction as primary; conversation context is only reference. "
+                        "Schema: {\"analysis\":{...},\"queries\":[...],\"needs_tools\":true|false,\"reason\":\"...\",\"initial_tools\":[...]}. "
+                        "The analysis object should include intent, subject, unit, needs_inventory, coverage_mode, evidence_goal, stop_when."
+                    )
+                    + _agent_tool_protocol_text(),
+                },
+                {
+                    "role": "user",
+                    "content": json.dumps(
+                        {
+                            "question": question,
+                            "conversation_context": conversation_context or {},
+                            "available_tools": _agent_tool_specs(),
+                            "tool_response_format": _agent_tool_response_format(),
+                        },
+                        ensure_ascii=False,
+                    ),
+                },
+            ],
+            max_tokens=1000,
+            temperature=0,
+        )
+        parsed = _parse_json_object(response)
+    except Exception:
+        return {}
+
+    result: dict[str, Any] = {}
+    analysis_raw = parsed.get("analysis")
+    if isinstance(analysis_raw, dict):
+        result["analysis"] = _normalize_analysis_payload(question, analysis_raw)
+    queries = _string_list(parsed.get("queries") or parsed.get("planned_queries"))
+    if queries:
+        subject = str((result.get("analysis") or {}).get("subject") or "")
+        result["queries"] = _dedupe_queries([question, subject, *queries, *_ngram_queries(question)])
+    tool_payload = {
+        "needs_tools": parsed.get("needs_tools"),
+        "reason": parsed.get("reason"),
+        "tool_requests": parsed.get("tool_requests") or parsed.get("initial_tools") or parsed.get("tools"),
+    }
+    requests = _llm_tool_requests(tool_payload)
+    if requests or parsed.get("needs_tools") is not None:
+        result["tool_decision"] = {
+            "needs_tools": bool(parsed.get("needs_tools") and requests),
+            "reason": str(parsed.get("reason") or ""),
+            "tool_requests": requests,
+        }
+    if not (result.get("analysis") or result.get("queries") or result.get("tool_decision")):
+        return {}
+    return result
 
 
 def _default_coverage_mode(question: str, intent: str) -> str:
@@ -2727,6 +3960,178 @@ def _list_candidate_files(
     return hits, files
 
 
+def _merge_query_file_candidates(retrieve_results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    grouped: dict[str, dict[str, Any]] = {}
+    for item in retrieve_results:
+        file_gate = item.get("file_gate") if isinstance(item.get("file_gate"), dict) else {}
+        for record in file_gate.get("accepted_files") or []:
+            if not isinstance(record, dict):
+                continue
+            source_path = str(record.get("source_path") or "")
+            if not source_path:
+                continue
+            current = grouped.get(source_path)
+            if current is None or float(record.get("confidence") or 0) > float(current.get("confidence") or 0):
+                grouped[source_path] = {**record, "source": "query_file_gate"}
+    return sorted(grouped.values(), key=lambda item: float(item.get("confidence") or 0), reverse=True)
+
+
+def _merge_candidate_files(base: list[dict[str, Any]], additions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    grouped: dict[str, dict[str, Any]] = {}
+    for item in [*additions, *base]:
+        if not isinstance(item, dict):
+            continue
+        source_path = str(item.get("source_path") or "")
+        if not source_path:
+            continue
+        current = grouped.get(source_path)
+        if current is None or _candidate_sort_score(item) > _candidate_sort_score(current):
+            grouped[source_path] = item
+    return sorted(grouped.values(), key=_candidate_sort_score, reverse=True)
+
+
+def _candidate_sort_score(item: dict[str, Any]) -> float:
+    confidence = item.get("confidence")
+    if confidence is not None:
+        return float(confidence or 0)
+    return float(item.get("score") or 0) * 0.5
+
+
+def _read_file_mirrors(
+    root: Path,
+    question: str,
+    candidate_files: list[dict[str, Any]],
+    analysis: dict[str, Any],
+    *,
+    limit: int,
+) -> tuple[list[SearchHit], list[dict[str, Any]]]:
+    if not candidate_files:
+        return [], []
+    threshold = _file_candidate_threshold(question, analysis)
+    selected = [
+        _with_candidate_confidence(question, analysis, item)
+        for item in candidate_files
+        if isinstance(item, dict)
+    ]
+    selected = [item for item in selected if float(item.get("confidence") or 0) >= threshold]
+    selected.sort(key=lambda item: float(item.get("confidence") or 0), reverse=True)
+    selected = selected[:limit]
+    if not selected:
+        return [], []
+    if len(selected) <= 1:
+        read_items = [_read_file_mirror(root, selected[0], threshold=threshold)]
+    else:
+        read_by_index: dict[int, tuple[SearchHit | None, dict[str, Any] | None]] = {}
+        with ThreadPoolExecutor(max_workers=min(len(selected), 6)) as executor:
+            futures = {
+                executor.submit(_read_file_mirror, root, candidate, threshold=threshold): index
+                for index, candidate in enumerate(selected)
+            }
+            for future in as_completed(futures):
+                index = futures[future]
+                try:
+                    read_by_index[index] = future.result()
+                except Exception as exc:
+                    candidate = selected[index]
+                    read_by_index[index] = (
+                        None,
+                        {
+                            "source_path": str(candidate.get("source_path") or ""),
+                            "normalized_path": str(candidate.get("normalized_path") or ""),
+                            "confidence": float(candidate.get("confidence") or 0),
+                            "threshold": threshold,
+                            "status": "error",
+                            "error": str(exc)[:300],
+                        },
+                    )
+        read_items = [read_by_index[index] for index in sorted(read_by_index)]
+    hits: list[SearchHit] = []
+    files: list[dict[str, Any]] = []
+    for hit, file_record in read_items:
+        if hit is not None:
+            hits.append(hit)
+        if file_record is not None:
+            files.append(file_record)
+    return hits, files
+
+
+def _with_candidate_confidence(question: str, analysis: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]:
+    if item.get("confidence") is not None:
+        return item
+    source_path = str(item.get("source_path") or "")
+    haystack = " ".join(
+        [
+            source_path,
+            str(item.get("normalized_path") or ""),
+            str(item.get("summary") or ""),
+            " ".join(_string_list(item.get("tags"))),
+        ]
+    )
+    focus_terms = _focus_terms(question, analysis)
+    focus_hits = [term for term in focus_terms if _term_in_text(term, haystack)]
+    focus_ratio = len(focus_hits) / max(len(focus_terms), 1) if focus_terms else 1.0
+    relevance = _fuzzy_relevance(focus_terms or _keyword_terms(question), haystack)
+    confidence = min(100.0, max(0.0, 25 + min(relevance, 45) * 0.9 + focus_ratio * 28 + float(item.get("score") or 0) * 0.12))
+    if _path_mentioned(question, source_path):
+        confidence = min(100.0, confidence + 30)
+    evidence_type = str(item.get("evidence_type") or "").casefold()
+    if _asks_code_snippet(question) or _asks_reference_location(question):
+        if evidence_type == "runtime_code":
+            confidence = min(100.0, confidence + 34)
+        elif evidence_type == "doc":
+            confidence = max(0.0, confidence - 14)
+    return {
+        **item,
+        "confidence": round(confidence, 1),
+        "threshold": _file_candidate_threshold(question, analysis),
+        "reason": str(item.get("reason") or f"candidate confidence; focus {len(focus_hits)}/{len(focus_terms)}"),
+    }
+
+
+def _read_file_mirror(root: Path, candidate: dict[str, Any], *, threshold: int) -> tuple[SearchHit | None, dict[str, Any] | None]:
+    source_path = str(candidate.get("source_path") or "")
+    normalized_path = str(candidate.get("normalized_path") or "")
+    confidence = float(candidate.get("confidence") or 0)
+    record = {
+        "source_path": source_path,
+        "normalized_path": normalized_path,
+        "confidence": round(confidence, 1),
+        "threshold": threshold,
+        "status": "missing",
+        "reason": str(candidate.get("reason") or ""),
+    }
+    if not source_path or not normalized_path or normalized_path.startswith("source://"):
+        return None, record
+    mirror_path = (root / normalized_path).resolve()
+    try:
+        mirror_path.relative_to(root.resolve())
+    except ValueError:
+        record["status"] = "path_escape_blocked"
+        return None, record
+    if not mirror_path.is_file():
+        return None, record
+    text = mirror_path.read_text(encoding="utf-8", errors="replace")
+    record["status"] = "read"
+    record["size"] = len(text)
+    requested_by_llm = "llm requested" in record["reason"].casefold()
+    hit = SearchHit(
+        chunk_id=f"file_mirror:{stable_hash(source_path + ':' + normalized_path)}",
+        source_path=source_path,
+        normalized_path=normalized_path,
+        span="file_mirror",
+        text=text[:24000],
+        summary=str(candidate.get("summary") or f"File mirror for {source_path}")[:260],
+        tags=_dedupe_queries([*_string_list(candidate.get("tags")), "file_mirror", f"confidence:{int(confidence)}"], limit=24),
+        evidence_type=str(candidate.get("evidence_type") or "generic"),
+        score=(420 if requested_by_llm else 180) + confidence,
+        reason="file_mirror",
+        collector="read_file_mirrors",
+        collector_score=confidence,
+        collector_notes=f"file confidence {confidence:.0f}/{threshold}; {record['reason']}",
+    )
+    return hit, record
+
+
 def _inspect_candidate_files(
     root: Path,
     question: str,
@@ -2741,88 +4146,120 @@ def _inspect_candidate_files(
     terms = _dedupe_queries([str(analysis.get("subject") or ""), *_keyword_terms(question)], limit=12)
     hits: list[SearchHit] = []
     inspections: list[dict[str, Any]] = []
-    for candidate in candidate_files[:limit]:
-        source_path = str(candidate.get("source_path") or "")
-        if not source_path:
-            continue
-        try:
-            inspected = inspect_path(root, source_path)
-        except FileNotFoundError:
-            continue
-        manifest = inspected.get("manifest") or {}
-        attrs = inspected.get("attributes") or {}
-        if not manifest or not attrs:
-            continue
-        tags = _string_list(attrs.get("tags"))[:30]
-        chunks = [item for item in attrs.get("chunks") or [] if isinstance(item, dict)]
-        relevant_chunks = _relevant_file_chunks(chunks, terms, limit=4)
-        symbols = _symbol_preview(attrs.get("symbol_details") or [], limit=16)
-        config_keys = _string_list(attrs.get("config_keys"))[:16]
-        imports = _string_list(attrs.get("imports"))[:12]
-        segments = attrs.get("segments") or []
-        chunk_preview = [
-            {
-                "span": str(chunk.get("span") or ""),
-                "evidence_type": str(chunk.get("evidence_type") or ""),
-                "summary": str(chunk.get("summary") or "")[:180],
+    selected_candidates = candidate_files[:limit]
+    if len(selected_candidates) <= 1:
+        inspected_items = [
+            _inspect_candidate_file(root, question, selected_candidates[0], terms=terms, wants_structure=wants_structure)
+        ] if selected_candidates else []
+    else:
+        inspected_items: dict[int, tuple[list[SearchHit], dict[str, Any] | None]] = {}
+        with ThreadPoolExecutor(max_workers=min(len(selected_candidates), 6)) as executor:
+            futures = {
+                executor.submit(_inspect_candidate_file, root, question, candidate, terms=terms, wants_structure=wants_structure): index
+                for index, candidate in enumerate(selected_candidates)
             }
-            for chunk in (relevant_chunks or chunks[:8])
-        ]
-        inspection = {
-            "source_path": str(manifest.get("source_path") or source_path),
-            "normalized_path": str(manifest.get("normalized_path") or candidate.get("normalized_path") or ""),
-            "file_type": str(manifest.get("file_type") or ""),
-            "status": str(manifest.get("status") or ""),
-            "summary": str(manifest.get("summary") or attrs.get("summary") or "")[:300],
-            "tags": tags[:16],
-            "chunk_count": len(chunks),
-            "symbols": symbols[:8],
-            "config_keys": config_keys[:8],
-            "imports": imports[:8],
-            "segment_count": len(segments) if isinstance(segments, list) else 0,
-            "chunks": chunk_preview[:5],
-            "relevant_text": "\n\n".join(str(chunk.get("text") or "")[:1200] for chunk in relevant_chunks),
+            for future in as_completed(futures):
+                index = futures[future]
+                try:
+                    inspected_items[index] = future.result()
+                except Exception:
+                    inspected_items[index] = ([], None)
+        inspected_items = [inspected_items[index] for index in sorted(inspected_items)]
+    for item_hits, inspection in inspected_items:
+        hits.extend(item_hits)
+        if inspection:
+            inspections.append(inspection)
+    return hits, inspections
+
+
+def _inspect_candidate_file(
+    root: Path,
+    question: str,
+    candidate: dict[str, Any],
+    *,
+    terms: list[str],
+    wants_structure: bool,
+) -> tuple[list[SearchHit], dict[str, Any] | None]:
+    source_path = str(candidate.get("source_path") or "")
+    if not source_path:
+        return [], None
+    try:
+        inspected = inspect_path(root, source_path)
+    except FileNotFoundError:
+        return [], None
+    manifest = inspected.get("manifest") or {}
+    attrs = inspected.get("attributes") or {}
+    if not manifest or not attrs:
+        return [], None
+    tags = _string_list(attrs.get("tags"))[:30]
+    chunks = [item for item in attrs.get("chunks") or [] if isinstance(item, dict)]
+    relevant_chunks = _relevant_file_chunks(chunks, terms, limit=4)
+    symbols = _symbol_preview(attrs.get("symbol_details") or [], limit=16)
+    config_keys = _string_list(attrs.get("config_keys"))[:16]
+    imports = _string_list(attrs.get("imports"))[:12]
+    segments = attrs.get("segments") or []
+    chunk_preview = [
+        {
+            "span": str(chunk.get("span") or ""),
+            "evidence_type": str(chunk.get("evidence_type") or ""),
+            "summary": str(chunk.get("summary") or "")[:180],
         }
-        text = _render_inspection_evidence(inspection)
-        relevance = _fuzzy_relevance(terms, text)
-        path_mentioned = _path_mentioned(question, source_path)
-        score = 90 + relevance + (120 if path_mentioned else 0) + (90 if wants_structure else 0)
+        for chunk in (relevant_chunks or chunks[:8])
+    ]
+    inspection = {
+        "source_path": str(manifest.get("source_path") or source_path),
+        "normalized_path": str(manifest.get("normalized_path") or candidate.get("normalized_path") or ""),
+        "file_type": str(manifest.get("file_type") or ""),
+        "status": str(manifest.get("status") or ""),
+        "summary": str(manifest.get("summary") or attrs.get("summary") or "")[:300],
+        "tags": tags[:16],
+        "chunk_count": len(chunks),
+        "symbols": symbols[:8],
+        "config_keys": config_keys[:8],
+        "imports": imports[:8],
+        "segment_count": len(segments) if isinstance(segments, list) else 0,
+        "chunks": chunk_preview[:5],
+        "relevant_text": "\n\n".join(str(chunk.get("text") or "")[:1200] for chunk in relevant_chunks),
+    }
+    text = _render_inspection_evidence(inspection)
+    relevance = _fuzzy_relevance(terms, text)
+    path_mentioned = _path_mentioned(question, source_path)
+    score = 90 + relevance + (120 if path_mentioned else 0) + (90 if wants_structure else 0)
+    hits = [
+        SearchHit(
+            chunk_id=f"inspect:{stable_hash(source_path)}",
+            source_path=source_path,
+            normalized_path=str(inspection["normalized_path"]),
+            span="inspect",
+            text=text,
+            summary=f"Structured inspection for {source_path}",
+            tags=_dedupe_queries([*tags, "inspect", "attributes"], limit=20),
+            evidence_type=str(candidate.get("evidence_type") or "generic"),
+            score=score,
+            reason="inspect_candidate_files",
+        )
+    ]
+    for index, chunk in enumerate(relevant_chunks):
+        chunk_text = str(chunk.get("text") or "")
+        if not chunk_text.strip():
+            continue
+        chunk_span = str(chunk.get("span") or f"chunk:{index + 1}")
+        chunk_relevance = _fuzzy_relevance(terms, " ".join([source_path, str(chunk.get("summary") or ""), chunk_text]))
         hits.append(
             SearchHit(
-                chunk_id=f"inspect:{stable_hash(source_path)}",
+                chunk_id=f"inspect_chunk:{stable_hash(source_path + ':' + chunk_span + ':' + str(index))}",
                 source_path=source_path,
                 normalized_path=str(inspection["normalized_path"]),
-                span="inspect",
-                text=text,
-                summary=f"Structured inspection for {source_path}",
-                tags=_dedupe_queries([*tags, "inspect", "attributes"], limit=20),
-                evidence_type=str(candidate.get("evidence_type") or "generic"),
-                score=score,
+                span=chunk_span,
+                text=chunk_text,
+                summary=str(chunk.get("summary") or f"Relevant chunk from {source_path}")[:220],
+                tags=_dedupe_queries([*tags, "inspect", "candidate_chunk"], limit=20),
+                evidence_type=str(chunk.get("evidence_type") or candidate.get("evidence_type") or "generic"),
+                score=120 + chunk_relevance + (120 if path_mentioned else 0),
                 reason="inspect_candidate_files",
             )
         )
-        inspections.append(inspection)
-        for index, chunk in enumerate(relevant_chunks):
-            chunk_text = str(chunk.get("text") or "")
-            if not chunk_text.strip():
-                continue
-            chunk_span = str(chunk.get("span") or f"chunk:{index + 1}")
-            chunk_relevance = _fuzzy_relevance(terms, " ".join([source_path, str(chunk.get("summary") or ""), chunk_text]))
-            hits.append(
-                SearchHit(
-                    chunk_id=f"inspect_chunk:{stable_hash(source_path + ':' + chunk_span + ':' + str(index))}",
-                    source_path=source_path,
-                    normalized_path=str(inspection["normalized_path"]),
-                    span=chunk_span,
-                    text=chunk_text,
-                    summary=str(chunk.get("summary") or f"Relevant chunk from {source_path}")[:220],
-                    tags=_dedupe_queries([*tags, "inspect", "candidate_chunk"], limit=20),
-                    evidence_type=str(chunk.get("evidence_type") or candidate.get("evidence_type") or "generic"),
-                    score=120 + chunk_relevance + (120 if path_mentioned else 0),
-                    reason="inspect_candidate_files",
-                )
-            )
-    return hits, inspections
+    return hits, inspection
 
 
 def _relevant_file_chunks(chunks: list[dict[str, Any]], terms: list[str], *, limit: int) -> list[dict[str, Any]]:
@@ -3049,7 +4486,8 @@ def _rank_evidence(
                 collector_notes=hit.collector_notes,
             )
         )
-    ranked_all = sorted(ranked, key=lambda item: item.score, reverse=True)
+    gated, filtered = _gate_ranked_evidence(question, analysis, ranked)
+    ranked_all = sorted(gated, key=lambda item: item.score, reverse=True)
     selected_limit = _adaptive_evidence_limit(
         question,
         analysis,
@@ -3076,6 +4514,8 @@ def _rank_evidence(
         "available_source_count": len(available_sources),
         "selected_source_count": len(selected_sources),
         "selected_sources": selected_sources[:20],
+        "filtered_count": len(filtered),
+        "filtered": filtered[:20],
         "ranked": [
             {
                 "chunk_id": hit.chunk_id,
@@ -3091,6 +4531,120 @@ def _rank_evidence(
             for hit in ranked[: min(selected_limit, 20)]
         ],
     }
+
+
+def _gate_ranked_evidence(question: str, analysis: dict[str, Any], hits: list[SearchHit]) -> tuple[list[SearchHit], list[dict[str, Any]]]:
+    gated: list[SearchHit] = []
+    filtered: list[dict[str, Any]] = []
+    for hit in hits:
+        decision = _evidence_gate_decision(question, analysis, hit)
+        if decision["keep"]:
+            gated.append(
+                SearchHit(
+                    chunk_id=hit.chunk_id,
+                    source_path=hit.source_path,
+                    normalized_path=hit.normalized_path,
+                    span=hit.span,
+                    text=hit.text,
+                    summary=hit.summary,
+                    tags=[*hit.tags, f"gate:{int(decision['confidence'])}"],
+                    evidence_type=hit.evidence_type,
+                    score=hit.score + float(decision["confidence"]) * 0.25,
+                    reason=f"{hit.reason}+evidence_gate",
+                    collector=hit.collector,
+                    collector_score=hit.collector_score,
+                    collector_notes=_append_note(hit.collector_notes, f"gate {int(decision['confidence'])}: {decision['reason']}"),
+                )
+            )
+        else:
+            filtered.append(
+                {
+                    "chunk_id": hit.chunk_id,
+                    "source_path": hit.source_path,
+                    "span": hit.span,
+                    "evidence_type": hit.evidence_type,
+                    "confidence": round(float(decision["confidence"]), 1),
+                    "threshold": decision["threshold"],
+                    "reason": decision["reason"],
+                    "collector": hit.collector,
+                    "collector_score": hit.collector_score,
+                    "collector_notes": hit.collector_notes,
+                }
+            )
+    return gated, filtered
+
+
+def _evidence_gate_decision(question: str, analysis: dict[str, Any], hit: SearchHit) -> dict[str, Any]:
+    focus_terms = _focus_terms(question, analysis)
+    haystack = " ".join([hit.source_path, hit.normalized_path, hit.summary, hit.text[:3000], " ".join(hit.tags)])
+    focus_hits = [term for term in focus_terms if _term_in_hit(term, hit)]
+    focus_ratio = len(focus_hits) / max(len(focus_terms), 1) if focus_terms else 1.0
+    relevance = _fuzzy_relevance(focus_terms or _keyword_terms(question), haystack)
+    collector_score = float(hit.collector_score or 0.0)
+    confidence = collector_score * 0.55 + min(relevance, 50.0) * 0.75 + focus_ratio * 22.0
+    reasons: list[str] = [f"focus {len(focus_hits)}/{len(focus_terms)}", f"collector {collector_score:.0f}"]
+
+    strong_path = _path_mentioned(question, hit.source_path) or "mentioned_file" in hit.reason or "mentioned_source_file" in hit.reason
+    if strong_path:
+        confidence += 30
+        reasons.append("explicit path/mentioned file")
+    if hit.collector in {"inspect_candidate_files", "read_mentioned_files", "aggregate_evidence"}:
+        confidence += 10
+        reasons.append("deep collector")
+    if hit.reason in {"line_range"} or "line_range" in hit.reason or "aggregate" in hit.reason:
+        confidence += 18
+        reasons.append("structured aggregate")
+    if hit.evidence_type in {"runtime_code", "test", "config", "memory"}:
+        confidence += 8
+        reasons.append("authoritative type")
+
+    concrete_required = _asks_concrete_value_question(question)
+    if concrete_required:
+        if _hit_has_concrete_value(hit):
+            confidence += 18
+            reasons.append("contains concrete value")
+        else:
+            confidence -= 34
+            reasons.append("missing concrete value")
+
+    threshold = _evidence_gate_threshold(question, analysis, focus_terms)
+    keep = confidence >= threshold
+    if strong_path and collector_score >= 35:
+        keep = True
+    if hit.collector == "aggregate_evidence" and collector_score >= 35:
+        keep = True
+    if hit.collector == "agent_collect_evidence" and collector_score >= 60:
+        keep = True
+    if hit.collector == "read_source_files" and collector_score >= 60:
+        keep = True
+    if not keep:
+        reasons.append("below gate threshold")
+    return {
+        "keep": keep,
+        "confidence": max(0.0, min(100.0, confidence)),
+        "threshold": threshold,
+        "reason": "; ".join(reasons[:8]),
+    }
+
+
+def _evidence_gate_threshold(question: str, analysis: dict[str, Any], focus_terms: list[str]) -> int:
+    if not focus_terms:
+        return 30
+    if _asks_concrete_value_question(question):
+        return 58
+    if _needs_cross_file_coverage(question, analysis):
+        return 42
+    if _asks_comparison_question(question):
+        return 44
+    if str(analysis.get("intent") or "").casefold() in {"summary", "count", "list"}:
+        return 42
+    return 48
+
+
+def _append_note(notes: str, extra: str) -> str:
+    if not notes:
+        return extra
+    return f"{notes}; {extra}"
 
 
 def _verify_evidence(question: str, hits: list[SearchHit], analysis: dict[str, Any]) -> dict[str, Any]:
@@ -3360,6 +4914,15 @@ def _collector_score_hit(
     if collector in {"inspect_candidate_files", "read_mentioned_files", "aggregate_evidence"}:
         score += 12.0
         notes.append("deep read")
+    if collector == "agent_search_queries":
+        score += 18.0
+        notes.append("agent requested search")
+    if collector == "agent_collect_evidence":
+        score += 28.0
+        notes.append("agent requested full collection")
+    if collector == "read_source_files":
+        score += 32.0
+        notes.append("agent requested source read")
     if collector == "aggregate_evidence" and analysis.get("intent") in {"count", "list", "summary"}:
         score += 22.0
         notes.append("aggregate gate")
@@ -3448,6 +5011,8 @@ def _hit_has_concrete_value(hit: SearchHit) -> bool:
     return bool(
         re.search(r"#[0-9A-Fa-f]{3,8}\b", text)
         or re.search(r"\brgba?\s*\(", text, flags=re.IGNORECASE)
+        or re.search(r"\bsk-[A-Za-z0-9_-]{6,}\b", text)
+        or re.search(r"\b[A-Za-z0-9]+(?:-[A-Za-z0-9]+){2,}\b", text)
         or re.search(r"\b[A-Za-z_][\w.-]*\s*[:=]\s*['\"]?(?:#[0-9A-Fa-f]{3,8}|v?\d[\w.-]*|true|false|[A-Z][A-Z0-9_]{2,})\b", text)
         or re.search(r"\b\d+(?:\.\d+)?\s*(?:px|rem|em|kg|g|mm|cm|m|hz|khz|mhz|v|w|nm|n·m|nm|%|元|美元|rmb|usd)\b", text, flags=re.IGNORECASE)
         or re.search(r"\bv?\d+\.\d+(?:\.\d+)?\b", text, flags=re.IGNORECASE)
@@ -3472,6 +5037,25 @@ def _coverage_check(
     concrete_required = _asks_concrete_value_question(question)
     concrete_sources = _dedupe_queries([hit.source_path for hit in hits if _hit_has_concrete_value(hit)], limit=80)
     if not hits:
+        if concrete_required and (available_sources or high_value_sources):
+            missing_sources = high_value_sources or available_sources
+            return {
+                "sufficient": False,
+                "should_continue": False,
+                "reason": "missing_concrete_value",
+                "stopped_reason": "supplement_request_repeated",
+                "evidence_goal": evidence_goal,
+                "stop_when": stop_when,
+                "needs_cross_file_coverage": needs_cross_file,
+                "available_source_count": len(available_sources),
+                "selected_source_count": 0,
+                "selected_sources": [],
+                "missing_sources": missing_sources[:30],
+                "supplement_limit": min(24, max(requested_limit, len(missing_sources) * 2, 8)),
+                "concrete_value_required": True,
+                "concrete_value_sources": [],
+                "stop_policy": "候选证据被相关度门控过滤后仍未找到具体值；回答阶段必须说明缺少可引用的具体值证据。",
+            }
         return {
             "sufficient": False,
             "should_continue": False,
@@ -3594,6 +5178,32 @@ def _desired_coverage_source_count(available_sources: list[str]) -> int:
     if count <= 12:
         return count
     return min(24, max(12, int(count * 0.75)))
+
+
+def _supplement_round_limit(coverage: dict[str, Any], analysis: dict[str, Any]) -> int:
+    missing_count = len(_string_list(coverage.get("missing_sources")))
+    mode = str(analysis.get("coverage_mode") or "").casefold()
+    intent = str(analysis.get("intent") or "").casefold()
+    if missing_count >= 12 or mode == "cross_file":
+        return 6
+    if missing_count >= 6 or intent in {"summary", "count", "list"}:
+        return 5
+    if missing_count >= 2 or mode == "comparison":
+        return 4
+    return 3
+
+
+def _agent_tool_round_limit(*, agent_tool_stage: str, coverage: dict[str, Any], analysis: dict[str, Any]) -> int:
+    mode = str(analysis.get("coverage_mode") or "").casefold()
+    intent = str(analysis.get("intent") or "").casefold()
+    missing_count = len(_string_list(coverage.get("missing_sources")))
+    if mode == "cross_file" or missing_count >= 12:
+        return 6
+    if intent in {"summary", "count", "list"} or missing_count >= 6:
+        return 5
+    if agent_tool_stage == "compose":
+        return 4
+    return 4
 
 
 def _supplement_missing_source_evidence(
@@ -4472,23 +6082,7 @@ def _read_adjacent_chunks(root: Path, hits: list[SearchHit], *, limit: int, term
             by_source.setdefault(hit.source_path, []).append(hit)
     if not by_source:
         return []
-    conn = sqlite3.connect(db_path)
-    try:
-        conn.row_factory = sqlite3.Row
-        rows_by_source: dict[str, list[sqlite3.Row]] = {}
-        for source_path in by_source:
-            rows = conn.execute(
-                """
-                SELECT *
-                FROM chunks
-                WHERE source_path = ?
-                ORDER BY span
-                """,
-                (source_path,),
-            ).fetchall()
-            rows_by_source[source_path] = sorted(rows, key=lambda row: _span_start_line(str(row["span"] or "")) or 0)
-    finally:
-        conn.close()
+    rows_by_source = _parallel_adjacent_rows(db_path, list(by_source))
     result: list[SearchHit] = []
     seen: set[str] = set()
     source_best_scores: dict[str, float] = {}
@@ -4518,6 +6112,39 @@ def _read_adjacent_chunks(root: Path, hits: list[SearchHit], *, limit: int, term
                 if len(result) >= limit:
                     return result
     return result
+
+
+def _parallel_adjacent_rows(db_path: Path, source_paths: list[str]) -> dict[str, list[sqlite3.Row]]:
+    if len(source_paths) <= 1:
+        return {source_path: _adjacent_rows_for_source(db_path, source_path) for source_path in source_paths}
+    rows_by_source: dict[str, list[sqlite3.Row]] = {}
+    with ThreadPoolExecutor(max_workers=min(len(source_paths), 6)) as executor:
+        futures = {executor.submit(_adjacent_rows_for_source, db_path, source_path): source_path for source_path in source_paths}
+        for future in as_completed(futures):
+            source_path = futures[future]
+            try:
+                rows_by_source[source_path] = future.result()
+            except Exception:
+                rows_by_source[source_path] = []
+    return {source_path: rows_by_source.get(source_path, []) for source_path in source_paths}
+
+
+def _adjacent_rows_for_source(db_path: Path, source_path: str) -> list[sqlite3.Row]:
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            """
+            SELECT *
+            FROM chunks
+            WHERE source_path = ?
+            ORDER BY span
+            """,
+            (source_path,),
+        ).fetchall()
+        return sorted(rows, key=lambda row: _span_start_line(str(row["span"] or "")) or 0)
+    finally:
+        conn.close()
 
 
 def _chunk_row_to_hit(row: sqlite3.Row, *, score: float) -> SearchHit:
@@ -4598,6 +6225,589 @@ def _keyword_queries(question: str) -> list[str]:
     return [compact] if compact and compact != question else []
 
 
+def _llm_request_additional_tools(
+    client: ChatClient,
+    question: str,
+    hits: list[SearchHit],
+    *,
+    analysis: dict[str, Any],
+    coverage: dict[str, Any],
+    read_only_checks: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    evidence = [_evidence_preview(hit, max_text=1400) for hit in hits[:10]]
+    system_prefix = _tool_scheduler_system_prompt("evidence_followup") + "\n\nLegacy notes:\n"
+    try:
+        response = client.chat(
+            [
+                {
+                    "role": "system",
+                    "content": (system_prefix +
+                        "你是带只读工具的文件检索 Agent。你的任务不是回答用户，而是判断当前证据是否足够。"
+                        "如果证据里只出现了某个关键文件路径、符号、配置项或下一跳线索，但没有读到那个关键文件的内容，"
+                        "必须请求工具继续读取。只返回严格 JSON，不要 Markdown。"
+                        "可用工具以 available_tools/tool_response_format 为准，可以继续搜索、读取镜像、读取源文件或请求 web_search。"
+                        "read_file_mirrors 用于按 source path 或路径后缀读取归一化 Markdown 文件镜像。"
+                        "返回格式："
+                        "{\"needs_tools\":true|false,\"reason\":\"...\","
+                        "\"tool_requests\":[{\"tool\":\"read_file_mirrors\",\"paths\":[\"...\"],\"reason\":\"...\"}]}"
+                        "The example above is not a tool limit; available_tools/tool_response_format is authoritative. "
+                        "如果证据已经足够回答，返回 needs_tools=false 和空 tool_requests。"
+                    )
+                    + _agent_tool_protocol_text(),
+                },
+                {
+                    "role": "user",
+                    "content": json.dumps(
+                        {
+                            "question": question,
+                            "analysis": analysis,
+                            "coverage": coverage,
+                            "available_tools": _agent_tool_specs(),
+                            "tool_response_format": _agent_tool_response_format(),
+                            "local_evidence": evidence,
+                            "read_only_checks": read_only_checks or {},
+                        },
+                        ensure_ascii=False,
+                    ),
+                },
+            ],
+            max_tokens=900,
+            temperature=0,
+        )
+        parsed = _parse_json_object(response)
+    except Exception as exc:
+        return {
+            "needs_tools": False,
+            "tool_requests": [],
+            "reason": "llm_tool_request_parse_failed",
+            "error": str(exc)[:500],
+        }
+    requests = _llm_tool_requests(parsed)
+    return {
+        "needs_tools": bool(parsed.get("needs_tools") and requests),
+        "reason": str(parsed.get("reason") or ""),
+        "tool_requests": requests,
+    }
+
+
+def _llm_select_initial_tools(
+    client: ChatClient,
+    question: str,
+    *,
+    analysis: dict[str, Any],
+    queries: list[str],
+    project_map: dict[str, Any],
+    conversation_context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    system_prefix = _tool_scheduler_system_prompt("initial_tool_selection") + "\n\nLegacy notes:\n"
+    try:
+        response = client.chat(
+            [
+                {
+                    "role": "system",
+                    "content": (system_prefix +
+                        "你是文件问答 Agent 的首轮工具调度器。"
+                        "任务是根据问题、分析、项目地图和候选 query，决定第一步是否需要调用工具。"
+                        "如果问题需要本地知识库证据，通常调用 collect_evidence。"
+                        "如果只需要追加少量检索词，调用 search_queries。"
+                        "如果已经知道明确 source path 或 normalized path，调用 read_file_mirrors。"
+                        "如果不需要工具，返回 needs_tools=false。"
+                    )
+                    + _agent_tool_protocol_text(),
+                },
+                {
+                    "role": "user",
+                    "content": json.dumps(
+                        {
+                            "question": question,
+                            "analysis": analysis,
+                            "planned_queries": queries,
+                            "project_map": project_map,
+                            "conversation_context": conversation_context or {},
+                            "available_tools": _agent_tool_specs(),
+                            "tool_response_format": _agent_tool_response_format(),
+                        },
+                        ensure_ascii=False,
+                    ),
+                },
+            ],
+            max_tokens=900,
+            temperature=0,
+        )
+        parsed = _parse_json_object(response)
+    except Exception as exc:
+        return {
+            "needs_tools": False,
+            "tool_requests": [],
+            "reason": "initial_tool_selection_failed",
+            "error": str(exc)[:500],
+        }
+    requests = _llm_tool_requests(parsed)
+    return {
+        "needs_tools": bool(parsed.get("needs_tools") and requests),
+        "reason": str(parsed.get("reason") or ""),
+        "tool_requests": requests,
+    }
+
+
+def _legacy_agent_tool_specs() -> list[dict[str, Any]]:
+    return [
+        {
+            "name": "collect_evidence",
+            "description": "Run one full local evidence collection pass: parallel FTS retrieval, read-only source scan, candidate files, inspect, and mirror reads.",
+            "args_schema": {"queries": ["optional search terms for this pass"], "reason": "why a full collection pass is needed"},
+            "read_only": True,
+        },
+        {
+            "name": "search_queries",
+            "description": "Run additional local SQLite/FTS searches for specific keywords, filenames, symbols, tags, or short phrases.",
+            "args_schema": {"queries": ["keywords, filenames, symbols, terms, or phrases"], "reason": "why extra search is needed"},
+            "read_only": True,
+        },
+        {
+            "name": "read_file_mirrors",
+            "description": "Read normalized Markdown mirrors by source path, normalized path, or path suffix.",
+            "args_schema": {"paths": ["source path, normalized path, or path suffix"], "reason": "why the full mirror is needed"},
+            "read_only": True,
+        },
+        {
+            "name": "read_source_files",
+            "description": "Read source_root text files by source path or filename suffix. Use when mirrors are missing/stale or the model already knows the exact source/config file to open.",
+            "args_schema": {"paths": ["source path or filename suffix"], "reason": "why direct source reading is needed"},
+            "read_only": True,
+        },
+        {
+            "name": "web_search",
+            "description": "Search the public web for external background, terminology, or current public information. Do not use it for private local memories, secrets, tokens, or source-only facts.",
+            "args_schema": {"queries": ["public web search queries"], "reason": "why external public context is needed"},
+            "read_only": True,
+        },
+    ]
+    return [
+        {
+            "name": "collect_evidence",
+            "description": "运行一轮完整本地证据收集：并行检索、只读源扫描、候选文件、inspect 和文件镜像读取。用于当前证据窗口太薄、需要重新组织一轮检索拓扑时。",
+            "args_schema": {"queries": ["可选；用于本轮收集的检索词"], "reason": "为什么需要完整收集"},
+            "read_only": True,
+        },
+        {
+            "name": "search_queries",
+            "description": "追加本地 SQLite/FTS 检索词，用于当前证据只有粗线索、缺少目标文件或缺少关键术语时继续召回。",
+            "args_schema": {"queries": ["关键词、文件名、符号名、术语或短语"], "reason": "为什么需要追加检索"},
+            "read_only": True,
+        },
+        {
+            "name": "read_file_mirrors",
+            "description": "按 source path、normalized path 或路径后缀读取归一化 Markdown 文件镜像。",
+            "args_schema": {"paths": ["source path 或路径后缀"], "reason": "为什么需要读取完整文件镜像"},
+            "read_only": True,
+        },
+    ]
+
+
+def _legacy_agent_tool_response_format() -> dict[str, Any]:
+    return {
+        "needs_tools": "boolean; true when more tool calls are needed",
+        "reason": "brief reason",
+        "tool_requests": [
+            {"tool": "collect_evidence", "queries": ["..."], "reason": "..."},
+            {"tool": "search_queries", "queries": ["..."], "reason": "..."},
+            {"tool": "read_file_mirrors", "paths": ["..."], "reason": "..."},
+            {"tool": "read_source_files", "paths": ["..."], "reason": "..."},
+            {"tool": "web_search", "queries": ["..."], "reason": "..."},
+        ],
+    }
+    return {
+        "needs_tools": "boolean；证据不足且需要继续调用工具时为 true",
+        "reason": "简短说明为什么需要或不需要工具",
+        "tool_requests": [
+            {"tool": "collect_evidence", "queries": ["..."], "reason": "..."},
+            {"tool": "search_queries", "queries": ["..."], "reason": "..."},
+            {"tool": "read_file_mirrors", "paths": ["..."], "reason": "..."},
+        ],
+    }
+
+
+def _legacy_agent_tool_protocol_text() -> str:
+    return (
+        "Tool protocol has highest priority: if more evidence is needed, return strict JSON only. "
+        "Available tools: collect_evidence, search_queries, read_file_mirrors, read_source_files, web_search. "
+        "collect_evidence uses queries; search_queries uses queries; web_search uses queries; read_file_mirrors uses paths; read_source_files uses paths. "
+        "If you know a local file needs to be opened, call read_file_mirrors or read_source_files instead of saying the user should open it. "
+        "If external public context is needed, call web_search instead of guessing. "
+        "If older prompt text conflicts with available_tools/tool_response_format, follow available_tools/tool_response_format."
+    )
+    return (
+        "工具协议优先级最高：如果需要继续收集证据，只返回严格 JSON，不要输出自然语言。"
+        "可用工具是 collect_evidence、search_queries、read_file_mirrors、read_source_files 和 web_search。"
+        "collect_evidence 参数为 queries，用于运行一轮完整本地证据收集。"
+        "search_queries 参数为 queries，用于追加本地检索。"
+        "read_file_mirrors 参数为 paths，用于读取完整归一化文件镜像。"
+        "如果旧提示词与 available_tools/tool_response_format 冲突，以 available_tools/tool_response_format 为准。"
+    )
+
+
+def _execute_llm_tool_requests(
+    root: Path,
+    question: str,
+    requests: list[dict[str, Any]],
+    *,
+    analysis: dict[str, Any],
+    limit: int,
+    source_root: Path | None = None,
+    web_search_client: WebSearchClient | None = None,
+) -> tuple[list[SearchHit], list[dict[str, Any]], list[WebSearchResult], dict[str, Any]]:
+    context = AgentToolContext(
+        root=root,
+        question=question,
+        analysis=analysis,
+        limit=limit,
+        source_root=source_root,
+        web_search_client=web_search_client,
+    )
+    executor = _build_agent_tool_executor(context)
+    result = executor.execute(
+        requests,
+        collect_fallback_queries=_dedupe_queries([question, str(analysis.get("subject") or "")], limit=4),
+    )
+    return result.hits, result.files, result.web_results, result.summary
+
+
+def _build_agent_tool_executor(
+    context: AgentToolContext,
+) -> AgentToolExecutor:
+    root = context.root
+    question = context.question
+    analysis = context.analysis
+    limit = context.limit
+    source_root = context.source_root
+
+    def collect_evidence_tool(collect_queries: list[str]) -> tuple[list[SearchHit], list[dict[str, Any]], dict[str, Any]]:
+        collected = _collect_initial_evidence(
+            root,
+            question,
+            analysis,
+            collect_queries,
+            source_root=source_root,
+            context_hits=[],
+            limit=limit,
+            round_start=0,
+        )
+        scored_hits = _score_collected_hits("agent_collect_evidence", question, analysis, list(collected.merged.values()))
+        return scored_hits, collected.file_mirror_evidence, {
+            "queries": collect_queries,
+            "elapsed_ms": collected.collection_elapsed_ms,
+            "collector_sum_ms": collected.collector_sum_ms,
+            "collector_count": len(collected.collector_batches),
+            "collectors": collected.collector_batches,
+            "tool_calls": collected.tool_calls,
+        }
+
+    def search_query_tool(query: str) -> tuple[list[SearchHit], dict[str, Any]]:
+        started = time.perf_counter()
+        raw_hits = retrieve(root, query, limit=max(3, min(limit, 12)))
+        scored_hits = _score_collected_hits("agent_search_queries", question, analysis, raw_hits, query=query)
+        accepted_hits, file_gate = _gate_query_hits_by_file(question, analysis, scored_hits, query=query)
+        return accepted_hits, {
+            "query": query,
+            "elapsed_ms": _elapsed_ms(started),
+            "raw_hit_count": len(raw_hits),
+            "accepted_hit_count": len(accepted_hits),
+            "accepted_files": file_gate.get("accepted_files", [])[:8],
+            "rejected_files": file_gate.get("rejected_files", [])[:8],
+        }
+
+    return AgentToolExecutor(
+        collect_evidence=collect_evidence_tool,
+        resolve_file_mirrors=lambda paths, reason: _candidate_files_for_requested_paths(root, paths, reason=reason),
+        read_source_files=lambda paths, reason: _read_source_files_tool(root, source_root, paths, reason=reason),
+        search_query=search_query_tool,
+        web_search=lambda queries: _run_agent_web_search_tool(context.web_search_client, question, queries),
+        merge_candidates=lambda candidates: _merge_candidate_files([], candidates)[:limit],
+        read_file_mirrors=lambda candidates: _read_file_mirrors(root, question, candidates, analysis, limit=limit),
+        dedupe_web_results=_dedupe_web_results,
+        web_result_preview=_web_result_preview,
+        evidence_preview=_evidence_preview,
+    )
+
+
+def _run_agent_web_search_tool(
+    client: WebSearchClient | None,
+    question: str,
+    queries: list[str],
+) -> tuple[list[WebSearchResult], dict[str, Any]]:
+    started = time.perf_counter()
+    clean_queries = _dedupe_queries([query.strip() for query in queries if query.strip()], limit=5)
+    if client is None:
+        return [], {
+            "status": "skipped",
+            "reason": "web_search_client_not_configured",
+            "queries": clean_queries,
+            "elapsed_ms": _elapsed_ms(started),
+        }
+    if not _can_web_search_question(question):
+        return [], {
+            "status": "blocked",
+            "blocked_reason": "question_may_contain_private_or_local_data",
+            "queries": clean_queries,
+            "elapsed_ms": _elapsed_ms(started),
+        }
+    results: list[WebSearchResult] = []
+    searches: list[dict[str, Any]] = []
+    for query in clean_queries:
+        if not _can_web_search_question(query):
+            searches.append({"query": query, "status": "blocked", "blocked_reason": "query_may_contain_private_or_local_data"})
+            continue
+        query_started = time.perf_counter()
+        try:
+            query_results = client.search(query, limit=5)
+        except Exception as exc:
+            searches.append({"query": query, "status": "error", "error": str(exc)[:300], "elapsed_ms": _elapsed_ms(query_started)})
+            continue
+        results.extend(query_results)
+        searches.append(
+            {
+                "query": query,
+                "status": "ok",
+                "count": len(query_results),
+                "elapsed_ms": _elapsed_ms(query_started),
+                "results": [_web_result_preview(item, max_text=220) for item in query_results[:3]],
+            }
+        )
+    unique_results = _dedupe_web_results(results)
+    return unique_results, {
+        "status": "ok" if unique_results else "empty",
+        "queries": clean_queries,
+        "elapsed_ms": _elapsed_ms(started),
+        "searches": searches,
+        "count": len(unique_results),
+        "results": [_web_result_preview(item) for item in unique_results[:5]],
+    }
+
+
+def _read_source_files_tool(
+    normalized_root: Path,
+    source_root: Path | None,
+    paths: list[str],
+    *,
+    reason: str,
+) -> tuple[list[SearchHit], list[dict[str, Any]]]:
+    if source_root is None or not source_root.exists():
+        return [], [{"status": "skipped", "reason": "no source_root", "requested_paths": paths[:20]}]
+    hits: list[SearchHit] = []
+    records: list[dict[str, Any]] = []
+    for requested in paths[:8]:
+        clean = _clean_tool_requested_path(requested)
+        if not clean:
+            continue
+        source_file = _resolve_source_file(source_root, clean)
+        if source_file is None:
+            records.append({"requested_path": clean, "status": "missing"})
+            continue
+        if not _source_grep_file_allowed(source_root, source_file):
+            records.append({"requested_path": clean, "status": "not_allowed"})
+            continue
+        try:
+            text = _read_source_text(source_file)
+        except OSError as exc:
+            records.append({"requested_path": clean, "status": "error", "error": str(exc)[:300]})
+            continue
+        relative_path = source_file.relative_to(source_root).as_posix()
+        truncated = len(text) > 80_000
+        evidence_text = text[:80_000]
+        tags = ["live_source", "direct_source_read"]
+        if truncated:
+            tags.append("truncated")
+        if _source_newer_than_index(normalized_root, source_file, relative_path):
+            tags.append("source_newer_than_index")
+        hit = SearchHit(
+            chunk_id=f"source_file:{stable_hash(relative_path + ':' + evidence_text[:2000])}",
+            source_path=relative_path,
+            normalized_path=f"source://{relative_path}",
+            span="source_file",
+            text=evidence_text,
+            summary=f"Direct source file read: {relative_path}",
+            tags=tags,
+            evidence_type=_source_path_evidence_type(relative_path),
+            score=460,
+            reason=f"llm_requested_source_file:{reason}".strip(":"),
+            collector="read_source_files",
+            collector_score=100,
+            collector_notes="agent requested direct source file read",
+        )
+        hits.append(hit)
+        records.append(
+            {
+                "requested_path": clean,
+                "source_path": relative_path,
+                "status": "read",
+                "size": len(text),
+                "truncated": truncated,
+                "evidence_type": hit.evidence_type,
+            }
+        )
+    return hits, records
+
+
+def _candidate_files_for_requested_paths(root: Path, paths: list[str], *, reason: str = "") -> tuple[list[dict[str, Any]], list[str]]:
+    db_path = root / INDEX_FILENAME
+    if not db_path.exists():
+        return [], paths
+    candidates: list[dict[str, Any]] = []
+    unresolved: list[str] = []
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        for requested in paths:
+            clean = _clean_tool_requested_path(requested)
+            if not clean:
+                continue
+            rows = _lookup_requested_file_rows(conn, clean)
+            if not rows:
+                unresolved.append(clean)
+                continue
+            for row in rows:
+                candidates.append(
+                    {
+                        "source_path": row["source_path"],
+                        "normalized_path": row["normalized_path"],
+                        "evidence_type": row["evidence_type"] or "generic",
+                        "summary": row["summary"] or "",
+                        "score": 260,
+                        "confidence": 100,
+                        "threshold": 0,
+                        "reason": f"llm requested file mirror: {reason}".strip(),
+                    }
+                )
+    finally:
+        conn.close()
+    return candidates, unresolved
+
+
+def _lookup_requested_file_rows(conn: sqlite3.Connection, clean_path: str) -> list[sqlite3.Row]:
+    normalized = clean_path.removesuffix(".md")
+    patterns = [normalized, clean_path]
+    rows: list[sqlite3.Row] = []
+    seen: set[str] = set()
+    for value in patterns:
+        query_rows = conn.execute(
+            """
+            SELECT source_path, normalized_path, evidence_type, summary, file_type, status
+            FROM files
+            WHERE source_path = ?
+               OR normalized_path = ?
+               OR source_path LIKE ?
+               OR normalized_path LIKE ?
+            LIMIT 8
+            """,
+            (value, value, f"%/{value}", f"%/{value}.md"),
+        ).fetchall()
+        for row in query_rows:
+            key = str(row["source_path"])
+            if key not in seen:
+                seen.add(key)
+                rows.append(row)
+    if rows:
+        return rows
+    basename = Path(normalized).name
+    if not basename:
+        return []
+    query_rows = conn.execute(
+        """
+        SELECT source_path, normalized_path, evidence_type, summary, file_type, status
+        FROM files
+        WHERE source_path LIKE ? OR normalized_path LIKE ?
+        LIMIT 8
+        """,
+        (f"%/{basename}", f"%/{basename}.md"),
+    ).fetchall()
+    return list(query_rows)
+
+
+def _tool_request_from_answer_text(text: str) -> dict[str, Any]:
+    stripped = str(text or "").strip()
+    if not (stripped.startswith("{") or stripped.startswith("```")):
+        return {}
+    try:
+        parsed = _parse_json_object(stripped)
+    except Exception:
+        return {}
+    requests = _llm_tool_requests(parsed)
+    if not requests:
+        return {}
+    return {
+        "needs_tools": True,
+        "reason": str(parsed.get("reason") or parsed.get("message") or "compose_answer_requested_tools"),
+        "tool_requests": requests,
+    }
+
+
+def _llm_guard_final_answer_tool_request(
+    client: ChatClient,
+    question: str,
+    candidate_answer: str,
+    hits: list[SearchHit],
+    *,
+    analysis: dict[str, Any] | None = None,
+    coverage: dict[str, Any] | None = None,
+    read_only_checks: dict[str, Any] | None = None,
+    web_results: list[WebSearchResult] | None = None,
+) -> dict[str, Any]:
+    if not candidate_answer.strip():
+        return {}
+    evidence = [_evidence_preview(hit, max_text=900) for hit in hits[:8]]
+    web_evidence = [_web_result_preview(item, max_text=500) for item in (web_results or [])[:5]]
+    try:
+        response = client.chat(
+            [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are the final-answer protocol guard for a tool-using file QA agent. "
+                        "Return strict JSON only. Your job is not to answer the user. "
+                        "Inspect candidate_final_answer. If it is already a real final answer, return needs_tools=false. "
+                        "If it says or implies that the agent still needs to search, open/read a local file, inspect source, or search the web before answering, "
+                        "convert that missing action into tool_requests using the available tools. "
+                        "Do not use regex-style keyword rules; compare the user's question, candidate answer, and evidence semantically. "
+                        "Never ask the user to open a file when read_file_mirrors or read_source_files can do it. "
+                        "Never guess external public facts when web_search is available. "
+                    )
+                    + _agent_tool_protocol_text(),
+                },
+                {
+                    "role": "user",
+                    "content": json.dumps(
+                        {
+                            "question": question,
+                            "candidate_final_answer": candidate_answer,
+                            "analysis": analysis or {},
+                            "coverage": coverage or {},
+                            "available_tools": _agent_tool_specs(),
+                            "tool_response_format": _agent_tool_response_format(),
+                            "local_evidence": evidence,
+                            "web_evidence": web_evidence,
+                            "read_only_checks": read_only_checks or {},
+                        },
+                        ensure_ascii=False,
+                    ),
+                },
+            ],
+            max_tokens=900,
+            temperature=0,
+        )
+        parsed = _parse_json_object(response)
+    except Exception:
+        return {}
+    requests = _llm_tool_requests(parsed)
+    if not (parsed.get("needs_tools") and requests):
+        return {}
+    return {
+        "needs_tools": True,
+        "reason": str(parsed.get("reason") or "final_answer_guard_requested_tools")[:500],
+        "tool_requests": requests,
+    }
+
+
 def _compose_llm_answer(
     client: ChatClient,
     question: str,
@@ -4608,27 +6818,42 @@ def _compose_llm_answer(
     read_only_checks: dict[str, Any] | None = None,
     web_results: list[WebSearchResult] | None = None,
 ) -> str:
-    evidence = [_evidence_preview(hit, max_text=2200) for hit in hits[:8]]
+    evidence = _compose_local_evidence_payload(question, analysis or {}, hits)
     web_evidence = [_web_result_preview(item, max_text=900) for item in (web_results or [])[:5]]
+    system_prefix = _compose_answer_system_prompt() + "\n\nLegacy notes:\n"
     response = client.chat(
         [
             {
                 "role": "system",
-                "content": (
+                "content": (system_prefix +
                     "你是一个基于工具检索证据回答的中文 agent。优先根据 local_evidence 回答。"
                     "如果 question 中包含上下文，必须遵循其中标注的当前最后一条用户指令；"
                     "历史上下文只能作为参考，不能覆盖或改写最后一条用户指令。"
                     "使用本地证据时必须引用 source_path 和 span；证据不足或冲突时明确说明。"
                     "local_evidence 里的 collector、collector_score、collector_notes 是证据收集工具的自评。"
+                    "local_evidence 中 evidence_granularity=file_mirror 的条目是文件的归一化 Markdown 镜像，"
+                    "优先按完整文件证据阅读；不要把它当作普通 chunk 或标题摘要。"
+                    "local_evidence 是工具链已经筛选和读取过的证据窗口；如果里面有多条不同来源证据，必须综合这些证据回答，"
+                    "不要因为其中某一条是粗读或标题段，就把整个回答提前结束为“目前只读到某段”。"
+                    "rank_evidence 已经用 evidence_gate 过滤掉与原问题相关度或置信度太低的召回结果；"
+                    "你只能把 local_evidence 当作可用证据，不要复活未提供的低置信度召回。"
+                    "如果 local_evidence 仍然和 question 的核心要求有差距，必须明确说明差距是什么，"
+                    "例如缺少具体值、缺少目标文件细读、缺少跨文件覆盖，而不是用不相干证据补齐结论。"
                     "collector_score 低或 notes 表示 rough/weak/missing concrete value 的证据只能当线索，不能作为具体结论。"
                     "回答颜色、色值、尺寸、版本、参数、日期、配置等具体值时，必须优先使用包含具体值且 collector_score 较高的证据；"
                     "如果只有粗读、文件名、目录、摘要或弱关键词匹配，不要编造具体值，要明确说还需要细读对应文件。"
+                    "如果你判断还需要读取某个本地文件镜像才能回答，不要把“需要打开某文件”写成最终答案；"
+                    "此时只返回严格 JSON："
+                    "{\"needs_tools\":true,\"reason\":\"...\",\"tool_requests\":[{\"tool\":\"read_file_mirrors\",\"paths\":[\"source/path/or/suffix\"],\"reason\":\"...\"}]}"
+                    "The example above is not a tool limit; available_tools/tool_response_format is authoritative and may include search_queries, read_source_files, or web_search. "
+                    "可用工具以 available_tools/tool_response_format 为准；只有证据已经足够时，才返回自然语言最终答案。"
                     "web_evidence 只能用于补充外部背景、术语和最新公开信息，使用时必须引用 title 和 url，"
                     "并明确它不是本地知识库证据。不要把 web_evidence 推断成本地文件事实。"
                     "最终回答使用一个统一回复，不要拆成“简要回答/详细回答”两段。"
                     "开头直接给实质结论，不要写“好的”“根据证据”“这里是概括”这类寒暄或元说明；"
                     "随后自然展开证据、出处、冲突和不确定性。"
-                ),
+                )
+                + _agent_tool_protocol_text(),
             },
             {
                 "role": "user",
@@ -4636,6 +6861,9 @@ def _compose_llm_answer(
                     {
                         "question": question,
                         "analysis": analysis or {},
+                        "evidence_window": {"provided": len(evidence), "available_ranked_hits": len(hits)},
+                        "available_tools": _agent_tool_specs(),
+                        "tool_response_format": _agent_tool_response_format(),
                         "aggregation": aggregation or {},
                         "local_evidence": evidence,
                         "read_only_checks": read_only_checks or {},
@@ -4645,10 +6873,80 @@ def _compose_llm_answer(
                 ),
             },
         ],
-        max_tokens=1800,
+        max_tokens=2600,
         temperature=0.1,
     )
     return response.strip()
+
+
+def _compose_local_evidence_payload(question: str, analysis: dict[str, Any], hits: list[SearchHit]) -> list[dict[str, Any]]:
+    evidence_limit = _compose_evidence_limit(question, analysis, hits)
+    selected = _prioritize_file_mirrors_for_compose(hits, limit=evidence_limit)
+    payload: list[dict[str, Any]] = []
+    remaining_budget = _compose_text_budget(question, analysis, selected)
+    for hit in selected:
+        if hit.span == "file_mirror" or hit.collector == "read_file_mirrors" or "file_mirror" in hit.tags:
+            max_text = min(20000, max(8000, remaining_budget // max(1, len(selected) - len(payload))))
+        else:
+            max_text = min(3200, max(1400, remaining_budget // max(2, len(selected) - len(payload) + 2)))
+        item = _evidence_preview(hit, max_text=max_text)
+        if hit.span == "file_mirror" or hit.collector == "read_file_mirrors" or "file_mirror" in hit.tags:
+            item["evidence_granularity"] = "file_mirror"
+            item["instruction"] = "This is the normalized Markdown mirror of the file. Use the full text below as file-level evidence, not as a short chunk preview."
+        else:
+            item["evidence_granularity"] = "chunk_or_inspect"
+        payload.append(item)
+        remaining_budget = max(0, remaining_budget - len(str(item.get("text") or "")))
+    return payload
+
+
+def _prioritize_file_mirrors_for_compose(hits: list[SearchHit], *, limit: int) -> list[SearchHit]:
+    if limit <= 0:
+        return []
+    file_mirrors = [hit for hit in hits if hit.span == "file_mirror" or hit.collector == "read_file_mirrors" or "file_mirror" in hit.tags]
+    others = [hit for hit in hits if hit not in file_mirrors]
+    ordered: list[SearchHit] = []
+    seen_sources: set[str] = set()
+    for hit in file_mirrors:
+        if hit.source_path in seen_sources:
+            continue
+        seen_sources.add(hit.source_path)
+        ordered.append(hit)
+        if len(ordered) >= limit:
+            return ordered
+    for hit in others:
+        if len(ordered) >= limit:
+            break
+        if hit.source_path in seen_sources and len(ordered) >= max(3, limit // 2):
+            continue
+        ordered.append(hit)
+    return ordered[:limit]
+
+
+def _compose_text_budget(question: str, analysis: dict[str, Any], selected: list[SearchHit]) -> int:
+    mirror_count = sum(1 for hit in selected if hit.span == "file_mirror" or hit.collector == "read_file_mirrors" or "file_mirror" in hit.tags)
+    if _needs_cross_file_coverage(question, analysis) or str(analysis.get("intent") or "").casefold() in {"summary", "count", "list"}:
+        return min(120000, max(50000, mirror_count * 14000))
+    if _asks_comparison_question(question):
+        return min(90000, max(42000, mirror_count * 16000))
+    if _asks_concrete_value_question(question):
+        return min(70000, max(30000, mirror_count * 12000))
+    return min(65000, max(28000, mirror_count * 12000))
+
+
+def _compose_evidence_limit(question: str, analysis: dict[str, Any], hits: list[SearchHit]) -> int:
+    if not hits:
+        return 0
+    source_count = len({hit.source_path for hit in hits if hit.source_path})
+    if _needs_cross_file_coverage(question, analysis):
+        return min(len(hits), max(16, source_count * 2))
+    if _asks_comparison_question(question):
+        return min(len(hits), max(12, source_count * 3))
+    if str(analysis.get("intent") or "").casefold() in {"summary", "count", "list"}:
+        return min(len(hits), max(14, source_count * 2))
+    if _asks_concrete_value_question(question):
+        return min(len(hits), 12)
+    return min(len(hits), 10)
 
 
 def _compose_fallback_answer(
@@ -5591,10 +7889,6 @@ def _web_result_preview(item: WebSearchResult, *, max_text: int = 500) -> dict[s
     }
 
 
-def _tool_result(item: dict[str, Any]) -> dict[str, Any]:
-    return {key: value for key, value in item.items() if key not in {"value"}}
-
-
 def _dedupe_strings(values: list[str]) -> list[str]:
     result: list[str] = []
     seen: set[str] = set()
@@ -5607,11 +7901,10 @@ def _dedupe_strings(values: list[str]) -> list[str]:
     return result
 
 
-def _redact_args(args: dict[str, Any]) -> dict[str, Any]:
-    redacted = dict(args)
-    if "value" in redacted:
-        redacted["value"] = "***"
-    return redacted
+def _redact_message_for_log(message: str) -> str:
+    if looks_like_secret(message):
+        return "[redacted sensitive message]"
+    return message
 
 
 def _dedupe_queries(values: list[str], *, limit: int = 6) -> list[str]:

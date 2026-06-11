@@ -892,7 +892,14 @@ def test_web_chat_single_entry_routes_tools(tmp_path: Path) -> None:
 
     hello = client.post("/api/chat", headers=_auth(), json={"message": "你好", "limit": 5}).json()
     assert hello["action"] == "conversation"
-    assert [item["name"] for item in hello["tool_calls"]] == ["select_entry", "compose_message"]
+    assert [item["name"] for item in hello["tool_calls"]] == [
+        "select_entry",
+        "agent_entry_tool_request",
+        "compose_message",
+        "agent_entry_tool_executed",
+    ]
+    assert hello["tool_calls"][1]["result"]["tool_requests"][0]["tool"] == "conversation"
+    assert hello["tool_calls"][-1]["result"]["tool"] == "conversation"
     assert hello["tool_calls"][0]["result"]["entry"] == "native_chat"
     assert hello["result"]["citations"] == []
     assert hello["result"]["answer"]
@@ -906,6 +913,8 @@ def test_web_chat_single_entry_routes_tools(tmp_path: Path) -> None:
     )
     assert secret.status_code == 200
     assert secret.json()["action"] == "save_secret"
+    assert "sk-" + "chat123456789" not in str(secret.json()["tool_calls"])
+    assert any(item["name"] == "agent_entry_tool_executed" for item in secret.json()["tool_calls"])
     assert "sk-" + "chat123456789" in str(client.get("/api/secrets", headers=_auth()).json())
     no_leak = client.post("/api/search", headers=_auth(), json={"query": "chat123456789", "limit": 5}).json()
     assert no_leak["count"] == 0
@@ -923,10 +932,14 @@ def test_web_chat_single_entry_routes_tools(tmp_path: Path) -> None:
     search = client.post("/api/chat", headers=_auth(), json={"message": "搜索 IMU 校准", "limit": 5}).json()
     assert search["action"] == "search"
     assert search["result"]["count"] >= 1
+    assert search["tool_calls"][-1]["name"] == "agent_entry_tool_executed"
+    assert search["tool_calls"][-1]["result"]["tool"] == "search"
 
     sent = client.post("/api/chat", headers=_auth(), json={"message": "发送文件 IMU", "limit": 5}).json()
     assert sent["action"] == "send_file"
     assert sent["result"]["files"][0]["source_path"] == "imu.md"
+    assert sent["tool_calls"][-1]["name"] == "agent_entry_tool_executed"
+    assert sent["tool_calls"][-1]["result"]["tool"] == "send_file"
 
     uploaded_style = client.post(
         "/api/chat",
@@ -953,7 +966,14 @@ def test_web_chat_single_entry_routes_tools(tmp_path: Path) -> None:
     answer = client.post("/api/chat", headers=_auth(), json={"message": "IMU 怎么校准？", "limit": 5}).json()
     assert answer["action"] == "answer"
     assert any(item["source_path"] == "imu.md" for item in answer["result"]["citations"])
+    assert answer["tool_calls"][-1]["name"] == "agent_entry_tool_executed"
+    assert answer["tool_calls"][-1]["result"]["tool"] == "answer"
     assert answer["result"]["answer"]
+    assert answer["elapsed_ms"] >= 0
+    assert answer["result"]["timing"]["request_total_ms"] >= 0
+    assert answer["result"]["timing"]["agent_total_ms"] >= 0
+    compose_call = next(item for item in answer["tool_calls"] if item["name"] == "compose_answer")
+    assert compose_call["result"]["elapsed_ms"] >= 0
     assert "short_answer" not in answer["result"]
     assert "detail_answer" not in answer["result"]
     assert "steps" in answer["result"]["evidence_chain"]

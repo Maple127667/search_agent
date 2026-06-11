@@ -5684,16 +5684,40 @@ def _dotfile_tags(name: str) -> list[str]:
 
 
 def _normalized_markdown_path(relative_path: str) -> str:
+    if _needs_short_artifact_path(relative_path):
+        return _short_artifact_path(relative_path, ".md")
     return f"{relative_path}.md"
 
 
 def _manifest_path(relative_path: str) -> str:
+    if _needs_short_artifact_path(relative_path):
+        return _short_artifact_path(relative_path, ".manifest.json")
     return f"{relative_path}.manifest.json"
 
 
 def _attributes_path(relative_path: str) -> str:
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "__", relative_path).strip("._") or stable_id(relative_path)
+    if len(safe) > 120:
+        safe_name = _safe_artifact_name(Path(relative_path).name)
+        safe = f"{stable_id(relative_path)}_{safe_name}"[:140].rstrip("._")
     return f"attributes/{safe}.attributes.json"
+
+
+def _needs_short_artifact_path(relative_path: str) -> bool:
+    path = Path(relative_path)
+    return len(relative_path) > 150 or any(len(part) > 120 for part in path.parts)
+
+
+def _short_artifact_path(relative_path: str, suffix: str) -> str:
+    safe_name = _safe_artifact_name(Path(relative_path).name)
+    return f"_long_paths/{stable_id(relative_path)}/{safe_name}{suffix}"
+
+
+def _safe_artifact_name(name: str) -> str:
+    stem = re.sub(r"[^A-Za-z0-9_.\-\u4e00-\u9fff]+", "_", name).strip(" ._")
+    if not stem:
+        stem = "file"
+    return stem[:80].rstrip(" ._") or "file"
 
 
 def _unsupported_markdown(title: str, relative_path: str) -> str:

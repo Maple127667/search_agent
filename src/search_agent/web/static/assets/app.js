@@ -850,8 +850,8 @@ async function askQuestion() {
       await loadSessions();
     }
     $("answerMeta").textContent = `${actionLabel(data.action)} · ${(result.citations || []).length} 条引用 · ${(result.hits || []).length} 条命中`;
-    $("answerDetailSummary").textContent = `${(result.evidence_chain?.steps || []).length} 个步骤 · ${(result.citations || []).length} 条引用 · ${(result.hits || []).length} 条命中`;
-    renderEvidenceChain(result.evidence_chain || {}, data.tool_calls || []);
+    $("answerDetailSummary").textContent = answerDetailSummary(result);
+    renderEvidenceChain(result.evidence_chain || {}, data.tool_calls || [], result.timing || {});
     renderToolCalls(data.tool_calls || [], data.action, result);
     renderCitations(result.citations || []);
     if ((result.files || []).length) {
@@ -866,11 +866,13 @@ async function askQuestion() {
   }
 }
 
-function renderEvidenceChain(chain, toolCalls) {
+function renderEvidenceChain(chain, toolCalls, timing = {}) {
   const target = $("evidenceChainOutput");
   const steps = chain.steps || [];
   const citations = chain.citations || [];
   const summary = chain.summary || "";
+  const batchCall = (toolCalls || []).find(item => item.name === "collector_batch");
+  const batch = batchCall?.result || {};
   if (!summary && !steps.length && !citations.length && !toolCalls.length) {
     renderEmpty(target, "暂无证据链。");
     return;
@@ -893,8 +895,10 @@ function renderEvidenceChain(chain, toolCalls) {
       </div>
     `).join("")
     : `<div class="empty-state compact-empty">没有可引用证据。</div>`;
+  const timingHtml = renderCollectorTiming(batch, timing);
   target.innerHTML = `
     <p class="chain-summary">${escapeHtml(summary)}</p>
+    ${timingHtml}
     <div class="chain-grid">
       <section>
         <h4>工具链步骤</h4>
@@ -906,6 +910,72 @@ function renderEvidenceChain(chain, toolCalls) {
       </section>
     </div>
   `;
+}
+
+function answerDetailSummary(result) {
+  const stepCount = (result.evidence_chain?.steps || []).length;
+  const citationCount = (result.citations || []).length;
+  const hitCount = (result.hits || []).length;
+  const timing = result.timing || {};
+  const batch = (result.tool_calls || []).find(item => item.name === "collector_batch")?.result;
+  const totalMs = timing.request_total_ms ?? timing.agent_total_ms;
+  const total = totalMs !== undefined ? ` · 总耗时 ${formatMs(totalMs)}` : "";
+  const collection = batch?.elapsed_ms !== undefined ? ` · 收集 ${formatMs(batch.elapsed_ms)}` : "";
+  const compose = timing.compose_ms !== undefined ? ` · 回答 ${formatMs(timing.compose_ms)}` : "";
+  return `${stepCount} 个步骤 · ${citationCount} 条引用 · ${hitCount} 条命中${total}${collection}${compose}`;
+}
+
+function renderCollectorTiming(batch, timing = {}) {
+  const collectors = Array.isArray(batch.collectors) ? batch.collectors : [];
+  if (!collectors.length && timing.request_total_ms === undefined && timing.agent_total_ms === undefined) return "";
+  const timingChips = [
+    timing.request_total_ms !== undefined ? `<span class="chip blue">总耗时 ${formatMs(timing.request_total_ms)}</span>` : "",
+    timing.agent_total_ms !== undefined ? `<span class="chip gray">Agent ${formatMs(timing.agent_total_ms)}</span>` : "",
+    timing.collection_ms !== undefined ? `<span class="chip gray">收集 ${formatMs(timing.collection_ms)}</span>` : "",
+    timing.compose_ms !== undefined ? `<span class="chip gray">回答 ${formatMs(timing.compose_ms)}</span>` : "",
+  ].filter(Boolean).join("");
+  const rows = collectors.map(item => {
+    const nested = Array.isArray(item.collectors) && item.collectors.length
+      ? `<div class="collector-subrows">${item.collectors.map(sub => `
+          <span>${escapeHtml(sub.collector || "")}: ${formatMs(sub.elapsed_ms || 0)} · ${Number(sub.hit_count || 0)} 条</span>
+        `).join("")}</div>`
+      : "";
+    const meta = [
+      item.parallel ? "并行" : "串行",
+      item.worker_count ? `${item.worker_count} workers` : "",
+      item.query_count ? `${item.query_count} queries` : "",
+      item.file_count ? `${item.file_count} files` : "",
+      item.seed_count ? `${item.seed_count} seeds` : "",
+      `${Number(item.hit_count || 0)} 条`
+    ].filter(Boolean).join(" · ");
+    return `
+      <div class="collector-row">
+        <div>
+          <strong>${escapeHtml(actionLabel(item.collector) || item.collector || "")}</strong>
+          <span>${escapeHtml(meta)}</span>
+          ${nested}
+        </div>
+        <code>${formatMs(item.elapsed_ms || 0)}</code>
+      </div>
+    `;
+  }).join("");
+  return `
+    <section class="collector-timing">
+      <header>
+        <h4>链路耗时</h4>
+        ${timingChips}
+        <span class="chip blue">收集墙钟 ${formatMs(batch.elapsed_ms || 0)}</span>
+        ${batch.sum_elapsed_ms !== undefined ? `<span class="chip gray">累计 ${formatMs(batch.sum_elapsed_ms)}</span>` : ""}
+      </header>
+      <div class="collector-list">${rows}</div>
+    </section>
+  `;
+}
+
+function formatMs(value) {
+  const ms = Math.max(0, Number(value || 0));
+  if (ms >= 1000) return `${(ms / 1000).toFixed(ms >= 10000 ? 1 : 2)}s`;
+  return `${Math.round(ms)}ms`;
 }
 
 function actionLabel(action) {
@@ -928,7 +998,15 @@ function actionLabel(action) {
     retrieve: "检索证据",
     read_evidence: "读取证据",
     compose_answer: "组织答案",
-    build_index: "重建索引"
+    build_index: "重建索引",
+    collector_batch: "收集耗时",
+    parallel_read_collectors: "并行读取",
+    source_grep: "源文件扫描",
+    read_mentioned_files: "读取指定文件",
+    list_candidate_files: "候选文件",
+    inspect_candidate_files: "检查候选文件",
+    read_adjacent_chunks: "读取相邻证据",
+    read_file_mirrors: "读取文件镜像"
   })[action] || action || "未知";
 }
 
