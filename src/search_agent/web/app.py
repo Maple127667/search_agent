@@ -44,10 +44,10 @@ from ..normalizer import (
     sync_tree,
 )
 from ..retrieval import ask, retrieve
-from ..secrets import list_secrets, looks_like_secret, save_secret
+from ..secrets import list_secrets, looks_like_secret, redact_secret_text, save_secret
 from ..token_usage import record_token_usage, token_usage_summary
 from ..web_search import web_search_client_from_env
-from .jobs import JobManager
+from .jobs import Job, JobManager
 
 
 EditableKind = Literal["source", "files", "normalized"]
@@ -226,6 +226,7 @@ def create_app(
         )
         replace_config_section(Path(config), "workspace", _compact_workspace_config(source, default_source, normalized_base, env=env, existing_config=existing_config))
     manager = JobManager()
+    chat_manager = JobManager(worker_count=2)
     app = FastAPI(title="Search Agent API", version="0.1.0")
     workspace = _workspace_config(
         source,
@@ -240,6 +241,7 @@ def create_app(
     )
     app.state.workspace = workspace
     app.state.jobs = manager
+    app.state.chat_jobs = chat_manager
 
     def current_roots() -> tuple[Path, Path]:
         with workspace_lock:
@@ -441,20 +443,34 @@ def create_app(
         )
         return data
 
-    @app.post("/api/chat", dependencies=[Depends(require_token)])
-    def chat_endpoint(payload: ChatRequest) -> dict:
-        started = time.perf_counter()
-        source, normalized = current_roots()
+    def execute_chat_payload(
+        payload: ChatRequest,
+        *,
+        source: Path,
+        normalized: Path,
+        started: float,
+        progress_callback=None,
+    ) -> dict:
         agent_client, agent_error = _optional_client(lambda env_file: _answer_client(env_file, normalized, config), env) if payload.use_llm else (None, None)
         web_search_client, web_search_error = _optional_client(lambda env_file: _web_search_client(env_file, config), env) if payload.use_web_search else (None, None)
         uploaded: list[dict] = []
         try:
+            if progress_callback:
+                progress_callback({"type": "stage", "summary": "正在准备聊天上下文。", "status": "running"})
             message = payload.message.strip()
             session_id = _safe_session_id(payload.session_id)
             request_context = _merge_context_items(
                 [_model_to_dict(item) for item in payload.context],
                 payload.history,
             )
+            if progress_callback:
+                progress_callback(
+                    {
+                        "type": "stage",
+                        "summary": f"已载入 {len(request_context)} 条显式上文，正在处理附件。",
+                        "status": "running",
+                    }
+                )
             uploaded = _save_chat_attachments(source, normalized, payload, env_file=env, config_file=config)
             if uploaded:
                 build_index(normalized)
@@ -464,6 +480,20 @@ def create_app(
                     + "。这些附件已经按本条消息的文字指导完成归一化，请作为本轮问题的证据。"
                 )
                 message = f"{message or '请总结这些附件。'}{upload_context}"
+                if progress_callback:
+                    progress_callback(
+                        {
+                            "type": "tool_call",
+                            "tool_call": {
+                                "round": 0,
+                                "name": "receive_attachments",
+                                "args": {"count": len(uploaded)},
+                                "result": {"attachments": uploaded},
+                            },
+                        }
+                    )
+            if progress_callback:
+                progress_callback({"type": "stage", "summary": "已提交给 Agent，等待模型分流和工具调用。", "status": "running"})
             result = run_chat(
                 normalized,
                 message,
@@ -474,6 +504,7 @@ def create_app(
                 storage_directory=payload.storage_directory,
                 history=request_context,
                 limit=payload.limit,
+                progress_callback=progress_callback,
             )
         except ValueError as exc:
             write_trace_log(
@@ -549,6 +580,50 @@ def create_app(
             elapsed_ms=_elapsed_ms(started),
         )
         return data
+
+    @app.post("/api/chat", dependencies=[Depends(require_token)])
+    def chat_endpoint(payload: ChatRequest) -> dict:
+        started = time.perf_counter()
+        source, normalized = current_roots()
+        return execute_chat_payload(payload, source=source, normalized=normalized, started=started)
+
+    @app.post("/api/chat/jobs", dependencies=[Depends(require_token)])
+    def create_chat_job(payload: ChatRequest) -> dict:
+        source, normalized = current_roots()
+
+        def run_chat_job(job: Job) -> dict:
+            started = time.perf_counter()
+            _append_chat_progress_event(job, {"type": "stage", "summary": "聊天任务已开始。", "status": "running"})
+            try:
+                data = execute_chat_payload(
+                    payload,
+                    source=source,
+                    normalized=normalized,
+                    started=started,
+                    progress_callback=lambda event: _append_chat_progress_event(job, event),
+                )
+            except Exception as exc:
+                _append_chat_progress_event(job, {"type": "error", "summary": str(exc), "status": "failed"})
+                raise
+            _append_chat_progress_event(
+                job,
+                {
+                    "type": "stage",
+                    "summary": f"回答完成：{len(data.get('tool_calls') or [])} 次工具调用。",
+                    "status": "completed",
+                },
+            )
+            return data
+
+        job = chat_manager.submit_with_job("chat", run_chat_job, options=_chat_trace_request(payload))
+        return job.to_dict()
+
+    @app.get("/api/chat/jobs/{job_id}", dependencies=[Depends(require_token)])
+    def get_chat_job(job_id: str) -> dict:
+        job = chat_manager.get(job_id)
+        if job is None or job.type != "chat":
+            raise HTTPException(status_code=404, detail="Chat job not found")
+        return job.to_dict()
 
     @app.post("/api/search", dependencies=[Depends(require_token)])
     def search_endpoint(payload: SearchRequest) -> dict:
@@ -776,19 +851,20 @@ def create_app(
 
     @app.get("/api/jobs", dependencies=[Depends(require_token)])
     def list_jobs() -> dict:
-        jobs = [job.to_dict() for job in manager.list_jobs()]
+        jobs = [job.to_dict() for job in [*manager.list_jobs(), *chat_manager.list_jobs()]]
+        jobs.sort(key=lambda item: str(item.get("created_at") or ""), reverse=True)
         return {"jobs": jobs, "count": len(jobs)}
 
     @app.get("/api/jobs/{job_id}", dependencies=[Depends(require_token)])
     def get_job(job_id: str) -> dict:
-        job = manager.get(job_id)
+        job = manager.get(job_id) or chat_manager.get(job_id)
         if job is None:
             raise HTTPException(status_code=404, detail="Job not found")
         return job.to_dict()
 
     @app.post("/api/jobs/{job_id}/cancel", dependencies=[Depends(require_token)])
     def cancel_job(job_id: str) -> dict:
-        job = manager.cancel(job_id)
+        job = manager.cancel(job_id) or chat_manager.cancel(job_id)
         if job is None:
             raise HTTPException(status_code=404, detail="Job not found")
         return job.to_dict()
@@ -881,7 +957,8 @@ def capability_report() -> dict:
             "source_grep",
             "read_mentioned_files",
             "list_candidate_files",
-            "read_adjacent_chunks",
+            "inspect_candidate_files",
+            "read_file_mirrors",
             "aggregate_evidence",
             "rank_evidence",
             "verify_evidence",
@@ -1424,7 +1501,9 @@ def write_context_turn(
     path.parent.mkdir(parents=True, exist_ok=True)
     session_id = _safe_session_id(session_id)
     created_at = _utc_timestamp()
-    turn_id = stable_id(f"{time.time_ns()}:{user_message}:{assistant_message}", prefix="turn_")
+    safe_user_message = redact_secret_text(user_message)
+    safe_assistant_message = redact_secret_text(assistant_message)
+    turn_id = stable_id(f"{time.time_ns()}:{safe_user_message}:{safe_assistant_message}", prefix="turn_")
     rows = [
         {
             "context_id": stable_id(f"{turn_id}:0:user", prefix="ctx_"),
@@ -1433,7 +1512,7 @@ def write_context_turn(
             "created_at": created_at,
             "seq": 0,
             "role": "user",
-            "content": user_message[:4000],
+            "content": safe_user_message[:4000],
             "action": action,
             "result_json": "",
         },
@@ -1444,7 +1523,7 @@ def write_context_turn(
             "created_at": created_at,
             "seq": 1,
             "role": "assistant",
-            "content": assistant_message[:4000],
+            "content": safe_assistant_message[:4000],
             "action": action,
             "result_json": json.dumps(_compact_context_result(result), ensure_ascii=False, separators=(",", ":")),
         },
@@ -1472,7 +1551,7 @@ def write_context_turn(
                 last_message = ?
             WHERE session_id = ?
             """,
-            (created_at, user_message[:500], session_id),
+            (created_at, safe_user_message[:500], session_id),
         )
         conn.commit()
         return _row_to_session(
@@ -1789,11 +1868,11 @@ def _safe_session_id(session_id: str | None) -> str:
 
 def _compact_context_result(result: dict[str, Any]) -> dict[str, Any]:
     return {
-        "answer": str(result.get("answer") or "")[:2500],
+        "answer": redact_secret_text(str(result.get("answer") or ""))[:2500],
         "citations": _compact_citations(result.get("citations") or [], limit=12),
         "hits": _compact_hits(result.get("hits") or [], limit=8),
         "evidence_chain": {
-            "summary": str((result.get("evidence_chain") or {}).get("summary") or "")[:800]
+            "summary": redact_secret_text(str((result.get("evidence_chain") or {}).get("summary") or ""))[:800]
             if isinstance(result.get("evidence_chain"), dict)
             else "",
         },
@@ -1851,7 +1930,7 @@ def _trace_summary(response: dict[str, Any], *, error: str | None = None) -> dic
     query_plan = response.get("query_plan") or result.get("query_plan") or []
     return {
         "action": response.get("action", ""),
-        "message_preview": str(response.get("message") or response.get("answer") or result.get("answer") or "")[:500],
+        "message_preview": redact_secret_text(str(response.get("message") or response.get("answer") or result.get("answer") or ""))[:500],
         "error": error or "",
         "hit_count": len(hits) if isinstance(hits, list) else 0,
         "citation_count": len(citations) if isinstance(citations, list) else 0,
@@ -1879,8 +1958,8 @@ def _compact_trace_response(response: dict[str, Any]) -> dict[str, Any]:
     tool_calls = response.get("tool_calls") or result.get("tool_calls") or []
     return {
         "action": response.get("action", ""),
-        "message": str(response.get("message") or response.get("answer") or "")[:2000],
-        "answer": str(result.get("answer") or response.get("answer") or response.get("message") or "")[:3000],
+        "message": redact_secret_text(str(response.get("message") or response.get("answer") or ""))[:2000],
+        "answer": redact_secret_text(str(result.get("answer") or response.get("answer") or response.get("message") or ""))[:3000],
         "query_plan": result.get("query_plan") or response.get("query_plan") or [],
         "hits": _compact_hits(hits, limit=20),
         "citations": _compact_citations(citations, limit=20),
@@ -1923,8 +2002,8 @@ def _compact_hits(hits: Any, *, limit: int) -> list[dict[str, Any]]:
                 "score": hit.get("score", 0),
                 "reason": hit.get("reason", ""),
                 "evidence_type": hit.get("evidence_type", ""),
-                "summary": str(hit.get("summary") or "")[:500],
-                "text": str(hit.get("text") or "")[:900],
+                "summary": redact_secret_text(str(hit.get("summary") or ""))[:500],
+                "text": redact_secret_text(str(hit.get("text") or ""))[:900],
                 "tags": hit.get("tags", [])[:20] if isinstance(hit.get("tags"), list) else [],
             }
         )
@@ -1940,7 +2019,7 @@ def _compact_citations(citations: Any, *, limit: int) -> list[dict[str, Any]]:
             "normalized_path": item.get("normalized_path", ""),
             "span": item.get("span", ""),
             "evidence_type": item.get("evidence_type", ""),
-            "summary": str(item.get("summary") or "")[:500],
+            "summary": redact_secret_text(str(item.get("summary") or ""))[:500],
         }
         for item in citations[:limit]
         if isinstance(item, dict)
@@ -1965,7 +2044,8 @@ def _compact_trace_value(value: Any, *, max_text: int) -> Any:
     if isinstance(value, list):
         return [_compact_trace_value(item, max_text=max_text) for item in value[:80]]
     if isinstance(value, str):
-        return value if len(value) <= max_text else value[: max_text - 1] + "…"
+        text = redact_secret_text(value)
+        return text if len(text) <= max_text else text[: max_text - 1] + "…"
     return value
 
 
@@ -1996,6 +2076,97 @@ def _attach_request_timing(data: dict[str, Any], elapsed_ms: int) -> None:
         timing = {}
         result["timing"] = timing
     timing["request_total_ms"] = elapsed_ms
+
+
+def _append_chat_progress_event(job: Job, event: dict[str, Any]) -> None:
+    clean = _compact_chat_progress_event(event, sequence=len(job.events) + 1)
+    job.events.append(clean)
+    if len(job.events) > 120:
+        del job.events[: len(job.events) - 120]
+    summary = str(clean.get("summary") or "").strip()
+    if summary:
+        job.logs.append(summary)
+        if len(job.logs) > 160:
+            del job.logs[: len(job.logs) - 160]
+
+
+def _compact_chat_progress_event(event: dict[str, Any], *, sequence: int) -> dict[str, Any]:
+    tool_call = event.get("tool_call") if isinstance(event.get("tool_call"), dict) else {}
+    name = str(tool_call.get("name") or event.get("name") or "")
+    status = str(event.get("status") or "running")
+    clean: dict[str, Any] = {
+        "sequence": sequence,
+        "created_at": _utc_timestamp(),
+        "type": str(event.get("type") or ("tool_call" if tool_call else "stage")),
+        "status": status,
+        "summary": str(event.get("summary") or "").strip(),
+    }
+    if tool_call:
+        clean["tool_call"] = {
+            "round": tool_call.get("round"),
+            "name": name,
+            "args": _compact_trace_value(tool_call.get("args", {}), max_text=700),
+            "result": _compact_trace_value(tool_call.get("result", {}), max_text=1100),
+        }
+        clean["summary"] = clean["summary"] or _chat_tool_progress_summary(clean["tool_call"])
+    return clean
+
+
+def _chat_tool_progress_summary(tool_call: dict[str, Any]) -> str:
+    name = str(tool_call.get("name") or "tool")
+    args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
+    result = tool_call.get("result") if isinstance(tool_call.get("result"), dict) else {}
+    label = _chat_tool_label(name)
+    if name in {"llm_tool_request", "compose_tool_request", "agent_entry_tool_request"}:
+        tools = result.get("tools")
+        if not tools and isinstance(result.get("tool_requests"), list):
+            tools = [str(item.get("tool") or "") for item in result["tool_requests"] if isinstance(item, dict)]
+        if tools:
+            return f"模型请求工具：{', '.join(str(item) for item in tools[:6])}"
+    queries = result.get("queries") or result.get("requested_queries") or args.get("queries")
+    if queries:
+        return f"{label}：{', '.join(str(item) for item in queries[:4])}"
+    paths = result.get("requested_paths") or args.get("paths")
+    if paths:
+        return f"{label}：{', '.join(str(item) for item in paths[:3])}"
+    for key, unit in (("hit_count", "条证据"), ("count", "项"), ("citation_count", "条引用"), ("answer_chars", "字")):
+        if key in result:
+            return f"{label}：{result.get(key)} {unit}"
+    if "elapsed_ms" in result:
+        return f"{label}：耗时 {result.get('elapsed_ms')}ms"
+    return f"工具调用：{label}"
+
+
+def _chat_tool_label(name: str) -> str:
+    return {
+        "select_entry": "选择入口",
+        "agent_entry_tool_request": "入口工具请求",
+        "agent_entry_tool_executed": "入口工具完成",
+        "conversation_context": "读取上文",
+        "analyze_question": "分析问题",
+        "project_map": "读取项目地图",
+        "plan_queries": "规划检索词",
+        "expand_queries": "扩展检索词",
+        "retrieve": "检索证据",
+        "source_grep": "源文件扫描",
+        "read_mentioned_files": "读取指定文件",
+        "list_candidate_files": "列出候选文件",
+        "inspect_candidate_files": "检查候选文件",
+        "read_file_mirrors": "读取文件镜像",
+        "read_source_files": "读取源文件",
+        "llm_tool_request": "模型请求补证据",
+        "llm_requested_tool": "执行模型请求工具",
+        "compose_answer_guard": "最终回答守卫",
+        "compose_tool_request": "回答阶段请求工具",
+        "compose_requested_tool": "回答阶段执行工具",
+        "compose_answer": "组织最终回答",
+        "web_search": "WebSearch",
+        "receive_attachments": "接收附件",
+        "save_memory": "保存记忆",
+        "save_file": "保存文件",
+        "save_secret": "保存敏感信息",
+        "build_index": "重建索引",
+    }.get(name, name or "未知工具")
 
 
 def _utc_timestamp() -> str:

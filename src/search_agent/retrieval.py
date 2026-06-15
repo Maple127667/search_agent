@@ -171,27 +171,75 @@ def _metadata_search(
 ) -> None:
     if not terms:
         return
-    patterns = [f"%{term}%" for term in terms]
-    for pattern in patterns:
+    source_paths: list[str] = []
+    seen_sources: set[str] = set()
+    for term in _metadata_terms(terms):
+        pattern = f"%{term}%"
         rows = conn.execute(
             """
-            SELECT DISTINCT c.*
-            FROM chunks c
-            LEFT JOIN tags t ON t.source_path = c.source_path
-            LEFT JOIN symbols s ON s.source_path = c.source_path
-            WHERE c.source_path LIKE ?
-               OR c.normalized_path LIKE ?
-               OR c.summary LIKE ?
-               OR c.tags LIKE ?
-               OR t.tag LIKE ?
-               OR s.symbol LIKE ?
+            SELECT *
+            FROM chunks
+            WHERE source_path LIKE ?
+               OR normalized_path LIKE ?
+               OR summary LIKE ?
+               OR tags LIKE ?
+               OR text LIKE ?
             LIMIT ?
             """,
-            (pattern, pattern, pattern, pattern, pattern, pattern, limit),
+            (pattern, pattern, pattern, pattern, pattern, limit),
         ).fetchall()
         for row in rows:
             hit = _row_to_hit(row, reason="metadata", bonus=25 + _term_bonus(" ".join(terms), row["text"]))
             _merge_hit(hits, hit)
+        for table, column in (("tags", "tag"), ("symbols", "symbol")):
+            rows = conn.execute(
+                f"""
+                SELECT DISTINCT source_path
+                FROM {table}
+                WHERE {column} LIKE ?
+                LIMIT ?
+                """,
+                (pattern, limit),
+            ).fetchall()
+            for row in rows:
+                source_path = str(row["source_path"])
+                if source_path not in seen_sources:
+                    seen_sources.add(source_path)
+                    source_paths.append(source_path)
+                if len(source_paths) >= limit:
+                    break
+            if len(source_paths) >= limit:
+                break
+        if len(source_paths) >= limit:
+            break
+    for source_path in source_paths[:limit]:
+        rows = conn.execute(
+            """
+            SELECT *
+            FROM chunks
+            WHERE source_path = ?
+            LIMIT 3
+            """,
+            (source_path,),
+        ).fetchall()
+        for row in rows:
+            hit = _row_to_hit(row, reason="metadata", bonus=25 + _term_bonus(" ".join(terms), row["text"]))
+            _merge_hit(hits, hit)
+
+
+def _metadata_terms(terms: list[str]) -> list[str]:
+    result: list[str] = []
+    for term in terms:
+        if len(term) > 80:
+            continue
+        is_cjk = bool(re.fullmatch(r"[\u4e00-\u9fff]{2,}", term))
+        if len(term) < 3 and not re.search(r"\d", term) and not is_cjk:
+            continue
+        if term not in result:
+            result.append(term)
+        if len(result) >= 6:
+            break
+    return result
 
 
 def _row_to_hit(row: sqlite3.Row, *, reason: str, bonus: float) -> SearchHit:
@@ -263,8 +311,12 @@ def _query_terms(query: str) -> list[str]:
     stop.update({"is", "are", "define", "defined", "definition", "file", "give", "line"})
     result: list[str] = []
     for term in terms:
+        if len(term) > 80:
+            continue
         if term not in stop and term not in result:
             result.append(term)
+        if len(result) >= 16:
+            break
     return result
 
 

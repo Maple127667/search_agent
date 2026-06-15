@@ -15,7 +15,7 @@ Search Agent 是一个面向混合文件库的中文检索与问答 Agent。它�
 - 语义镜像库：为每个文件生成 Markdown 镜像、manifest、attributes、chunks、tags、symbols、OCR、媒体时间段等结构化数据。
 - SQLite 检索索引：使用 `index.sqlite` 保存 files、chunks、symbols、tags、citations、FTS 全文索引。
 - 单聊天入口：`POST /api/chat` 自动分流普通对话、文件问答、记忆保存、敏感信息保存、文件发送和纯搜索。
-- 多轮工具调用：问答时会进行问题分析、查询规划、查询扩展、项目地图、候选文件读取、相邻 chunk 读取、证据评分、覆盖度判断、只读验证和最终回答。
+- 多轮工具调用：问答时会进行问题分析、查询规划、查询扩展、项目地图、候选文件读取、文件镜像读取、证据评分、覆盖度判断、只读验证和最终回答。
 - 本地记忆：Agent 可以主动保存记忆、知识规则、用户文件和敏感信息。
 - Web 控制台：聊天、文件树、镜像编辑、动态根目录、任务中心、设置、概览、OpenAPI 文档。
 - 动态根目录：可以在 Web 中切换当前源文件根目录；每个根目录会派生独立镜像工作区，避免不同资料库混在一起。
@@ -260,7 +260,7 @@ Authorization: Bearer local-dev-token
 2. 建立项目地图，查看文件、路径、symbols、tags。
 3. 规划多组查询词，结合 LLM、知识区规则、关键词、n-gram 和可选 WebSearch。
 4. 多路召回 FTS、metadata、路径、symbols、tags、候选文件。
-5. 读取证据 chunk、相邻 chunk、明确提到的文件、源文件片段。
+5. 读取证据 chunk、明确提到的文件、文件镜像、源文件片段。
 6. 给每条证据打 collector score。
 7. 判断覆盖度是否足够；不够则继续补充跨文件证据。
 8. 按运行时代码、测试、配置、官方/结构化文档、媒体、泛化说明排序。

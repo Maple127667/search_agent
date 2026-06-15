@@ -9,6 +9,8 @@ let sessions = [];
 let currentSessionId = localStorage.getItem("searchAgentSessionId") || "default";
 let workspaceRootValue = "";
 const treeExpanded = new Set([""]);
+let workspaceRevision = 0;
+let treeLoadRevision = 0;
 const localProcesses = new Map();
 let latestJobs = [];
 let processPollTimer = null;
@@ -225,13 +227,16 @@ async function applyWorkspaceRoot() {
   });
   latestWorkspace = updated;
   syncWorkspaceRootControls(updated);
+  workspaceRevision += 1;
+  currentNode = null;
+  closeNodeDetail();
   treeExpanded.clear();
   treeExpanded.add("");
-  await refreshDashboard();
   await loadTree();
+  refreshDashboard();
   if ($("autoSyncWorkspaceRoot")?.checked) {
     await submitJob("sync", { llm_normalize: $("autoSyncWorkspaceRootLlm")?.checked || false });
-    await refreshDashboard();
+    await Promise.all([refreshDashboard(), loadTree()]);
   }
 }
 
@@ -408,10 +413,42 @@ function renderChatTranscript(items) {
     items.map(item => `
       <div class="chat-message ${escapeHtml(item.role || "user")}">
         <strong>${item.role === "assistant" ? "Agent" : item.role === "system" ? "系统" : "你"}</strong>
-        <p>${escapeHtml(item.content || "")}</p>
+        <p>${escapeHtml(displayChatContent(item))}</p>
       </div>
     `).join("")
   }</div>`;
+}
+
+function displayChatContent(item) {
+  const content = String(item?.content || "");
+  if (item?.role === "assistant" && looksLikeToolProtocolText(content)) {
+    return "工具调用已收起到证据链中。";
+  }
+  return content;
+}
+
+function looksLikeToolProtocolText(content) {
+  const text = String(content || "").trim();
+  if (!text) return false;
+  let raw = text;
+  const fenced = raw.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  if (fenced) raw = fenced[1].trim();
+  if (!raw.startsWith("{")) return false;
+  try {
+    const parsed = JSON.parse(raw);
+    return Boolean(
+      parsed &&
+      typeof parsed === "object" &&
+      (
+        parsed.needs_tools === true ||
+        Array.isArray(parsed.tool_requests) ||
+        Array.isArray(parsed.tools) ||
+        typeof parsed.tool === "string"
+      )
+    );
+  } catch (_err) {
+    return false;
+  }
 }
 
 function resizeQuestionBox() {
@@ -585,11 +622,13 @@ function startLocalProcess(type, title, detail = "") {
   return id;
 }
 
-function updateLocalProcess(id, detail, status = "running") {
+function updateLocalProcess(id, detail, status = "running", extra = {}) {
   const item = localProcesses.get(id);
   if (!item) return;
   item.detail = detail || item.detail;
   item.status = status;
+  if (extra.events) item.events = extra.events;
+  if (extra.job_id) item.job_id = extra.job_id;
   item.updated_at = new Date().toISOString();
   renderProcessCenter();
 }
@@ -655,6 +694,7 @@ function renderProcessCenter() {
 }
 
 function processCard(item) {
+  const events = Array.isArray(item.events) ? item.events : [];
   return `
     <article class="process-card ${escapeHtml(item.status)}">
       <div class="process-card-head">
@@ -663,6 +703,7 @@ function processCard(item) {
         <span class="process-status">${escapeHtml(processStatusLabel(item.status))}</span>
       </div>
       <p>${escapeHtml(item.detail || "")}</p>
+      ${events.length ? `<div class="process-events">${events.slice(-4).map(processEventPill).join("")}</div>` : ""}
       <small>${escapeHtml(formatTime(item.updated_at || item.created_at))}</small>
     </article>
   `;
@@ -670,6 +711,7 @@ function processCard(item) {
 
 function jobProcessCard(job) {
   const summary = stripHtml(jobSummary(job));
+  const events = Array.isArray(job.events) ? job.events : [];
   return `
     <article class="process-card ${escapeHtml(job.status || "")}">
       <div class="process-card-head">
@@ -678,9 +720,16 @@ function jobProcessCard(job) {
         <span class="process-status">${escapeHtml(processStatusLabel(job.status))}</span>
       </div>
       <p>${escapeHtml(summary || job.error || "等待任务输出。")}</p>
+      ${events.length ? `<div class="process-events">${events.slice(-4).map(processEventPill).join("")}</div>` : ""}
       <small>${escapeHtml(formatTime(job.started_at || job.created_at))}</small>
     </article>
   `;
+}
+
+function processEventPill(event) {
+  const call = event?.tool_call || {};
+  const label = call.name ? actionLabel(call.name) : (event.summary || "阶段");
+  return `<span>${escapeHtml(label)}</span>`;
 }
 
 function processTypeLabel(type) {
@@ -817,7 +866,8 @@ async function askQuestion() {
     const recentContext = await loadRecentContext(8, currentSessionId);
     const requestHistory = mergeChatContext(recentContext, chatHistory.slice(-8));
     updateLocalProcess(processId, "后端正在分流意图并调用工具。");
-    const data = await api("/api/chat", {
+    $("answerDetailPanel").open = true;
+    const submitted = await api("/api/chat/jobs", {
       method: "POST",
       body: JSON.stringify({
         message,
@@ -828,6 +878,23 @@ async function askQuestion() {
         history: requestHistory
       })
     });
+    latestJobs = [submitted, ...latestJobs.filter(item => item.job_id !== submitted.job_id)];
+    renderToolProgress([
+      {
+        type: "stage",
+        status: submitted.status || "queued",
+        summary: "聊天任务已提交，正在等待后端执行。",
+        created_at: submitted.created_at || new Date().toISOString()
+      },
+      ...(submitted.events || [])
+    ], submitted.status || "queued");
+    updateLocalProcess(processId, "聊天任务已提交，等待工具事件。", "running", { job_id: submitted.job_id, events: submitted.events || [] });
+    renderProcessCenter();
+    const job = await pollChatJob(submitted.job_id, processId);
+    if (job.status !== "completed") {
+      throw new Error(job.error || "聊天任务未完成。");
+    }
+    const data = job.result || {};
     if (attachments.length) {
       pendingFiles = [];
       $("fileInput").value = "";
@@ -864,6 +931,32 @@ async function askQuestion() {
     showError(out, err);
     finishLocalProcess(processId, err.message || String(err), "failed");
   }
+}
+
+async function pollChatJob(jobId, processId) {
+  let lastEventCount = -1;
+  for (;;) {
+    const job = await api(`/api/chat/jobs/${encodeURIComponent(jobId)}`);
+    latestJobs = [job, ...latestJobs.filter(item => item.job_id !== job.job_id)];
+    const events = Array.isArray(job.events) ? job.events : [];
+    const latestEvent = events.at(-1);
+    const detail = latestEvent?.summary || job.error || processStatusLabel(job.status);
+    updateLocalProcess(processId, detail, isActiveJob(job) ? "running" : job.status, { job_id: job.job_id, events });
+    if (events.length !== lastEventCount) {
+      lastEventCount = events.length;
+      renderToolProgress(events, job.status);
+      $("answerMeta").textContent = isActiveJob(job) ? `思考中 · ${events.length} 个事件` : processStatusLabel(job.status);
+      $("answerDetailSummary").textContent = isActiveJob(job)
+        ? `实时工具调用 · ${events.filter(item => item.type === "tool_call").length} 次`
+        : `工具调用完成 · ${events.length} 个事件`;
+    }
+    if (!isActiveJob(job)) return job;
+    await sleep(750);
+  }
+}
+
+function sleep(ms) {
+  return new Promise(resolve => window.setTimeout(resolve, ms));
 }
 
 function renderEvidenceChain(chain, toolCalls, timing = {}) {
@@ -922,7 +1015,8 @@ function answerDetailSummary(result) {
   const total = totalMs !== undefined ? ` · 总耗时 ${formatMs(totalMs)}` : "";
   const collection = batch?.elapsed_ms !== undefined ? ` · 收集 ${formatMs(batch.elapsed_ms)}` : "";
   const compose = timing.compose_ms !== undefined ? ` · 回答 ${formatMs(timing.compose_ms)}` : "";
-  return `${stepCount} 个步骤 · ${citationCount} 条引用 · ${hitCount} 条命中${total}${collection}${compose}`;
+  const llm = timing.llm_ms !== undefined ? ` · LLM ${formatMs(timing.llm_ms)}` : "";
+  return `${stepCount} 个步骤 · ${citationCount} 条引用 · ${hitCount} 条命中${total}${collection}${compose}${llm}`;
 }
 
 function renderCollectorTiming(batch, timing = {}) {
@@ -932,7 +1026,11 @@ function renderCollectorTiming(batch, timing = {}) {
     timing.request_total_ms !== undefined ? `<span class="chip blue">总耗时 ${formatMs(timing.request_total_ms)}</span>` : "",
     timing.agent_total_ms !== undefined ? `<span class="chip gray">Agent ${formatMs(timing.agent_total_ms)}</span>` : "",
     timing.collection_ms !== undefined ? `<span class="chip gray">收集 ${formatMs(timing.collection_ms)}</span>` : "",
+    timing.file_read_ms !== undefined ? `<span class="chip gray">文件读取 ${formatMs(timing.file_read_ms)}</span>` : "",
     timing.compose_ms !== undefined ? `<span class="chip gray">回答 ${formatMs(timing.compose_ms)}</span>` : "",
+    timing.planning_llm_ms !== undefined ? `<span class="chip gray">规划LLM ${formatMs(timing.planning_llm_ms)}</span>` : "",
+    timing.compose_llm_ms !== undefined ? `<span class="chip gray">回答LLM ${formatMs(timing.compose_llm_ms)}</span>` : "",
+    timing.llm_ms !== undefined ? `<span class="chip gray">LLM ${formatMs(timing.llm_ms)}</span>` : "",
   ].filter(Boolean).join("");
   const rows = collectors.map(item => {
     const nested = Array.isArray(item.collectors) && item.collectors.length
@@ -992,9 +1090,20 @@ function actionLabel(action) {
     upload_file: "上传文件",
     select_entry: "选择入口",
     receive_attachments: "接收附件",
+    agent_entry_tool_request: "入口工具请求",
+    agent_entry_tool_executed: "入口工具完成",
     compose_message: "原生回答",
     llm_config_warning: "模型配置提示",
+    conversation_context: "读取上文",
+    storage_plan: "规划存储位置",
+    save_secret: "保存敏感信息",
+    save_memory: "保存记忆",
+    save_file: "保存文件",
+    save_query_expansion: "保存检索知识",
     plan_queries: "规划查询",
+    expand_queries: "扩展检索词",
+    analyze_question: "分析问题",
+    project_map: "读取项目地图",
     retrieve: "检索证据",
     read_evidence: "读取证据",
     compose_answer: "组织答案",
@@ -1005,8 +1114,16 @@ function actionLabel(action) {
     read_mentioned_files: "读取指定文件",
     list_candidate_files: "候选文件",
     inspect_candidate_files: "检查候选文件",
-    read_adjacent_chunks: "读取相邻证据",
-    read_file_mirrors: "读取文件镜像"
+    read_file_mirrors: "读取文件镜像",
+    read_source_files: "读取源文件",
+    llm_tool_request: "模型请求补证据",
+    llm_requested_tool: "执行模型请求工具",
+    llm_tool_request_stop: "补证据停止",
+    compose_answer_guard: "最终回答守卫",
+    compose_tool_request: "回答阶段请求工具",
+    compose_requested_tool: "回答阶段执行工具",
+    compose_tool_request_stop: "回答阶段停止",
+    web_search: "WebSearch"
   })[action] || action || "未知";
 }
 
@@ -1030,6 +1147,70 @@ function renderToolCalls(items, action, result) {
       </div>
     `;
   }
+}
+
+function renderToolProgress(events, status = "running") {
+  const target = $("toolCallOutput");
+  const items = Array.isArray(events) ? events : [];
+  if (!items.length) {
+    renderEmpty(target, "正在等待第一步工具事件...");
+    return;
+  }
+  target.innerHTML = `
+    <div class="tool-progress-list">
+      ${items.map(event => renderToolProgressCard(event)).join("")}
+    </div>
+  `;
+  const toolCount = items.filter(item => item.type === "tool_call").length;
+  const stageText = isActiveJob({ status }) ? "正在思考" : processStatusLabel(status);
+  renderEmpty($("evidenceChainOutput"), `${stageText}：已显式暴露 ${toolCount} 次工具调用，最终证据链会在回答完成后整理。`);
+}
+
+function renderToolProgressCard(event) {
+  const call = event.tool_call || {};
+  const name = call.name || "";
+  const args = call.args || {};
+  const result = call.result || {};
+  const summary = event.summary || toolProgressSummary(call);
+  const queryLine = progressArrayLine(result.requested_queries || result.queries || args.queries, "查询");
+  const pathLine = progressArrayLine(result.requested_paths || args.paths, "路径");
+  const metricLine = progressMetricLine(result);
+  return `
+    <article class="tool-progress-card ${escapeHtml(event.status || "running")}">
+      <header>
+        <span class="tool-progress-dot"></span>
+        <strong>${escapeHtml(call.name ? actionLabel(name) : "阶段")}</strong>
+        <small>${escapeHtml(formatTime(event.created_at))}</small>
+      </header>
+      <p>${escapeHtml(summary)}</p>
+      ${queryLine || pathLine || metricLine ? `<div class="tool-progress-meta">${queryLine}${pathLine}${metricLine}</div>` : ""}
+      ${call.name ? `<details><summary>查看事件 JSON</summary><code>${escapeHtml(JSON.stringify(call, null, 2))}</code></details>` : ""}
+    </article>
+  `;
+}
+
+function toolProgressSummary(call) {
+  if (!call || !call.name) return "正在处理。";
+  const result = call.result || {};
+  const tools = result.tools || (Array.isArray(result.tool_requests) ? result.tool_requests.map(item => item.tool).filter(Boolean) : []);
+  if (tools.length) return `模型请求工具：${tools.join(", ")}`;
+  return `工具调用：${actionLabel(call.name)}`;
+}
+
+function progressArrayLine(value, label) {
+  const items = Array.isArray(value) ? value : (value ? [value] : []);
+  if (!items.length) return "";
+  return `<span>${escapeHtml(label)}：${escapeHtml(items.slice(0, 4).join(" / "))}${items.length > 4 ? " ..." : ""}</span>`;
+}
+
+function progressMetricLine(result) {
+  if (!result || typeof result !== "object") return "";
+  const parts = [];
+  if (result.hit_count !== undefined) parts.push(`${result.hit_count} 条证据`);
+  if (result.count !== undefined) parts.push(`${result.count} 项`);
+  if (result.answer_chars !== undefined) parts.push(`${result.answer_chars} 字`);
+  if (result.elapsed_ms !== undefined) parts.push(formatMs(result.elapsed_ms));
+  return parts.length ? `<span>${escapeHtml(parts.join(" · "))}</span>` : "";
 }
 
 function renderCitations(items) {
@@ -1093,22 +1274,28 @@ function renderFileCandidates(target, files) {
 }
 
 async function loadTree() {
+  const revision = workspaceRevision;
+  const requestId = ++treeLoadRevision;
   const list = $("treeList");
   list.innerHTML = `<div class="empty-state">正在加载文件树...</div>`;
   try {
     const data = await api("/api/files/tree?kind=files");
+    if (revision !== workspaceRevision || requestId !== treeLoadRevision) return;
     if (!(data.entries || []).length) return renderEmpty(list, "当前目录没有文件。");
     list.innerHTML = "";
     renderTreeRows(list, data.entries || [], 0);
   } catch (err) {
+    if (revision !== workspaceRevision || requestId !== treeLoadRevision) return;
     list.innerHTML = `<div class="error-text">${escapeHtml(err.message || err)}</div>`;
   }
 }
 
 async function loadTreeChildren(path, container, depth) {
+  const revision = workspaceRevision;
   container.innerHTML = `<div class="tree-loading" style="--tree-depth:${depth}">正在读取...</div>`;
   try {
     const data = await api(`/api/files/tree?kind=files&path=${encodeURIComponent(path)}`);
+    if (revision !== workspaceRevision) return;
     container.innerHTML = "";
     if (!(data.entries || []).length) {
       container.innerHTML = `<div class="tree-loading" style="--tree-depth:${depth}">空目录</div>`;
@@ -1116,6 +1303,7 @@ async function loadTreeChildren(path, container, depth) {
     }
     renderTreeRows(container, data.entries || [], depth);
   } catch (err) {
+    if (revision !== workspaceRevision) return;
     container.innerHTML = `<div class="tree-loading error-text" style="--tree-depth:${depth}">${escapeHtml(err.message || err)}</div>`;
   }
 }
@@ -1238,6 +1426,7 @@ function renderNodeOverview(data) {
 }
 
 async function loadNode(path) {
+  const revision = workspaceRevision;
   currentNode = null;
   $("nodeEditor").value = "";
   $("nodeSourceEditor").value = "";
@@ -1250,6 +1439,7 @@ async function loadNode(path) {
   openNodeDetail();
   try {
     const data = await api(`/api/files/merged-node?path=${encodeURIComponent(path)}&max_chars=200000`);
+    if (revision !== workspaceRevision) return;
     currentNode = data;
     renderNodeOverview(data);
     const meta = {
@@ -1276,6 +1466,7 @@ async function loadNode(path) {
       ? `当前可编辑镜像：${data.editable_path}`
       : "源文件只读；该节点暂无可编辑镜像文本";
   } catch (err) {
+    if (revision !== workspaceRevision) return;
     showError($("nodeMeta"), err);
   }
 }
@@ -1387,6 +1578,11 @@ function jobListItem(job) {
 
 function jobSummary(job) {
   const result = job.result || {};
+  if (job.type === "chat") {
+    const latestEvent = Array.isArray(job.events) ? job.events.at(-1) : null;
+    if (latestEvent?.summary) return escapeHtml(brief(latestEvent.summary, 160));
+    if (result.message) return escapeHtml(brief(result.message, 160));
+  }
   if (job.type === "benchmark" && result.total) {
     const passRate = Math.round(Number(result.pass_rate || 0) * 100);
     const threshold = Math.round(Number(result.threshold || 0) * 100);

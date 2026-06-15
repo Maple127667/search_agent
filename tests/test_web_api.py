@@ -906,16 +906,19 @@ def test_web_chat_single_entry_routes_tools(tmp_path: Path) -> None:
     assert "short_answer" not in hello["result"]
     assert "detail_answer" not in hello["result"]
 
+    raw_secret = "sk-" + "chat123456789"
     secret = client.post(
         "/api/chat",
         headers=_auth(),
-        json={"message": "帮我记一下我的 apikey 是 " + "sk-" + "chat123456789", "limit": 5},
+        json={"message": "帮我记一下我的 apikey 是 " + raw_secret, "limit": 5},
     )
     assert secret.status_code == 200
     assert secret.json()["action"] == "save_secret"
-    assert "sk-" + "chat123456789" not in str(secret.json()["tool_calls"])
+    assert raw_secret not in str(secret.json()["tool_calls"])
     assert any(item["name"] == "agent_entry_tool_executed" for item in secret.json()["tool_calls"])
-    assert "sk-" + "chat123456789" in str(client.get("/api/secrets", headers=_auth()).json())
+    assert raw_secret in str(client.get("/api/secrets", headers=_auth()).json())
+    assert raw_secret not in str(client.get("/api/context", headers=_auth()).json())
+    assert raw_secret not in str(client.get("/api/logs/traces?limit=5", headers=_auth()).json())
     no_leak = client.post("/api/search", headers=_auth(), json={"query": "chat123456789", "limit": 5}).json()
     assert no_leak["count"] == 0
 
@@ -972,8 +975,22 @@ def test_web_chat_single_entry_routes_tools(tmp_path: Path) -> None:
     assert answer["elapsed_ms"] >= 0
     assert answer["result"]["timing"]["request_total_ms"] >= 0
     assert answer["result"]["timing"]["agent_total_ms"] >= 0
+    assert answer["result"]["timing"]["collection_ms"] >= 0
+    assert answer["result"]["timing"]["file_read_ms"] >= 0
+    assert answer["result"]["timing"]["compose_ms"] >= 0
+    assert answer["result"]["timing"]["planning_llm_ms"] >= 0
+    assert answer["result"]["timing"]["compose_llm_ms"] >= 0
+    assert answer["result"]["timing"]["llm_ms"] >= 0
+    assert answer["result"]["timing"]["llm_ms"] == (
+        answer["result"]["timing"]["planning_llm_ms"] + answer["result"]["timing"]["compose_llm_ms"]
+    )
+    analyze_call = next(item for item in answer["tool_calls"] if item["name"] == "analyze_question")
+    plan_call = next(item for item in answer["tool_calls"] if item["name"] == "plan_queries")
+    assert analyze_call["result"]["llm_elapsed_ms"] >= 0
+    assert plan_call["result"]["llm_elapsed_ms"] >= 0
     compose_call = next(item for item in answer["tool_calls"] if item["name"] == "compose_answer")
     assert compose_call["result"]["elapsed_ms"] >= 0
+    assert compose_call["result"]["llm_elapsed_ms"] >= 0
     assert "short_answer" not in answer["result"]
     assert "detail_answer" not in answer["result"]
     assert "steps" in answer["result"]["evidence_chain"]
@@ -1502,6 +1519,29 @@ def test_web_chat_can_use_web_search_tool(tmp_path: Path, monkeypatch) -> None:
     ]
 
 
+def test_web_chat_job_exposes_live_tool_events(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    client = TestClient(create_app(source_root=source, normalized_root=normalized, api_token="secret"))
+
+    submitted = client.post(
+        "/api/chat/jobs",
+        headers=_auth(),
+        json={"message": "你好", "limit": 5},
+    ).json()
+    completed = _wait_chat_job(client, submitted["job_id"])
+
+    assert completed["status"] == "completed"
+    assert completed["type"] == "chat"
+    assert completed["result"]["action"] == "conversation"
+    tool_events = [event for event in completed["events"] if event["type"] == "tool_call"]
+    tool_names = [event["tool_call"]["name"] for event in tool_events]
+    assert "select_entry" in tool_names
+    assert "compose_message" in tool_names
+    assert completed["logs"]
+
+
 def _auth() -> dict[str, str]:
     return {"Authorization": "Bearer secret"}
 
@@ -1513,6 +1553,15 @@ def _wait_job(client: TestClient, job_id: str) -> dict:
             return data
         time.sleep(0.05)
     raise AssertionError(f"job did not finish: {job_id}")
+
+
+def _wait_chat_job(client: TestClient, job_id: str) -> dict:
+    for _ in range(50):
+        data = client.get(f"/api/chat/jobs/{job_id}", headers=_auth()).json()
+        if data["status"] in {"completed", "failed", "cancelled"}:
+            return data
+        time.sleep(0.05)
+    raise AssertionError(f"chat job did not finish: {job_id}")
 
 
 def _minimal_png_bytes() -> bytes:

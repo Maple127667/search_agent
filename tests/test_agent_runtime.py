@@ -1,14 +1,21 @@
 from search_agent.agent_runtime import (
     AgentToolExecutor,
+    AgentToolExecutionResult,
     AgentToolLoopResult,
     AgentToolRoundResult,
     AgentToolState,
+    AgentToolStateMergeHooks,
     append_agent_tool_request,
     append_agent_tool_stop,
+    apply_tool_execution_to_state,
     build_tool_execution_summary,
+    collector_batches_from_execution_summary,
+    evidence_collection_from_tool_execution,
+    merge_hits_by_chunk,
     merge_file_evidence_records,
     run_agent_tool_loop,
     stopped_tool_round,
+    tool_execution_has_new_evidence,
 )
 from search_agent.retrieval import SearchHit
 from search_agent.web_search import WebSearchResult
@@ -22,6 +29,21 @@ def _state(label: str = "initial") -> AgentToolState:
         candidate_source_paths=[],
         high_value_candidate_sources=[],
         file_mirror_evidence=[],
+    )
+
+
+def _hit(chunk_id: str, source_path: str, *, score: float) -> SearchHit:
+    return SearchHit(
+        chunk_id=chunk_id,
+        source_path=source_path,
+        normalized_path=f"{source_path}.md",
+        span="L1",
+        text=f"{source_path} evidence",
+        summary=source_path,
+        tags=[],
+        evidence_type="doc",
+        score=score,
+        reason="test",
     )
 
 
@@ -101,6 +123,140 @@ def test_runtime_merges_file_evidence_by_source_and_confidence() -> None:
         {"source_path": "b.md", "confidence": 90, "summary": "strong"},
         {"source_path": "a.md", "confidence": 80, "summary": "better"},
     ]
+
+
+def test_runtime_merges_hits_by_chunk_preferring_higher_score() -> None:
+    target = {
+        "same": _hit("same", "old.md", score=20),
+        "keep": _hit("keep", "keep.md", score=90),
+    }
+
+    merge_hits_by_chunk(target, [_hit("same", "new.md", score=80), _hit("low", "low.md", score=10)])
+    merge_hits_by_chunk(target, [_hit("keep", "worse.md", score=1)])
+
+    assert target["same"].source_path == "new.md"
+    assert target["keep"].source_path == "keep.md"
+    assert target["low"].source_path == "low.md"
+
+
+def test_runtime_merge_hits_by_chunk_can_replace_on_equal_score() -> None:
+    target = {"same": _hit("same", "old.md", score=20)}
+
+    merge_hits_by_chunk(target, [_hit("same", "ignored.md", score=20)])
+    assert target["same"].source_path == "old.md"
+
+    merge_hits_by_chunk(target, [_hit("same", "replacement.md", score=20)], replace_on_equal=True)
+    assert target["same"].source_path == "replacement.md"
+
+
+def test_runtime_applies_tool_execution_to_state_and_updates_candidate_metadata() -> None:
+    state = AgentToolState(
+        hits=[],
+        coverage={},
+        candidate_files=[{"source_path": "base.md", "confidence": 20}],
+        candidate_source_paths=["base.md"],
+        high_value_candidate_sources=[],
+        file_mirror_evidence=[{"source_path": "base.md", "confidence": 20}],
+    )
+    merged: dict[str, SearchHit] = {"old": _hit("old", "old.md", score=10)}
+    execution = AgentToolExecutionResult(
+        hits=[_hit("old", "new.md", score=99), _hit("fresh", "fresh.md", score=50)],
+        files=[
+            {"source_path": "base.md", "confidence": 80, "evidence_type": "doc"},
+            {"source_path": "fresh.md", "confidence": 70, "evidence_type": "doc"},
+        ],
+        web_results=[],
+        summary={},
+    )
+
+    updated = apply_tool_execution_to_state(
+        state,
+        execution,
+        merged,
+        hooks=AgentToolStateMergeHooks(
+            merge_candidate_files=lambda base, additions: sorted(
+                [*additions, *base],
+                key=lambda item: str(item.get("source_path") or ""),
+            ),
+            candidate_source_paths=lambda files: [str(item.get("source_path") or "") for item in files],
+            high_value_candidate_sources=lambda files: [
+                str(item.get("source_path") or "")
+                for item in files
+                if str(item.get("evidence_type") or "") == "doc"
+            ],
+            dedupe_sources=lambda values: list(dict.fromkeys(value for value in values if value)),
+        ),
+    )
+
+    assert merged["old"].source_path == "new.md"
+    assert merged["fresh"].source_path == "fresh.md"
+    assert updated.candidate_source_paths == ["base.md", "fresh.md", "new.md"]
+    assert updated.high_value_candidate_sources == ["base.md", "fresh.md"]
+    assert updated.file_mirror_evidence == [
+        {"source_path": "base.md", "confidence": 80, "evidence_type": "doc"},
+        {"source_path": "fresh.md", "confidence": 70, "evidence_type": "doc"},
+    ]
+
+
+def test_runtime_tool_execution_has_new_evidence_uses_hits_or_web_results() -> None:
+    assert tool_execution_has_new_evidence(
+        AgentToolExecutionResult(hits=[_hit("a", "a.md", score=1)], files=[], web_results=[], summary={})
+    ) is True
+    assert tool_execution_has_new_evidence(
+        AgentToolExecutionResult(
+            hits=[],
+            files=[],
+            web_results=[WebSearchResult(title="T", url="https://example.test", snippet="s")],
+            summary={},
+        )
+    ) is True
+    assert tool_execution_has_new_evidence(
+        AgentToolExecutionResult(hits=[], files=[{"source_path": "a.md"}], web_results=[], summary={})
+    ) is False
+
+
+def test_runtime_extracts_collector_batches_from_execution_summary() -> None:
+    batches = collector_batches_from_execution_summary(
+        {
+            "collections": [
+                {"collectors": [{"collector": "fts", "elapsed_ms": 3}, {"collector": "tags", "elapsed_ms": 5}]},
+                {"collectors": ["bad", {"collector": "mirror", "elapsed_ms": 7}]},
+                "bad-collection",
+            ]
+        }
+    )
+
+    assert batches == [
+        {"collector": "fts", "elapsed_ms": 3},
+        {"collector": "tags", "elapsed_ms": 5},
+        {"collector": "mirror", "elapsed_ms": 7},
+    ]
+
+
+def test_runtime_builds_evidence_collection_from_tool_execution() -> None:
+    context = [_hit("same", "context.md", score=10), _hit("context", "only-context.md", score=20)]
+    execution = AgentToolExecutionResult(
+        hits=[_hit("same", "execution.md", score=80), _hit("fresh", "fresh.md", score=50)],
+        files=[{"source_path": "fresh.md", "confidence": 60}],
+        web_results=[WebSearchResult(title="T", url="https://example.test", snippet="s")],
+        summary={"collections": [{"collectors": [{"collector": "fts", "elapsed_ms": 11}]}]},
+    )
+
+    collection = evidence_collection_from_tool_execution(
+        context_hits=context,
+        execution=execution,
+        collection_elapsed_ms=123,
+        merge_candidate_files=lambda base, additions: [*base, *additions, {"source_path": "added-by-hook"}],
+    )
+
+    assert collection.merged["same"].source_path == "execution.md"
+    assert collection.merged["context"].source_path == "only-context.md"
+    assert collection.merged["fresh"].source_path == "fresh.md"
+    assert collection.candidate_files == [{"source_path": "fresh.md", "confidence": 60}, {"source_path": "added-by-hook"}]
+    assert collection.file_mirror_evidence == [{"source_path": "fresh.md", "confidence": 60}]
+    assert collection.collector_batches == [{"collector": "fts", "elapsed_ms": 11}]
+    assert collection.collection_elapsed_ms == 123
+    assert collection.collector_sum_ms == 11
 
 
 def test_runtime_builds_tool_execution_summary() -> None:

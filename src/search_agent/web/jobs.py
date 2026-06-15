@@ -20,6 +20,7 @@ class Job:
     status: str = "queued"
     options: dict[str, Any] = field(default_factory=dict)
     logs: list[str] = field(default_factory=list)
+    events: list[dict[str, Any]] = field(default_factory=list)
     result: dict[str, Any] | None = None
     error: str | None = None
     cancel_requested: bool = False
@@ -34,6 +35,7 @@ class Job:
             "status": self.status,
             "options": self.options,
             "logs": self.logs,
+            "events": self.events,
             "result": self.result,
             "error": self.error,
             "cancel_requested": self.cancel_requested,
@@ -44,14 +46,27 @@ class Job:
 
 
 class JobManager:
-    def __init__(self) -> None:
+    def __init__(self, *, worker_count: int = 1) -> None:
         self._condition = Condition()
         self._jobs: dict[str, Job] = {}
-        self._queue: deque[tuple[str, Callable[[], dict[str, Any]]]] = deque()
-        self._worker = Thread(target=self._run, daemon=True)
-        self._worker.start()
+        self._queue: deque[tuple[str, Callable[[Job], dict[str, Any]]]] = deque()
+        self._workers = [
+            Thread(target=self._run, daemon=True, name=f"search-agent-job-{index + 1}")
+            for index in range(max(1, worker_count))
+        ]
+        for worker in self._workers:
+            worker.start()
 
     def submit(self, job_type: str, fn: Callable[[], dict[str, Any]], *, options: dict[str, Any] | None = None) -> Job:
+        return self.submit_with_job(job_type, lambda _job: fn(), options=options)
+
+    def submit_with_job(
+        self,
+        job_type: str,
+        fn: Callable[[Job], dict[str, Any]],
+        *,
+        options: dict[str, Any] | None = None,
+    ) -> Job:
         job = Job(job_id=uuid.uuid4().hex, type=job_type, options=options or {})
         with self._condition:
             self._jobs[job.job_id] = job
@@ -94,7 +109,7 @@ class JobManager:
                 job.started_at = utc_now()
                 job.logs.append("Job started.")
             try:
-                result = fn()
+                result = fn(job)
             except Exception as exc:  # defensive boundary for background jobs
                 with self._condition:
                     job.status = "failed"

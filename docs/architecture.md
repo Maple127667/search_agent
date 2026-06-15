@@ -143,7 +143,7 @@ data/
 - 默认最多处理前 600 秒。
 - attributes 中记录 timeline segments、OCR、tags、摘要。
 
-LLM 失败不会让整个 sync 崩溃；失败信息写入 attributes/manifest，后续可单文件重试。
+LLM 失败不会让整个 sync 崩溃。媒体文件会保留基础镜像并标记为 `pending`，错误信息写入 attributes，后续可单文件重试；非媒体的不可恢复解析异常才进入 `failed`。
 
 ## 归一化产物 schema
 
@@ -291,13 +291,14 @@ Prompt 工程要求：上下文只是参考，必须服从最后一条用户消�
 5. `retrieve`：FTS + metadata 多路召回。
 6. `read_mentioned_files`：读取用户明确提到的文件。
 7. `list_candidate_files`：列候选文件。
-8. `read_adjacent_chunks`：补上下文。
-9. `aggregate_evidence`：针对计数、周报、清单类问题聚合。
-10. `rank_evidence`：按证据类型、路径、内容相关性、collector score 排序。
-11. `verify_evidence`：判断证据覆盖是否够，不够继续补充。
-12. `read_evidence`：读取最终证据。
-13. `run_read_only_validation`：可选只读命令验证。
-14. `compose_answer`：最终回答，附 citations。
+8. `inspect_candidate_files`：检查候选文件结构和属性。
+9. `read_file_mirrors`：读取高相关文件的归一化镜像。
+10. `aggregate_evidence`：针对计数、周报、清单类问题聚合。
+11. `rank_evidence`：按证据类型、路径、内容相关性、collector score 排序。
+12. `verify_evidence`：判断证据覆盖是否够，不够由最终回答模型请求工具继续补充。
+13. `read_evidence`：读取最终证据。
+14. `run_read_only_validation`：可选只读命令验证。
+15. `compose_answer`：最终回答，附 citations。
 
 ### 动态覆盖判断
 
@@ -392,8 +393,8 @@ Agent 主动整理的文件，只允许 `.md`、`.json`、`.txt`。这些文件�
 {
   "query_expansions": [
     {
-      "triggers": ["夹爪"],
-      "terms": ["gripper"],
+      "triggers": ["用户自定义术语"],
+      "terms": ["user_defined_alias"],
       "note": "用户教过的检索同义词"
     }
   ]

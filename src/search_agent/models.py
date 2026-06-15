@@ -9,6 +9,9 @@ import hashlib
 import json
 
 
+NORMALIZATION_VERSION = 2
+
+
 class FileStatus(StrEnum):
     ACTIVE = "active"
     PENDING = "pending"
@@ -76,6 +79,7 @@ class Manifest:
     size: int = 0
     mtime_ns: int = 0
     content_hash: str | None = None
+    normalization_version: int = NORMALIZATION_VERSION
     error: str | None = None
     updated_at: str = field(default_factory=utc_now)
 
@@ -96,6 +100,7 @@ class Manifest:
             size=int(data.get("size", 0)),
             mtime_ns=int(data.get("mtime_ns", 0)),
             content_hash=data.get("content_hash"),
+            normalization_version=int(data.get("normalization_version", 0) or 0),
             error=data.get("error"),
             updated_at=str(data.get("updated_at", utc_now())),
         )
@@ -120,6 +125,7 @@ class Attributes:
     segments: list[dict[str, Any]] = field(default_factory=list)
     inferences: list[str] = field(default_factory=list)
     model: str = ""
+    normalization_version: int = NORMALIZATION_VERSION
     error: str | None = None
     updated_at: str = field(default_factory=utc_now)
 
@@ -156,6 +162,7 @@ class Attributes:
             segments=list(data.get("segments", [])),
             inferences=[str(item) for item in data.get("inferences", [])],
             model=str(data.get("model", "")),
+            normalization_version=int(data.get("normalization_version", 0) or 0),
             error=data.get("error"),
             updated_at=str(data.get("updated_at", utc_now())),
         )

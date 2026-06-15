@@ -886,26 +886,26 @@ def _cases(
             and len(_tool_result(data, "expand_queries")["queries"]) > 1,
         ),
         BenchmarkCase(
-            "adjacent_chunk_context_is_read",
+            "focused_file_mirror_context_is_read",
             lambda: client.post(
                 "/api/chat",
                 headers=headers,
                 json={"message": "AnchorOnly 对应的恢复值是什么？", "limit": 8},
             ).json(),
-            lambda data: any(item["name"] == "read_adjacent_chunks" for item in data["tool_calls"])
+            lambda data: any(item["name"] == "read_file_mirrors" for item in data["tool_calls"])
             and any(
                 hit["source_path"] == "docs/adjacent.md" and "RST-42" in hit["text"]
                 for hit in data["result"]["hits"]
             ),
         ),
         BenchmarkCase(
-            "large_file_uses_local_chunk_and_adjacent_context",
+            "large_file_uses_focused_file_mirror_context",
             lambda: client.post(
                 "/api/chat",
                 headers=headers,
                 json={"message": "LargeNeedle 对应的 deep maintenance verification code 是什么？", "limit": 8},
             ).json(),
-            lambda data: any(item["name"] == "read_adjacent_chunks" for item in data["tool_calls"])
+            lambda data: any(item["name"] == "read_file_mirrors" for item in data["tool_calls"])
             and any(
                 hit["source_path"] == "docs/large_manual.md"
                 and "LARGE-CODE-8842" in hit["text"]

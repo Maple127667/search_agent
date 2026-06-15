@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from enum import StrEnum
 from typing import Any
+import json
+import re
 
 
 AGENT_TOOL_NAMES = ["collect_evidence", "search_queries", "read_file_mirrors", "read_source_files", "web_search"]
@@ -8,9 +11,111 @@ ENTRY_TOOL_NAMES = ["conversation", "answer", "search", "send_file", "save_memor
 WRITE_ENTRY_TOOLS = {"save_memory", "save_file", "save_secret", "save_knowledge"}
 
 
+class EntryIntent(StrEnum):
+    DIRECT_CHAT = "direct_chat"
+    LOCAL_ANSWER_REQUEST = "local_answer_request"
+    STORE_REQUEST = "store_request"
+
+
+DIRECT_CHAT_ACTIONS = {"conversation"}
+LOCAL_ANSWER_ACTIONS = {"answer", "search", "send_file"}
+STORE_ACTIONS = {"save_memory", "save_file", "save_secret", "save_knowledge"}
+LEGACY_ENTRY_ACTIONS = DIRECT_CHAT_ACTIONS | LOCAL_ANSWER_ACTIONS | STORE_ACTIONS
+
+
+def intent_for_legacy_action(action: str) -> EntryIntent:
+    clean = str(action or "").strip()
+    if clean in DIRECT_CHAT_ACTIONS:
+        return EntryIntent.DIRECT_CHAT
+    if clean in STORE_ACTIONS:
+        return EntryIntent.STORE_REQUEST
+    return EntryIntent.LOCAL_ANSWER_REQUEST
+
+
+def public_entry_for_action(action: str) -> str:
+    clean = str(action or "").strip()
+    if clean == "conversation":
+        return "native_chat"
+    if clean in STORE_ACTIONS:
+        return "storage"
+    if clean == "send_file":
+        return "send_file"
+    if clean == "search":
+        return "search_only"
+    return "file_qa"
+
+
+def high_level_entry_tool_specs() -> list[dict[str, Any]]:
+    return [
+        {
+            "name": EntryIntent.LOCAL_ANSWER_REQUEST.value,
+            "description": (
+                "Use when the user needs local files, normalized mirrors, saved memory, "
+                "knowledge-base evidence, file lookup, file sending, summaries, comparisons, "
+                "or cited answers."
+            ),
+            "read_only": True,
+        },
+        {
+            "name": EntryIntent.STORE_REQUEST.value,
+            "description": (
+                "Use when the user asks to save, remember, store, organize, or persist "
+                "memory, files, secrets, query aliases, knowledge, or uploaded attachments."
+            ),
+            "read_only": False,
+        },
+    ]
+
+
+def legacy_action_from_high_level_tool(tool: str, args: dict[str, Any], *, fallback_action: str = "answer") -> str:
+    clean_tool = str(tool or "").strip()
+    if clean_tool in LEGACY_ENTRY_ACTIONS:
+        return clean_tool
+    if clean_tool == EntryIntent.LOCAL_ANSWER_REQUEST.value:
+        requested = _entry_mode(args)
+        if requested in {"search", "search_only", "retrieve"}:
+            return "search"
+        if requested in {"send_file", "file", "file_lookup", "download", "export"}:
+            return "send_file"
+        return "answer"
+    if clean_tool == EntryIntent.STORE_REQUEST.value:
+        requested = _entry_mode(args)
+        if requested in {"secret", "credential", "api_key", "apikey", "token", "password", "save_secret"}:
+            return "save_secret"
+        if requested in {"file", "note_file", "document", "save_file"}:
+            return "save_file"
+        if requested in {"knowledge", "alias", "query_expansion", "synonym", "save_knowledge"}:
+            return "save_knowledge"
+        if requested in {"memory", "preference", "fact", "note", "save_memory"}:
+            return "save_memory"
+        return fallback_action if fallback_action in STORE_ACTIONS else "save_memory"
+    return fallback_action if fallback_action in LEGACY_ENTRY_ACTIONS else "answer"
+
+
+def normalize_high_level_tool_args(tool: str, args: dict[str, Any], message: str) -> dict[str, Any]:
+    clean_tool = str(tool or "").strip()
+    normalized = dict(args)
+    if clean_tool == EntryIntent.LOCAL_ANSWER_REQUEST.value:
+        if "question" not in normalized and "query" not in normalized:
+            normalized["question"] = message
+    elif clean_tool == EntryIntent.STORE_REQUEST.value:
+        if "content" not in normalized and "value" not in normalized:
+            normalized["content"] = message
+    return normalized
+
+
+def _entry_mode(args: dict[str, Any]) -> str:
+    for key in ("action", "kind", "type", "mode", "intent", "storage_type"):
+        value = str(args.get(key) or "").strip().casefold()
+        if value:
+            return value
+    return ""
+
+
 def entry_tool_specs() -> list[dict[str, Any]]:
     return [
         {"name": "conversation", "description": "Answer casual chat, general advice, reasoning, or capability questions without local retrieval.", "read_only": True},
+        *high_level_entry_tool_specs(),
         {"name": "answer", "description": "Answer a question using the file QA agent loop when local evidence may be needed.", "read_only": True},
         {"name": "search", "description": "Return search hits only for explicit search-only requests.", "read_only": True},
         {"name": "send_file", "description": "Find candidate files when the user asks to send, export, download, or return a file.", "read_only": True},
@@ -21,7 +126,9 @@ def entry_tool_specs() -> list[dict[str, Any]]:
     ]
 
 
-def entry_plan_from_tool_response(parsed: dict[str, Any]) -> dict[str, Any]:
+def entry_plan_from_tool_response(parsed: dict[str, Any], *, message: str = "") -> dict[str, Any]:
+    if parsed.get("needs_tools") is False:
+        return {"action": "conversation", "args": {"message": message} if message else {}}
     requests = parsed.get("tool_requests")
     if not isinstance(requests, list) or not requests:
         return {}
@@ -29,26 +136,22 @@ def entry_plan_from_tool_response(parsed: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(first, dict):
         return {}
     tool = str(first.get("tool") or "").strip()
-    if tool not in set(ENTRY_TOOL_NAMES):
+    if tool not in set(ENTRY_TOOL_NAMES) | {EntryIntent.LOCAL_ANSWER_REQUEST.value, EntryIntent.STORE_REQUEST.value}:
         return {}
     args = first.get("arguments")
     if not isinstance(args, dict):
         args = first.get("args") if isinstance(first.get("args"), dict) else {}
-    return {"action": tool, "args": args}
+    action = legacy_action_from_high_level_tool(tool, args)
+    args = normalize_high_level_tool_args(tool, args, message)
+    return {"action": action, "args": args}
 
 
 def entry_for_action(action: str) -> str:
-    if action == "conversation":
-        return "native_chat"
-    if action == "answer":
-        return "file_qa"
-    if action in WRITE_ENTRY_TOOLS:
-        return "storage"
-    if action == "send_file":
-        return "send_file"
-    if action == "search":
-        return "search_only"
-    return "file_qa"
+    return public_entry_for_action(action)
+
+
+def entry_intent_for_action(action: str) -> str:
+    return intent_for_legacy_action(action).value
 
 
 def redact_args(args: dict[str, Any]) -> dict[str, Any]:
@@ -67,6 +170,7 @@ def entry_tool_request_payload(action: str, args: dict[str, Any]) -> dict[str, A
     return {
         "needs_tools": True,
         "reason": "single_chat_entry_selected_tool",
+        "intent": entry_intent_for_action(tool),
         "tool_requests": [
             {
                 "tool": tool,
@@ -163,6 +267,41 @@ def agent_tool_protocol_text() -> str:
     )
 
 
+def parse_json_object(text: str) -> dict[str, Any]:
+    stripped = text.strip()
+    if stripped.startswith("```"):
+        stripped = re.sub(r"^```(?:json)?\s*", "", stripped)
+        stripped = re.sub(r"\s*```$", "", stripped)
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", stripped, re.DOTALL)
+        if not match:
+            raise
+        parsed = json.loads(match.group(0))
+    if not isinstance(parsed, dict):
+        raise TypeError("LLM router must return a JSON object")
+    return parsed
+
+
+def tool_request_from_text(text: str) -> dict[str, Any]:
+    stripped = str(text or "").strip()
+    if not (stripped.startswith("{") or stripped.startswith("```")):
+        return {}
+    try:
+        parsed = parse_json_object(stripped)
+    except Exception:
+        return {}
+    requests = parse_agent_tool_requests(parsed)
+    if not requests:
+        return {}
+    return {
+        "needs_tools": True,
+        "reason": str(parsed.get("reason") or parsed.get("message") or "compose_answer_requested_tools"),
+        "tool_requests": requests,
+    }
+
+
 def tool_scheduler_system_prompt(stage: str) -> str:
     return (
         "You are the tool scheduler for a Chinese file QA agent. "
@@ -185,6 +324,9 @@ def compose_answer_system_prompt() -> str:
         "Use web_evidence only as public external context and cite title plus url when used. "
         "Do not turn a missing read into a final-answer caveat. If a specific file, source path, mirror, query, or public web lookup is still needed, "
         "return strict JSON tool_requests instead of natural language. "
+        "Do not request the same source_path again only because a local_evidence item says text_truncated or payload_text_truncated; "
+        "that flag means the answer context window is excerpted, not that the file was never read. "
+        "If the same file_mirror/source_file is already present, answer from the available evidence, ask for a narrower different tool query, or state the remaining uncertainty. "
         "Treat file_mirror evidence as full normalized file content, not as a small chunk. "
         "Compare each evidence item with the user's actual question; ignore low-relevance hits and state uncertainty when evidence is insufficient or conflicting. "
         "The latest user request is authoritative; context is only reference. "

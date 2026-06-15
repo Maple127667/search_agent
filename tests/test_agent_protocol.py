@@ -7,8 +7,11 @@ from search_agent.agent_protocol import (
     entry_plan_from_tool_response,
     entry_tool_request_payload,
     parse_agent_tool_requests,
+    parse_json_object,
     redact_args,
+    tool_request_from_text,
 )
+from search_agent.secrets import redact_secret_text
 
 
 def test_entry_tool_request_payload_redacts_secret_values() -> None:
@@ -18,6 +21,54 @@ def test_entry_tool_request_payload_redacts_secret_values() -> None:
     assert payload["tool_requests"][0]["read_only"] is False
     assert payload["tool_requests"][0]["arguments"]["value"] == "***"
     assert "sk-secret123" not in str(payload)
+
+
+def test_redact_secret_text_masks_secret_like_values() -> None:
+    text = redact_secret_text("帮我记一下 apikey 是 sk-secret123456")
+
+    assert "sk-secret123456" not in text
+    assert text.startswith("帮我记一下 apikey 是 sk-s")
+
+
+def test_parse_json_object_accepts_plain_and_fenced_json() -> None:
+    assert parse_json_object('{"ok": true}') == {"ok": True}
+    assert parse_json_object("""```json
+    {"ok": true}
+    ```""") == {"ok": True}
+
+
+def test_tool_request_from_text_ignores_natural_language_and_bad_json() -> None:
+    assert tool_request_from_text("请直接回答。") == {}
+    assert tool_request_from_text("{not json") == {}
+
+
+def test_tool_request_from_text_normalizes_json_requests() -> None:
+    decision = tool_request_from_text(
+        '{"needs_tools": true, "reason": "need file", '
+        '"tool_requests": [{"tool": "read_file_mirrors", "paths": ["./docs/spec.md"]}]}'
+    )
+
+    assert decision == {
+        "needs_tools": True,
+        "reason": "need file",
+        "tool_requests": [{"tool": "read_file_mirrors", "paths": ["docs/spec.md"], "reason": ""}],
+    }
+
+
+def test_tool_request_from_text_accepts_fenced_json_and_message_fallback() -> None:
+    decision = tool_request_from_text(
+        """```json
+        {"message": "search it", "tool_requests": [{"tool": "search_queries", "query": "alpha"}]}
+        ```"""
+    )
+
+    assert decision["reason"] == "search it"
+    assert decision["tool_requests"] == [{"tool": "search_queries", "queries": ["alpha"], "reason": ""}]
+
+
+def test_tool_request_from_text_requires_valid_tool_requests() -> None:
+    assert tool_request_from_text('{"needs_tools": true, "reason": "empty", "tool_requests": []}') == {}
+    assert tool_request_from_text('{"needs_tools": true, "tool_requests": [{"tool": "unknown"}]}') == {}
 
 
 def test_entry_plan_accepts_tool_request_schema() -> None:

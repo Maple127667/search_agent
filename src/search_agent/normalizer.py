@@ -24,7 +24,7 @@ import zipfile
 from xml.etree import ElementTree
 
 from .llm import ChatClient, image_content_part
-from .models import Attributes, Chunk, EvidenceType, FileStatus, Manifest, stable_id, utc_now, write_json
+from .models import NORMALIZATION_VERSION, Attributes, Chunk, EvidenceType, FileStatus, Manifest, stable_id, utc_now, write_json
 
 
 TEXT_EXTENSIONS = {
@@ -232,6 +232,8 @@ def _can_reuse_manifest(
     llm_normalize: bool,
     refresh_failed: bool,
 ) -> bool:
+    if manifest.normalization_version != NORMALIZATION_VERSION:
+        return False
     if manifest.status == FileStatus.FAILED.value and refresh_failed:
         return False
     if llm_normalize and manifest.status == FileStatus.PENDING.value and _is_media(source_file):
@@ -268,6 +270,7 @@ def _refresh_reused_manifest_metadata(normalized_root: Path, manifest: Manifest,
         size=stat.st_size,
         mtime_ns=stat.st_mtime_ns,
         content_hash=content_hash,
+        normalization_version=NORMALIZATION_VERSION,
         error=manifest.error,
         updated_at=manifest.updated_at,
     )
@@ -559,7 +562,7 @@ def _normalize_text(source_file: Path, attributes: Attributes) -> tuple[str, Att
                 "",
             ]
         )
-    body.extend(["## Content", "", text[:200_000]])
+    body.extend(["## Content", "", text])
     return "\n".join(body), attributes
 
 
@@ -793,9 +796,9 @@ def _normalize_ipynb(source_file: Path, attributes: Attributes) -> tuple[str, At
         markdown.extend([f"## Cell {index} ({cell_type})", ""])
         if source_text:
             language = "python" if cell_type == "code" else "markdown" if cell_type == "markdown" else "text"
-            markdown.extend([f"```{language}", source_text[:80_000], "```", ""])
+            markdown.extend([f"```{language}", source_text, "```", ""])
         if outputs_text:
-            markdown.extend(["### Outputs", "", "```text", outputs_text[:40_000], "```", ""])
+            markdown.extend(["### Outputs", "", "```text", outputs_text, "```", ""])
         if cell_type == "markdown":
             markdown_count += 1
             cell_text = source_text
@@ -942,10 +945,10 @@ def _normalize_video(
             enrichment = _ask_video_llm(vision_client, frame_paths, attributes, options)
             _apply_media_enrichment(attributes, enrichment, model=getattr(vision_client, "model", "vision"))
         except Exception as exc:
-            attributes.status = FileStatus.FAILED.value
+            attributes.status = FileStatus.PENDING.value
             attributes.error = str(exc)
-            attributes.summary = "Video media; visual LLM normalization failed."
-            attributes.tags = _dedupe([*attributes.tags, "llm_failed"])
+            attributes.summary = "Video media; visual LLM normalization pending."
+            attributes.tags = _dedupe([*attributes.tags, "visual_llm_pending", "llm_failed"])
         finally:
             if frame_paths:
                 shutil.rmtree(Path(frame_paths[0]).parent, ignore_errors=True)
@@ -2632,13 +2635,14 @@ def _normalize_pdf(
         import pypdf
 
         reader = pypdf.PdfReader(str(source_file))
-        for page_number, page in enumerate(reader.pages[:40], start=1):
+        page_count = len(reader.pages)
+        for page_number, page in enumerate(reader.pages, start=1):
             page_text = (page.extract_text() or "").strip()
             page_texts.append((page_number, page_text))
         pdf_metadata = _extract_pdf_metadata(reader)
         pdf_outline = _extract_pdf_outline(reader, max_items=300)
-        pdf_links = _extract_pdf_annotation_links(reader, max_pages=40)
-        pdf_annotations = _extract_pdf_text_annotations(reader, max_pages=40)
+        pdf_links = _extract_pdf_annotation_links(reader, max_pages=page_count)
+        pdf_annotations = _extract_pdf_text_annotations(reader, max_pages=page_count)
         pdf_attachments = _extract_pdf_attachments(reader, attributes)
         pdf_form_fields = _extract_pdf_form_fields(reader)
     except Exception as exc:
@@ -3252,7 +3256,7 @@ def _render_pdf_attachment_details(attachments: list[dict[str, Any]]) -> str:
         if not text:
             continue
         name = str(item.get("name") or "attachment")
-        lines.extend([f"### {name}", "", text[:20_000], ""])
+        lines.extend([f"### {name}", "", text, ""])
     return "\n".join(lines).strip()
 
 
@@ -3474,7 +3478,7 @@ def _normalize_zip(source_file: Path, attributes: Attributes, *, depth: int = 0)
                         "",
                         f"Embedded type: `{suffix.lstrip('.') or 'file'}`",
                         "",
-                        entry_markdown[:80_000],
+                        entry_markdown,
                         "",
                     ]
                 )
@@ -3510,7 +3514,7 @@ def _normalize_zip(source_file: Path, attributes: Attributes, *, depth: int = 0)
                         f"Encoding: `{text_result.encoding}`",
                         "",
                         "```text",
-                        text[:80_000],
+                        text,
                         "```",
                         "",
                     ]
@@ -3549,7 +3553,7 @@ def _normalize_zip(source_file: Path, attributes: Attributes, *, depth: int = 0)
                         "",
                         f"Embedded type: `{suffix.lstrip('.') or 'file'}`",
                         "",
-                        entry_markdown[:80_000],
+                        entry_markdown,
                         "",
                     ]
                 )
@@ -3629,7 +3633,7 @@ def _normalize_tar(source_file: Path, attributes: Attributes, *, depth: int = 0)
                 archive_tags.extend(entry_attributes.tags)
                 config_keys.extend(entry_attributes.config_keys)
                 chunks.extend(_archive_embedded_chunks(attributes.source_path, attributes.normalized_path, inner_path, entry_attributes.chunks))
-                markdown_sections.extend([f"### {inner_path}", "", f"Embedded type: `{suffix.lstrip('.') or 'file'}`", "", entry_markdown[:80_000], ""])
+                markdown_sections.extend([f"### {inner_path}", "", f"Embedded type: `{suffix.lstrip('.') or 'file'}`", "", entry_markdown, ""])
             elif suffix in (TEXT_EXTENSIONS | DELIMITED_TABLE_EXTENSIONS) and suffix not in HTML_EXTENSIONS:
                 text_result = _decode_text_bytes(raw)
                 text = text_result.text.strip()
@@ -3655,7 +3659,7 @@ def _normalize_tar(source_file: Path, attributes: Attributes, *, depth: int = 0)
                     copied = dict(item)
                     copied["entry"] = inner_path
                     symbol_details.append(copied)
-                markdown_sections.extend([f"### {inner_path}", "", f"Encoding: `{text_result.encoding}`", "", "```text", text[:80_000], "```", ""])
+                markdown_sections.extend([f"### {inner_path}", "", f"Encoding: `{text_result.encoding}`", "", "```text", text, "```", ""])
             elif suffix in ARCHIVE_EMBEDDED_EXTENSIONS and (suffix not in ARCHIVE_EXTENSIONS or depth < MAX_ARCHIVE_EMBEDDED_DEPTH):
                 try:
                     entry_markdown, entry_attributes = _normalize_embedded_archive_entry(
@@ -3677,7 +3681,7 @@ def _normalize_tar(source_file: Path, attributes: Attributes, *, depth: int = 0)
                     copied["entry"] = inner_path
                     symbol_details.append(copied)
                 chunks.extend(_archive_embedded_chunks(attributes.source_path, attributes.normalized_path, inner_path, entry_attributes.chunks))
-                markdown_sections.extend([f"### {inner_path}", "", f"Embedded type: `{suffix.lstrip('.') or 'file'}`", "", entry_markdown[:80_000], ""])
+                markdown_sections.extend([f"### {inner_path}", "", f"Embedded type: `{suffix.lstrip('.') or 'file'}`", "", entry_markdown, ""])
     attributes.summary = f"TAR archive with {len(entries)} files; extracted text from {readable_count} entries."
     attributes.tags = _dedupe(["tar", "archive", f"entries:{len(entries)}", f"readable:{readable_count}", *archive_tags[:16], *config_keys[:8], *symbols[:8]])
     attributes.symbols = _dedupe(symbols)[:80]

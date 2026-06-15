@@ -18,12 +18,16 @@ from search_agent.indexer import build_index, inspect_path
 from search_agent.cli import main
 from search_agent.chat_agent import chat
 from search_agent.memory import save_memory
-from search_agent.models import Attributes, Chunk, Manifest
+from search_agent.models import NORMALIZATION_VERSION, Attributes, Chunk, Manifest
 from search_agent.normalizer import SyncOptions, sync_tree
 from search_agent.retrieval import SearchHit
 from search_agent.retrieval import ask, retrieve
 from search_agent.chat_agent import _compose_fallback_answer
 from search_agent.chat_agent import _extract_markdown_table_answer
+from search_agent.chat_agent import _local_evidence_route_probe
+from search_agent.chat_agent import _prepare_agent_planning
+from search_agent.chat_agent import _read_file_mirrors
+from search_agent.chat_agent import _read_source_files_tool
 from search_agent.web_search import WebSearchResult
 
 
@@ -49,6 +53,24 @@ class FakeVisionClient:
         if self.fail:
             raise RuntimeError("vision unavailable")
         return json.dumps(self.response, ensure_ascii=False)
+
+
+class BootstrapOnlyPlanningClient:
+    def __init__(self) -> None:
+        self.messages = []
+
+    def chat(self, messages, *, max_tokens=1024, temperature=0.2):
+        self.messages.append(messages)
+        system = messages[0]["content"]
+        if "Agent bootstrap planner" in system:
+            return json.dumps(
+                {
+                    "needs_tools": False,
+                    "reason": "bootstrap can leave analysis and queries to deterministic fallback",
+                    "initial_tools": [],
+                }
+            )
+        raise AssertionError(f"unexpected planning LLM call: {system[:120]}")
 
 
 class FrameCountingVisionClient:
@@ -78,6 +100,27 @@ class FrameCountingVisionClient:
             },
             ensure_ascii=False,
         )
+
+
+def test_agent_planning_uses_single_bootstrap_llm_call_with_deterministic_fallback(tmp_path: Path) -> None:
+    client = BootstrapOnlyPlanningClient()
+    tool_calls: list[dict] = []
+
+    plan = _prepare_agent_planning(
+        tmp_path,
+        "Where is the NeedleSymbol setting?",
+        tool_calls,
+        client=client,
+        limit=4,
+    )
+
+    assert len(client.messages) == 1
+    assert plan.analysis["intent"] == "qa"
+    assert plan.queries
+    analyze_call = next(item for item in tool_calls if item["name"] == "analyze_question")
+    plan_call = next(item for item in tool_calls if item["name"] == "plan_queries")
+    assert analyze_call["result"]["llm_elapsed_ms"] == 0
+    assert plan_call["result"]["llm_elapsed_ms"] == 0
 
 
 class FakeWebSearchClient:
@@ -146,6 +189,74 @@ class SingleModelConversationClient:
         return "Native single-model conversation answer."
 
 
+class MisroutingLocalAnswerClient:
+    def __init__(self) -> None:
+        self.messages = []
+
+    def chat(self, messages, *, max_tokens=1024, temperature=0.2):
+        self.messages.append(messages)
+        system = messages[0]["content"]
+        user = messages[-1]["content"]
+        payload = {}
+        if isinstance(user, str) and user.strip().startswith("{"):
+            payload = json.loads(user)
+        if "Route the user message" in system:
+            return json.dumps(
+                {
+                    "needs_tools": True,
+                    "tool_requests": [
+                        {
+                            "tool": "conversation",
+                            "arguments": {"message": "apply_action 输出到哪里？"},
+                            "reason": "intentional test misroute",
+                        }
+                    ],
+                }
+            )
+        if "Agent bootstrap planner" in system:
+            return json.dumps(
+                {
+                    "analysis": {
+                        "intent": "qa",
+                        "subject": "apply_action",
+                        "unit": "",
+                        "needs_inventory": False,
+                        "coverage_mode": "direct",
+                        "evidence_goal": "Find local apply_action evidence.",
+                        "stop_when": "RouteProbeNeedle appears.",
+                    },
+                    "queries": ["apply_action RouteProbeNeedle"],
+                    "needs_tools": False,
+                    "tool_requests": [],
+                }
+            )
+        if "project_map" in payload:
+            return json.dumps({"needs_tools": False, "reason": "default collection is enough", "tool_requests": []})
+        if "coverage" in payload and "local_evidence" in payload:
+            return json.dumps({"needs_tools": False, "reason": "local evidence is enough", "tool_requests": []})
+        if "final-answer protocol guard" in system:
+            return json.dumps({"needs_tools": False, "reason": "final answer is complete", "tool_requests": []})
+        if "evidence_window" in payload:
+            evidence_text = json.dumps(payload.get("local_evidence", []), ensure_ascii=False)
+            assert "RouteProbeNeedle" in evidence_text
+            return "apply_action 会写入目标关节位置命令。"
+        if '"queries"' in system:
+            return json.dumps({"queries": ["apply_action RouteProbeNeedle"]})
+        if "coverage_mode" in system:
+            return json.dumps(
+                {
+                    "intent": "qa",
+                    "subject": "apply_action",
+                    "unit": "",
+                    "needs_inventory": False,
+                    "coverage_mode": "direct",
+                    "evidence_goal": "Find local apply_action evidence.",
+                    "stop_when": "RouteProbeNeedle appears.",
+                }
+            )
+        return "{}"
+
+
 class SingleModelSearchThenReadClient:
     def __init__(self) -> None:
         self.messages = []
@@ -180,13 +291,10 @@ class SingleModelSearchThenReadClient:
             return json.dumps({"needs_tools": False, "reason": "final answer is complete", "tool_requests": []})
         if "evidence_window" in payload:
             evidence_text = json.dumps(payload.get("local_evidence", []), ensure_ascii=False)
-            assert "DeepSearchNeedle" in evidence_text
-            assert '"span": "file_mirror"' in evidence_text
-            return "SearchToolTopic is explained by DeepSearchNeedle in hidden/target.md."
-        if "coverage" in payload and "local_evidence" in payload:
-            evidence_text = json.dumps(payload.get("local_evidence", []), ensure_ascii=False)
+            assert "coverage_state" in payload
             if "DeepSearchNeedle" in evidence_text:
-                return json.dumps({"needs_tools": False, "reason": "final mirror evidence is present", "tool_requests": []})
+                assert '"span": "file_mirror"' in evidence_text
+                return "SearchToolTopic is explained by DeepSearchNeedle in hidden/target.md."
             if "hidden/target.md" in evidence_text:
                 return json.dumps(
                     {
@@ -297,6 +405,122 @@ class SingleModelComposeToolClient:
         return "{}"
 
 
+class SingleModelRepeatingComposeToolClient(SingleModelComposeToolClient):
+    def chat(self, messages, *, max_tokens=1024, temperature=0.2):
+        self.messages.append(messages)
+        system = messages[0]["content"]
+        user = messages[-1]["content"]
+        payload = {}
+        if isinstance(user, str) and user.strip().startswith("{"):
+            payload = json.loads(user)
+        if "Route the user message" in system:
+            return json.dumps({"action": "answer", "args": {"question": "Explain ComposeToolTopic."}})
+        if "Agent bootstrap planner" in system:
+            return json.dumps(
+                {
+                    "analysis": {
+                        "intent": "qa",
+                        "subject": "ComposeToolTopic",
+                        "unit": "",
+                        "needs_inventory": False,
+                        "coverage_mode": "direct",
+                        "evidence_goal": "Do not expose repeated tool requests as final answers.",
+                        "stop_when": "ComposeNeedle appears in a file mirror.",
+                    },
+                    "queries": ["ComposeToolTopic"],
+                    "needs_tools": True,
+                    "tool_requests": [
+                        {"tool": "read_file_mirrors", "paths": ["overview.md"], "reason": "Seed compose with topic overview."}
+                    ],
+                }
+            )
+        if "project_map" in payload:
+            return json.dumps({"needs_tools": False, "reason": "use default collection first", "tool_requests": []})
+        if "coverage" in payload and "local_evidence" in payload:
+            return json.dumps({"needs_tools": False, "reason": "compose stage should decide", "tool_requests": []})
+        if "final-answer protocol guard" in system:
+            return json.dumps({"needs_tools": False, "reason": "guard allows finalization fallback", "tool_requests": []})
+        if "evidence_window" in payload:
+            return json.dumps(
+                {
+                    "needs_tools": True,
+                    "reason": "Repeated compose request that must not become final UI text.",
+                    "tool_requests": [
+                        {"tool": "read_file_mirrors", "paths": ["impl/compose.md"], "reason": "Read compose implementation."}
+                    ],
+                }
+            )
+        if '"queries"' in system:
+            return json.dumps({"queries": ["ComposeToolTopic"]})
+        if "coverage_mode" in system:
+            return json.dumps(
+                {
+                    "intent": "qa",
+                    "subject": "ComposeToolTopic",
+                    "unit": "",
+                    "needs_inventory": False,
+                    "coverage_mode": "direct",
+                    "evidence_goal": "Do not expose repeated tool requests as final answers.",
+                    "stop_when": "ComposeNeedle appears in a file mirror.",
+                }
+            )
+        return "{}"
+
+
+class ComposeOwnsCoverageClient:
+    def __init__(self) -> None:
+        self.compose_payloads = []
+
+    def chat(self, messages, *, max_tokens=1024, temperature=0.2):
+        system = messages[0]["content"]
+        user = messages[-1]["content"]
+        payload = {}
+        if isinstance(user, str) and user.strip().startswith("{"):
+            payload = json.loads(user)
+        if "Route the user message" in system:
+            return json.dumps({"action": "answer", "args": {"question": "Explain DirectTopic."}})
+        if "Agent bootstrap planner" in system:
+            return json.dumps(
+                {
+                    "analysis": {
+                        "intent": "qa",
+                        "subject": "DirectTopic",
+                        "unit": "",
+                        "needs_inventory": False,
+                        "coverage_mode": "direct",
+                        "evidence_goal": "Answer DirectTopic from local evidence.",
+                        "stop_when": "ImpossibleNeedle appears.",
+                    },
+                    "queries": ["DirectTopic"],
+                    "needs_tools": False,
+                    "tool_requests": [],
+                }
+            )
+        if "project_map" in payload:
+            return json.dumps({"needs_tools": False, "reason": "default collection is enough", "tool_requests": []})
+        if "evidence_window" in payload:
+            self.compose_payloads.append(payload)
+            assert payload["coverage_state"]["should_continue"] is True
+            evidence_text = json.dumps(payload.get("local_evidence", []), ensure_ascii=False)
+            assert "DirectTopic answer is already explicit" in evidence_text
+            return "DirectTopic answer is already explicit in notes.md."
+        if '"queries"' in system:
+            return json.dumps({"queries": ["DirectTopic"]})
+        if "coverage_mode" in system:
+            return json.dumps(
+                {
+                    "intent": "qa",
+                    "subject": "DirectTopic",
+                    "unit": "",
+                    "needs_inventory": False,
+                    "coverage_mode": "direct",
+                    "evidence_goal": "Answer DirectTopic from local evidence.",
+                    "stop_when": "ImpossibleNeedle appears.",
+                }
+            )
+        return "{}"
+
+
 class StrategicRetrievalClient:
     def __init__(self) -> None:
         self.messages = []
@@ -304,6 +528,25 @@ class StrategicRetrievalClient:
     def chat(self, messages, *, max_tokens=1024, temperature=0.2):
         self.messages.append(messages)
         system = messages[0]["content"]
+        if "Agent bootstrap planner" in system:
+            return json.dumps(
+                {
+                    "analysis": {
+                        "intent": "summary",
+                        "subject": "周报",
+                        "unit": "篇",
+                        "needs_inventory": False,
+                        "coverage_mode": "cross_file",
+                        "evidence_goal": "覆盖每份候选周报后再综合回答。",
+                        "stop_when": "候选周报 source 都至少有一条结构化或正文证据。",
+                    },
+                    "queries": ["总结所有周报", "周报", "weekly report"],
+                    "needs_tools": False,
+                    "reason": "parallel collection can cover weekly reports",
+                    "initial_tools": [],
+                },
+                ensure_ascii=False,
+            )
         if "分析用户问题要怎样检索文件库" in system:
             return json.dumps(
                 {
@@ -1064,6 +1307,29 @@ def test_image_without_llm_is_marked_pending_not_fully_normalized(tmp_path: Path
     assert retrieve(normalized, "visual LLM normalization pending", limit=3)[0].source_path == "panel.png"
 
 
+def test_video_frame_extraction_failure_is_retryable_pending(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    (source / "clip.mp4").write_bytes(b"fake video bytes")
+    monkeypatch.setattr(normalizer, "extract_video_frames", lambda *_args, **_kwargs: [])
+
+    result = sync_tree(
+        source,
+        normalized,
+        options=SyncOptions(llm_normalize=True),
+        vision_client=FakeVisionClient(),
+    )
+
+    assert result.failed_count == 0
+    manifest = json.loads((normalized / "clip.mp4.manifest.json").read_text(encoding="utf-8"))
+    attrs = json.loads((normalized / "attributes" / "clip.mp4.attributes.json").read_text(encoding="utf-8"))
+    assert manifest["status"] == "pending"
+    assert attrs["status"] == "pending"
+    assert "visual_llm_pending" in attrs["tags"]
+    assert "llm_failed" in attrs["tags"]
+
+
 def test_sync_reuses_unchanged_normalized_file_but_rebuilds_index(tmp_path: Path, monkeypatch) -> None:
     source = tmp_path / "source"
     normalized = tmp_path / "normalized"
@@ -1085,6 +1351,33 @@ def test_sync_reuses_unchanged_normalized_file_but_rebuilds_index(tmp_path: Path
     assert second.skipped_count == 1
     assert (normalized / "index.sqlite").exists()
     assert retrieve(normalized, "IncrementalReuseToken", limit=3)[0].source_path == "note.txt"
+
+
+def test_sync_rebuilds_legacy_normalized_version_even_when_source_unchanged(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    (source / "note.txt").write_text("VersionedMirrorToken survives migration", encoding="utf-8")
+
+    first = sync_tree(source, normalized)
+    assert first.skipped_count == 0
+    manifest_path = normalized / "note.txt.manifest.json"
+    attributes_path = normalized / "attributes" / "note.txt.attributes.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    attrs = json.loads(attributes_path.read_text(encoding="utf-8"))
+    assert manifest["normalization_version"] == NORMALIZATION_VERSION
+    assert attrs["normalization_version"] == NORMALIZATION_VERSION
+
+    manifest.pop("normalization_version")
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    (normalized / "note.txt.md").write_text("# stale legacy mirror\n", encoding="utf-8")
+
+    second = sync_tree(source, normalized)
+    rebuilt_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    assert second.skipped_count == 0
+    assert rebuilt_manifest["normalization_version"] == NORMALIZATION_VERSION
+    assert "VersionedMirrorToken" in (normalized / "note.txt.md").read_text(encoding="utf-8")
 
 
 def test_pending_media_reuses_without_llm_but_runs_when_llm_enabled(tmp_path: Path) -> None:
@@ -2179,6 +2472,66 @@ def test_single_configured_model_handles_native_conversation(tmp_path: Path) -> 
     assert "retrieve" not in [item["name"] for item in result.tool_calls]
 
 
+def test_local_evidence_route_probe_overrides_noisy_conversation_route(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    (source / "controller.cpp").write_text(
+        "void apply_action(float target_position) {\n"
+        "  // RouteProbeNeedle writes target joint position commands.\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    sync_tree(source, normalized)
+
+    code_probe = _local_evidence_route_probe(normalized, "apply_action 输出到哪里？")
+    chat_probe = _local_evidence_route_probe(normalized, "你好")
+
+    assert code_probe["should_answer"] is True
+    assert chat_probe["should_answer"] is False
+
+
+def test_chat_overrides_llm_conversation_route_when_local_evidence_is_strong(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    (source / "controller.cpp").write_text(
+        "void apply_action(float target_position) {\n"
+        "  // RouteProbeNeedle writes target joint position commands.\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    sync_tree(source, normalized)
+    client = MisroutingLocalAnswerClient()
+
+    result = chat(normalized, "apply_action 输出到哪里？", source_root=source, router_client=client, limit=5)
+
+    assert result.action == "answer"
+    assert "目标关节位置" in result.message
+    route_probe = next(item for item in result.tool_calls if item["name"] == "entry_route_probe")
+    assert route_probe["result"]["should_answer"] is True
+    assert any(citation["source_path"] == "controller.cpp" for citation in result.result["citations"])
+
+
+def test_chat_progress_callback_exposes_tool_calls_while_running(tmp_path: Path) -> None:
+    normalized = tmp_path / "normalized"
+    normalized.mkdir()
+    events: list[dict] = []
+
+    result = chat(
+        normalized,
+        "你好",
+        limit=5,
+        progress_callback=events.append,
+    )
+
+    names = [event["tool_call"]["name"] for event in events if event.get("type") == "tool_call"]
+    assert result.action == "conversation"
+    assert names[:2] == ["select_entry", "agent_entry_tool_request"]
+    assert "compose_message" in names
+    assert all(len(json.dumps(event, ensure_ascii=False)) < 5000 for event in events)
+
+
 def test_single_model_can_search_then_read_with_tools(tmp_path: Path) -> None:
     source = tmp_path / "source"
     normalized = tmp_path / "normalized"
@@ -2220,6 +2573,77 @@ def test_single_model_can_search_then_read_with_tools(tmp_path: Path) -> None:
     assert any(citation["source_path"] == "hidden/target.md" for citation in result.result["citations"])
 
 
+def test_text_normalized_mirror_keeps_late_content(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    late_marker = "LateMirrorNeedle: standard color is #7BA7FF"
+    large_body = "\n".join(f"filler line {index}" for index in range(18_000))
+    (source / "large.md").write_text(f"# Large\n\n{large_body}\n\n{late_marker}\n", encoding="utf-8")
+
+    sync_tree(source, normalized)
+
+    mirror = (normalized / "large.md.md").read_text(encoding="utf-8")
+    assert late_marker in mirror
+
+
+def test_read_file_mirror_uses_focused_late_segments_not_head_only(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    late_marker = "LateMirrorNeedle: standard color is #7BA7FF"
+    large_body = "\n".join(f"filler line {index}" for index in range(18_000))
+    (source / "large.md").write_text(f"# Large\n\n{large_body}\n\n{late_marker}\n", encoding="utf-8")
+    sync_tree(source, normalized)
+
+    hits, records = _read_file_mirrors(
+        normalized,
+        "LateMirrorNeedle 的 standard color 是什么？",
+        [
+            {
+                "source_path": "large.md",
+                "normalized_path": "large.md.md",
+                "evidence_type": "doc",
+                "summary": "large test file",
+                "confidence": 100,
+            }
+        ],
+        {"intent": "qa", "subject": "LateMirrorNeedle standard color"},
+        limit=1,
+    )
+
+    assert records[0]["status"] == "read"
+    assert records[0]["truncated"] is True
+    assert records[0]["strategy"] == "focused_excerpt"
+    assert late_marker in hits[0].text
+    assert "not a head-only truncation" in hits[0].text
+
+
+def test_read_source_file_uses_focused_late_segments_not_head_only(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    normalized.mkdir()
+    late_marker = "LateSourceNeedle: solver color is #8AA7FF"
+    large_body = "\n".join(f"source filler line {index}" for index in range(18_000))
+    (source / "live.md").write_text(f"# Live\n\n{large_body}\n\n{late_marker}\n", encoding="utf-8")
+
+    hits, records = _read_source_files_tool(
+        normalized,
+        source,
+        "LateSourceNeedle 的 solver color 是什么？",
+        {"intent": "qa", "subject": "LateSourceNeedle solver color"},
+        ["live.md"],
+        reason="need exact live source",
+    )
+
+    assert records[0]["status"] == "read"
+    assert records[0]["truncated"] is True
+    assert records[0]["strategy"] == "focused_excerpt"
+    assert late_marker in hits[0].text
+    assert "not a head-only truncation" in hits[0].text
+
+
 def test_compose_stage_can_request_multiple_tools_before_answering(tmp_path: Path) -> None:
     source = tmp_path / "source"
     normalized = tmp_path / "normalized"
@@ -2254,6 +2678,73 @@ def test_compose_stage_can_request_multiple_tools_before_answering(tmp_path: Pat
     assert set(compose_tools) == {"search_queries", "read_file_mirrors"}
     assert "ComposeNeedle" in result.message
     assert any(citation["source_path"] == "impl/compose.md" for citation in result.result["citations"])
+
+
+def test_repeated_compose_tool_request_is_not_exposed_as_answer(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    (source / "overview.md").write_text(
+        "# ComposeToolTopic\n\nComposeToolTopic has a deferred implementation clue.\n",
+        encoding="utf-8",
+    )
+    impl_dir = source / "impl"
+    impl_dir.mkdir()
+    (impl_dir / "compose.md").write_text(
+        "# Compose implementation\n\nComposeNeedle is the final compose-stage implementation detail.\n",
+        encoding="utf-8",
+    )
+    sync_tree(source, normalized)
+    client = SingleModelRepeatingComposeToolClient()
+
+    result = chat(
+        normalized,
+        "Explain ComposeToolTopic.",
+        source_root=source,
+        router_client=client,
+        limit=4,
+    )
+
+    assert not result.message.lstrip().startswith("{")
+    assert "tool_requests" not in result.message
+    assert "LLM 错误" not in result.message
+    assert "compose answer kept requesting tools" not in result.message
+    assert "ComposeNeedle" in result.message
+    compose_payloads = [
+        json.loads(messages[-1]["content"])
+        for messages in client.messages
+        if isinstance(messages[-1].get("content"), str)
+        and messages[-1]["content"].strip().startswith("{")
+        and "evidence_window" in json.loads(messages[-1]["content"])
+    ]
+    assert compose_payloads[-1]["tools_enabled"] is False
+    assert compose_payloads[-1]["available_tools"] == []
+    assert any(call["name"] == "compose_finalized_after_tool_request" for call in result.tool_calls)
+
+
+def test_compose_llm_owns_coverage_decision_before_supplementing(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    normalized = tmp_path / "normalized"
+    source.mkdir()
+    (source / "notes.md").write_text(
+        "# DirectTopic\n\nDirectTopic answer is already explicit in this file.\n",
+        encoding="utf-8",
+    )
+    sync_tree(source, normalized)
+    client = ComposeOwnsCoverageClient()
+
+    result = chat(normalized, "Explain DirectTopic.", source_root=source, answer_client=client, limit=4)
+
+    assert client.compose_payloads
+    assert len(client.compose_payloads) == 1
+    coverage_checks = [call for call in result.tool_calls if call["name"] == "coverage_check"]
+    assert coverage_checks[-1]["result"]["reason"] == "stop_condition_not_met"
+    assert coverage_checks[-1]["result"]["should_continue"] is True
+    advisories = [call for call in result.tool_calls if call["name"] == "coverage_advisory"]
+    assert advisories[-1]["result"]["policy"].startswith("Coverage is advisory.")
+    assert advisories[-1]["result"]["should_continue"] is True
+    assert not any(call["name"] == "supplement_evidence" for call in result.tool_calls)
+    assert "DirectTopic answer is already explicit" in result.message
 
 
 def test_code_implementation_question_returns_code_block(tmp_path: Path) -> None:

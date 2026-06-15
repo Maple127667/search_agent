@@ -72,6 +72,7 @@ class AgentPlanningResult:
     queries: list[str]
     web_results: list[WebSearchResult]
     initial_tool_decision: dict[str, Any]
+    llm_elapsed_ms: int
 
 
 @dataclass(slots=True)
@@ -86,6 +87,7 @@ class AgentComposeResult:
     state: AgentToolState
     web_results: list[WebSearchResult]
     elapsed_ms: int
+    llm_elapsed_ms: int
 
 
 @dataclass(slots=True)
@@ -94,6 +96,14 @@ class AgentToolExecutionResult:
     files: list[dict[str, Any]]
     web_results: list[WebSearchResult]
     summary: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class AgentToolStateMergeHooks:
+    merge_candidate_files: Callable[[list[dict[str, Any]], list[dict[str, Any]]], list[dict[str, Any]]]
+    candidate_source_paths: Callable[[list[dict[str, Any]]], list[str]]
+    high_value_candidate_sources: Callable[[list[dict[str, Any]]], list[str]]
+    dedupe_sources: Callable[[list[str]], list[str]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,6 +230,76 @@ def append_agent_tool_stop(
 
 def stopped_tool_round(state: AgentToolState, *, executed: bool = False) -> AgentToolRoundResult:
     return AgentToolRoundResult(state=state, executed=executed, added_evidence=False, stop=True, web_results=[])
+
+
+def tool_execution_has_new_evidence(execution: AgentToolExecutionResult) -> bool:
+    return bool(execution.hits or execution.web_results)
+
+
+def collector_batches_from_execution_summary(summary: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        batch
+        for collection in summary.get("collections", [])
+        if isinstance(collection, dict)
+        for batch in collection.get("collectors", [])
+        if isinstance(batch, dict)
+    ]
+
+
+def evidence_collection_from_tool_execution(
+    *,
+    context_hits: list[SearchHit],
+    execution: AgentToolExecutionResult,
+    collection_elapsed_ms: int,
+    merge_candidate_files: Callable[[list[dict[str, Any]], list[dict[str, Any]]], list[dict[str, Any]]],
+) -> EvidenceCollectionResult:
+    merged = {hit.chunk_id: hit for hit in context_hits}
+    merge_hits_by_chunk(merged, execution.hits)
+    collector_batches = collector_batches_from_execution_summary(execution.summary)
+    return EvidenceCollectionResult(
+        merged=merged,
+        candidate_files=merge_candidate_files([], execution.files),
+        file_mirror_evidence=execution.files,
+        collector_batches=collector_batches,
+        tool_calls=[],
+        collection_elapsed_ms=collection_elapsed_ms,
+        collector_sum_ms=sum(int(batch.get("elapsed_ms") or 0) for batch in collector_batches),
+    )
+
+
+def merge_hits_by_chunk(target: dict[str, SearchHit], hits: list[SearchHit], *, replace_on_equal: bool = False) -> None:
+    for hit in hits:
+        current = target.get(hit.chunk_id)
+        if current is None or hit.score > current.score or (replace_on_equal and hit.score == current.score):
+            target[hit.chunk_id] = hit
+
+
+def apply_tool_execution_to_state(
+    state: AgentToolState,
+    execution: AgentToolExecutionResult,
+    merged: dict[str, SearchHit],
+    *,
+    hooks: AgentToolStateMergeHooks,
+) -> AgentToolState:
+    merge_hits_by_chunk(merged, execution.hits)
+    candidate_files = state.candidate_files
+    candidate_source_paths = state.candidate_source_paths
+    high_value_candidate_sources = state.high_value_candidate_sources
+    file_mirror_evidence = state.file_mirror_evidence
+    hit_sources = [hit.source_path for hit in execution.hits if hit.source_path]
+    if hit_sources:
+        candidate_source_paths = hooks.dedupe_sources([*candidate_source_paths, *hit_sources])
+    if execution.files:
+        candidate_files = hooks.merge_candidate_files(candidate_files, execution.files)
+        candidate_source_paths = hooks.dedupe_sources([*hooks.candidate_source_paths(candidate_files), *hit_sources])
+        high_value_candidate_sources = hooks.high_value_candidate_sources(candidate_files)
+        file_mirror_evidence = merge_file_evidence_records(file_mirror_evidence, execution.files)
+    return state.replace(
+        candidate_files=candidate_files,
+        candidate_source_paths=candidate_source_paths,
+        high_value_candidate_sources=high_value_candidate_sources,
+        file_mirror_evidence=file_mirror_evidence,
+    )
 
 
 def run_agent_tool_loop(

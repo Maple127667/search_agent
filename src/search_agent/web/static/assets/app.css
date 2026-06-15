@@ -395,6 +395,34 @@ textarea { width: 100%; min-height: 180px; resize: vertical; line-height: 1.55; 
 .tool-call-card code {
   white-space: pre-wrap; word-break: break-word; color: var(--code); font-size: 12px;
 }
+.tool-progress-list { display: grid; gap: 9px; }
+.tool-progress-card {
+  display: grid; gap: 7px; border: 1px solid rgba(104, 151, 241, .22);
+  border-radius: 8px; padding: 10px 11px; background: rgba(255,255,255,.78);
+}
+.tool-progress-card header {
+  display: grid; grid-template-columns: 10px minmax(0, 1fr) auto; align-items: center; gap: 8px;
+}
+.tool-progress-dot {
+  width: 8px; height: 8px; border-radius: 999px; background: #5b8def;
+  box-shadow: 0 0 0 5px rgba(91, 141, 239, .12);
+}
+.tool-progress-card.completed .tool-progress-dot { background: #2fb875; box-shadow: 0 0 0 5px rgba(47,184,117,.11); }
+.tool-progress-card.failed .tool-progress-dot { background: var(--red); box-shadow: 0 0 0 5px rgba(239,68,68,.12); }
+.tool-progress-card strong { font-size: 13px; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tool-progress-card small { color: var(--muted); font-size: 11px; white-space: nowrap; }
+.tool-progress-card p { margin: 0; color: var(--ink); line-height: 1.5; font-size: 12px; }
+.tool-progress-meta { display: flex; flex-wrap: wrap; gap: 6px; }
+.tool-progress-meta span {
+  display: inline-flex; align-items: center; min-height: 22px; border-radius: 999px; padding: 0 8px;
+  background: #eef6ff; color: #4f86dd; font-size: 11px; font-weight: 750;
+}
+.tool-progress-card details { border-top: 1px solid var(--line-soft); padding-top: 7px; }
+.tool-progress-card summary { cursor: pointer; color: var(--muted); font-size: 12px; font-weight: 750; }
+.tool-progress-card code {
+  display: block; margin-top: 6px; white-space: pre-wrap; word-break: break-word;
+  color: var(--code); font-size: 11px; max-height: 240px; overflow: auto;
+}
 
 .process-center {
   position: fixed; right: 24px; bottom: 18px; z-index: 18;
@@ -462,6 +490,11 @@ textarea { width: 100%; min-height: 180px; resize: vertical; line-height: 1.55; 
 .process-card.failed .process-status { color: var(--red); }
 .process-card p { margin: 0; color: var(--ink); font-size: 12px; line-height: 1.5; word-break: break-word; }
 .process-card small { color: var(--muted); font-size: 11px; }
+.process-events { display: flex; flex-wrap: wrap; gap: 5px; }
+.process-events span {
+  display: inline-flex; align-items: center; min-height: 20px; border-radius: 999px; padding: 0 7px;
+  background: #eef6ff; color: #4f86dd; font-size: 10px; font-weight: 850;
+}
 
 @keyframes process-pulse {
   0%, 100% { transform: scale(1); opacity: 1; }

@@ -75,6 +75,13 @@ def mask_secret(value: str) -> str:
     return f"{text[:4]}{'*' * max(4, len(text) - 8)}{text[-4:]}"
 
 
+def redact_secret_text(text: str) -> str:
+    redacted = str(text)
+    for pattern in SECRET_PATTERNS:
+        redacted = pattern.sub(lambda match: mask_secret(match.group(0)), redacted)
+    return redacted
+
+
 def _read_store(root: Path) -> dict[str, Any]:
     path = root / SECRETS_FILE
     if not path.exists():
