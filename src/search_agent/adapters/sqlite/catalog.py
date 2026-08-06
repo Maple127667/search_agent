@@ -93,6 +93,23 @@ class SqliteCatalog:
             ).fetchall()
         return tuple(node_from_row(row) for row in rows)
 
+    async def latest_revisions(self) -> tuple[SourceRevision, ...]:
+        with self._database.read() as connection:
+            rows = connection.execute(
+                """SELECT current.* FROM revisions AS current
+                   WHERE NOT EXISTS (
+                     SELECT 1 FROM revisions AS newer
+                     WHERE newer.source_id = current.source_id AND (
+                       newer.observed_at > current.observed_at OR (
+                         newer.observed_at = current.observed_at
+                         AND newer.revision_id > current.revision_id
+                       )
+                     )
+                   )
+                   ORDER BY current.source_id"""
+            ).fetchall()
+        return tuple(revision_from_row(row) for row in rows)
+
     async def nodes_by_ids(self, node_ids: Sequence[str]) -> tuple[KnowledgeNode, ...]:
         if not node_ids:
             return ()

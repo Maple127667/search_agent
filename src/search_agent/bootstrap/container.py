@@ -35,6 +35,7 @@ from search_agent.application.answering import (
     AnswerPromptBuilder,
     ClaimGate,
 )
+from search_agent.application.corpus import CorpusService
 from search_agent.application.evidence import EvidenceReranker, EvidenceSelector, EvidenceService
 from search_agent.application.graph import EntityGraphBuilder, GraphService
 from search_agent.application.indexing import IndexingService, NodeVectorizer
@@ -66,6 +67,7 @@ from .settings import AppSettings
 class ApplicationContainer:
     database: SqliteDatabase
     ingestion: IngestionService
+    corpus: CorpusService
     indexing: IndexingService
     querying: QueryWorkflow
     memory: MemoryService
@@ -200,7 +202,22 @@ def build_container(settings: AppSettings) -> ApplicationContainer:
             graph_store,
             EntityGraphBuilder(),
         )
+    corpus = CorpusService(
+        ingestion,
+        catalog,
+        indexing,
+        jobs,
+        graph_enabled=settings.features.graph,
+    )
     maintenance = MaintenanceService(catalog, catalog, memory, graph)
     return ApplicationContainer(
-        database, ingestion, indexing, querying, memory, graph, maintenance, jobs
+        database,
+        ingestion,
+        corpus,
+        indexing,
+        querying,
+        memory,
+        graph,
+        maintenance,
+        jobs,
     )

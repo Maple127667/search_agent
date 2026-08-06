@@ -32,6 +32,8 @@ class SourceCatalogPort(Protocol):
 
     async def nodes_by_revision(self, revision_id: str) -> tuple[KnowledgeNode, ...]: ...
 
+    async def latest_revisions(self) -> tuple[SourceRevision, ...]: ...
+
 
 @runtime_checkable
 class SnapshotCatalogPort(Protocol):

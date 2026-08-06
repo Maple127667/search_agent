@@ -1,10 +1,11 @@
 import asyncio
+from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
 
 from search_agent.adapters.sqlite import SqliteCatalog, SqliteDatabase
-from search_agent.domain import Snapshot, SnapshotState
+from search_agent.domain import ContentFingerprint, Snapshot, SnapshotState, SourceRevision
 from search_agent.ports import CatalogPort
 
 from .conftest import nodes, revision, source
@@ -71,3 +72,30 @@ def test_round_trips_snapshot_revisions() -> None:
         assert asyncio.run(catalog.snapshot_by_id("snapshot-1")) == snapshot
         assert asyncio.run(catalog.snapshot_by_id("missing")) is None
         assert asyncio.run(catalog.active_snapshot()) is None
+
+
+def test_returns_only_latest_revision_for_each_source() -> None:
+    with SqliteDatabase() as database:
+        catalog = SqliteCatalog(database)
+        item_source = source()
+        first = revision(item_source)
+        second = SourceRevision(
+            "revision-2",
+            item_source.source_id,
+            ContentFingerprint("sha256", "cd" * 32),
+            datetime(2026, 1, 3, tzinfo=UTC),
+            43,
+            "test-extractor-v1",
+        )
+        asyncio.run(catalog.commit_ingestion(item_source, first, nodes(item_source, first)))
+        second_nodes = tuple(
+            replace(
+                node,
+                node_id=f"{node.node_id}-v2",
+                locator=replace(node.locator, revision_id=second.revision_id),
+            )
+            for node in nodes(item_source, first)
+        )
+        asyncio.run(catalog.commit_ingestion(item_source, second, second_nodes))
+
+        assert asyncio.run(catalog.latest_revisions()) == (second,)
