@@ -7,7 +7,7 @@ from datetime import datetime
 from enum import StrEnum
 from math import isfinite
 
-from search_agent.domain import Metadata, NodeKind, freeze_metadata
+from search_agent.domain import MemoryItem, Metadata, NodeKind, freeze_metadata
 
 
 def _non_blank(value: str, field_name: str) -> str:
@@ -229,3 +229,18 @@ class Job:
         object.__setattr__(self, "payload", freeze_metadata(self.payload))
         if self.attempts < 0:
             raise ValueError("attempts must be non-negative")
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryPage:
+    items: tuple[MemoryItem, ...]
+    next_cursor: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "items", tuple(self.items))
+        if self.next_cursor is not None:
+            object.__setattr__(
+                self,
+                "next_cursor",
+                _non_blank(self.next_cursor, "next_cursor"),
+            )

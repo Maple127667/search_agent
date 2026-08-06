@@ -15,7 +15,7 @@ from search_agent.domain import (
     SourceRevision,
 )
 
-from .dtos import EmbeddedNode, Embedding, GraphEdge
+from .dtos import EmbeddedNode, Embedding, GraphEdge, MemoryPage
 
 
 @runtime_checkable
@@ -101,6 +101,8 @@ class MemoryStorePort(Protocol):
     async def search(self, query: Query, limit: int) -> tuple[MemoryItem, ...]: ...
 
     async def delete(self, memory_id: str) -> bool: ...
+
+    async def scan(self, cursor: str | None, limit: int) -> MemoryPage: ...
 
 
 @runtime_checkable
