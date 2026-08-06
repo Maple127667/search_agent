@@ -39,6 +39,8 @@ class SnapshotCatalogPort(Protocol):
 
     async def active_snapshot(self) -> Snapshot | None: ...
 
+    async def snapshot_by_id(self, snapshot_id: str) -> Snapshot | None: ...
+
 
 @runtime_checkable
 class KnowledgeCatalogPort(Protocol):
