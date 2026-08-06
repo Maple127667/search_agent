@@ -12,6 +12,9 @@ license = { text = "Proprietary" }
 authors = [{ name = "Search Agent contributors" }]
 dependencies = []
 
+[project.scripts]
+search-agent = "search_agent.interfaces.cli:main"
+
 [project.optional-dependencies]
 dev = [
   "mypy>=1.15,<2",
@@ -55,4 +58,3 @@ python_version = "3.11"
 strict = true
 packages = ["search_agent"]
 mypy_path = "src"
-
