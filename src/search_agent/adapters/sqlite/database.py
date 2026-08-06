@@ -80,6 +80,17 @@ CREATE TABLE IF NOT EXISTS structural_documents (
     PRIMARY KEY(snapshot_id, node_id)
 );
 CREATE INDEX IF NOT EXISTS ix_structural_snapshot ON structural_documents(snapshot_id);
+CREATE TABLE IF NOT EXISTS vector_snapshots (
+    snapshot_id TEXT PRIMARY KEY,
+    model_id TEXT NOT NULL,
+    dimensions INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS vector_embeddings (
+    snapshot_id TEXT NOT NULL REFERENCES vector_snapshots(snapshot_id) ON DELETE CASCADE,
+    node_id TEXT NOT NULL,
+    values_blob BLOB NOT NULL,
+    PRIMARY KEY(snapshot_id, node_id)
+);
 """
 
 
@@ -128,4 +139,3 @@ class SqliteDatabase:
 
     def __exit__(self, *_: object) -> None:
         self.close()
-

@@ -5,6 +5,7 @@ from .database import SqliteDatabase
 from .lexical import SqliteLexicalIndex
 from .publication import SqliteSnapshotPublication
 from .structural import SqliteStructuralIndex
+from .vector import SqliteVectorIndex
 
 __all__ = [
     "SqliteCatalog",
@@ -12,5 +13,5 @@ __all__ = [
     "SqliteLexicalIndex",
     "SqliteSnapshotPublication",
     "SqliteStructuralIndex",
+    "SqliteVectorIndex",
 ]
-
