@@ -8,3 +8,11 @@ __pycache__/
 *.db
 *.log
 .pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+.venv/
+dist/
+build/
+*.egg-info/
