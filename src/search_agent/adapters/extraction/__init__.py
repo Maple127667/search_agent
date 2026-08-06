@@ -1,8 +1,14 @@
-"""Built-in extractors for dependency-free source formats."""
+"""Built-in extractors for supported knowledge source formats."""
 
+from .docx_document import DocxExtractionPolicy, DocxExtractor
 from .json_document import JsonExtractor
 from .markdown import MarkdownExtractor
 from .plain_text import PlainTextExtractor
 
-__all__ = ["JsonExtractor", "MarkdownExtractor", "PlainTextExtractor"]
-
+__all__ = [
+    "DocxExtractionPolicy",
+    "DocxExtractor",
+    "JsonExtractor",
+    "MarkdownExtractor",
+    "PlainTextExtractor",
+]
