@@ -27,7 +27,12 @@ dev = [
 where = ["src"]
 
 [tool.setuptools.package-data]
-search_agent = ["py.typed"]
+search_agent = [
+  "py.typed",
+  "interfaces/http/static/*.css",
+  "interfaces/http/static/*.html",
+  "interfaces/http/static/*.js",
+]
 
 [tool.pytest.ini_options]
 addopts = "-ra --strict-config --strict-markers"

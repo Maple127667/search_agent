@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <meta name="description" content="Search Agent V4 本地证据检索控制台">
+    <title>Search Agent V4</title>
+    <link rel="stylesheet" href="/assets/app.css">
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">S4</span>
+          <span>
+            <strong>Search Agent</strong>
+            <small>Evidence console</small>
+          </span>
+        </div>
+
+        <nav class="nav" aria-label="主导航">
+          <button class="nav-item is-active" type="button" data-view="query">
+            <span aria-hidden="true">⌕</span> 检索问答
+          </button>
+          <button class="nav-item" type="button" data-view="corpus">
+            <span aria-hidden="true">◇</span> 知识数据
+          </button>
+          <button class="nav-item" type="button" data-view="memory">
+            <span aria-hidden="true">◌</span> 助手记忆
+          </button>
+          <button class="nav-item" type="button" data-view="system">
+            <span aria-hidden="true">⚙</span> 系统状态
+          </button>
+        </nav>
+
+        <div class="connection-card">
+          <div class="connection-heading">
+            <span id="connection-dot" class="status-dot is-pending"></span>
+            <span id="connection-label">正在连接</span>
+          </div>
+          <label for="api-token">HTTP Token</label>
+          <div class="token-row">
+            <input id="api-token" type="password" autocomplete="off" placeholder="本机无鉴权可留空">
+            <button id="save-token" class="icon-button" type="button" aria-label="保存并重连">↻</button>
+          </div>
+          <small>仅保存在当前浏览器会话中</small>
+        </div>
+      </aside>
+
+      <main class="workspace">
+        <header class="topbar">
+          <div>
+            <p class="eyebrow" id="view-eyebrow">EVIDENCE-FIRST QUERY</p>
+            <h1 id="view-title">检索问答</h1>
+          </div>
+          <div class="topbar-actions">
+            <span class="snapshot-chip">LOCAL V4</span>
+            <button id="check-health" class="secondary-button" type="button">检查连接</button>
+          </div>
+        </header>
+
+        <section id="view-query" class="view is-visible" aria-labelledby="view-title">
+          <div class="query-layout">
+            <div class="query-column">
+              <form id="query-form" class="panel query-panel">
+                <label class="field-label" for="question">你想从知识库中确认什么？</label>
+                <textarea id="question" rows="5" required placeholder="例如：设备进入过热保护后，第一步应该检查什么？"></textarea>
+
+                <div class="form-grid three-columns">
+                  <label>
+                    <span>查询意图</span>
+                    <select id="query-intent">
+                      <option value="lookup">精确查找</option>
+                      <option value="explain">解释说明</option>
+                      <option value="compare">多来源比较</option>
+                      <option value="summarize">归纳总结</option>
+                      <option value="enumerate">列举信息</option>
+                    </select>
+                  </label>
+                  <label>
+                    <span>证据上限</span>
+                    <input id="evidence-limit" type="number" min="1" max="20" value="8">
+                  </label>
+                  <label>
+                    <span>会话历史</span>
+                    <button id="toggle-history" class="field-button" type="button">添加上下文</button>
+                  </label>
+                </div>
+
+                <label id="history-field" class="history-field" for="query-history" hidden>
+                  <span>每行作为一条历史消息</span>
+                  <textarea id="query-history" rows="3" placeholder="用户正在比较基础版和专业版"></textarea>
+                </label>
+
+                <div class="form-actions">
+                  <p class="keyboard-hint"><kbd>Ctrl</kbd> + <kbd>Enter</kbd> 提交</p>
+                  <button id="ask-button" class="primary-button" type="submit">
+                    <span class="button-label">检索并回答</span>
+                    <span class="button-spinner" aria-hidden="true"></span>
+                  </button>
+                </div>
+              </form>
+
+              <article id="answer-card" class="panel answer-card" hidden>
+                <div class="panel-heading">
+                  <div>
+                    <p class="eyebrow">VERIFIED ANSWER</p>
+                    <h2>回答</h2>
+                  </div>
+                  <span id="answer-status" class="status-badge"></span>
+                </div>
+                <p id="answer-text" class="answer-text"></p>
+                <div id="answer-claims" class="claims"></div>
+                <div id="timing-strip" class="timing-strip"></div>
+              </article>
+            </div>
+
+            <aside class="evidence-column">
+              <div class="evidence-header">
+                <div>
+                  <p class="eyebrow">SOURCE TRACE</p>
+                  <h2>证据</h2>
+                </div>
+                <span id="evidence-count" class="count-badge">0</span>
+              </div>
+              <div id="evidence-empty" class="empty-state">
+                <span class="empty-symbol" aria-hidden="true">⌁</span>
+                <strong>等待一次查询</strong>
+                <p>命中的原文、来源路径和精确位置会显示在这里。</p>
+              </div>
+              <div id="evidence-list" class="evidence-list"></div>
+            </aside>
+          </div>
+        </section>
+
+        <section id="view-corpus" class="view" aria-labelledby="view-title" hidden>
+          <div class="two-column-layout">
+            <form id="corpus-form" class="panel">
+              <div class="panel-heading">
+                <div>
+                  <p class="eyebrow">INGEST &amp; PUBLISH</p>
+                  <h2>添加知识文件</h2>
+                </div>
+              </div>
+              <label id="drop-zone" class="drop-zone" for="source-files">
+                <span class="drop-icon" aria-hidden="true">＋</span>
+                <strong>选择或拖入文件</strong>
+                <span>当前支持 Markdown、纯文本和 JSON</span>
+                <input id="source-files" type="file" multiple accept=".md,.markdown,.txt,.json,text/plain,text/markdown,application/json">
+              </label>
+              <div id="selected-files" class="selected-files"></div>
+              <div class="form-actions">
+                <label class="check-row">
+                  <input id="enqueue-graph" type="checkbox" checked>
+                  <span>发布后刷新冷层图谱</span>
+                </label>
+                <button id="ingest-button" class="primary-button" type="submit" disabled>
+                  <span class="button-label">导入并发布快照</span>
+                  <span class="button-spinner" aria-hidden="true"></span>
+                </button>
+              </div>
+            </form>
+
+            <div class="panel info-panel">
+              <p class="eyebrow">HOW IT WORKS</p>
+              <h2>文件不会被镜像复制</h2>
+              <ol class="process-list">
+                <li><span>01</span><div><strong>计算指纹</strong><p>相同内容保持幂等，新内容形成新版本。</p></div></li>
+                <li><span>02</span><div><strong>保留结构</strong><p>提取标题、段落、行号和 JSON 路径。</p></div></li>
+                <li><span>03</span><div><strong>发布快照</strong><p>全部索引成功后才原子切换查询版本。</p></div></li>
+                <li><span>04</span><div><strong>回到原文</strong><p>每条证据保留来源 URI 和精确定位。</p></div></li>
+              </ol>
+              <div id="ingest-result" class="operation-result" aria-live="polite"></div>
+            </div>
+          </div>
+        </section>
+
+        <section id="view-memory" class="view" aria-labelledby="view-title" hidden>
+          <div class="two-column-layout">
+            <form id="memory-form" class="panel">
+              <div class="panel-heading">
+                <div>
+                  <p class="eyebrow">EXPLICIT MEMORY</p>
+                  <h2>写入助手记忆</h2>
+                </div>
+              </div>
+              <label>
+                <span>记忆内容</span>
+                <textarea id="memory-content" rows="5" required placeholder="例如：用户偏好使用摄氏度，并希望回答保持简洁。"></textarea>
+              </label>
+              <div class="form-grid two-columns">
+                <label>
+                  <span>记忆层</span>
+                  <select id="memory-kind">
+                    <option value="working">Working · 当前任务</option>
+                    <option value="episodic" selected>Episodic · 近期交互</option>
+                    <option value="semantic">Semantic · 长期事实</option>
+                  </select>
+                </label>
+                <label>
+                  <span>置信度 <output id="confidence-output">0.80</output></span>
+                  <input id="memory-confidence" type="range" min="0" max="1" step="0.05" value="0.8">
+                </label>
+                <label>
+                  <span>显著性 <output id="salience-output">0.70</output></span>
+                  <input id="memory-salience" type="range" min="0" max="1" step="0.05" value="0.7">
+                </label>
+                <label class="check-row align-end">
+                  <input id="memory-pinned" type="checkbox">
+                  <span>固定，不参与自动遗忘</span>
+                </label>
+              </div>
+              <div class="form-actions">
+                <span class="muted">来源将记录为 user_asserted</span>
+                <button id="remember-button" class="primary-button" type="submit">
+                  <span class="button-label">保存记忆</span>
+                  <span class="button-spinner" aria-hidden="true"></span>
+                </button>
+              </div>
+              <div id="memory-result" class="operation-result" aria-live="polite"></div>
+            </form>
+
+            <div class="panel info-panel">
+              <p class="eyebrow">RETENTION POLICY</p>
+              <h2>记忆温度</h2>
+              <div class="memory-tiers">
+                <article><span class="tier-dot hot"></span><div><strong>Working</strong><p>4 小时 TTL，适合当前任务的短期上下文。</p></div></article>
+                <article><span class="tier-dot warm"></span><div><strong>Episodic</strong><p>30 天半衰期，适合近期交互与偏好。</p></div></article>
+                <article><span class="tier-dot cold"></span><div><strong>Semantic</strong><p>180 天半衰期，适合经过确认的长期信息。</p></div></article>
+              </div>
+              <button id="sweep-memory" class="secondary-button full-width" type="button">立即执行记忆清扫</button>
+            </div>
+          </div>
+        </section>
+
+        <section id="view-system" class="view" aria-labelledby="view-title" hidden>
+          <div class="system-grid">
+            <article class="panel metric-card">
+              <p class="eyebrow">API</p>
+              <strong id="system-api-status">检测中</strong>
+              <span>同源 JSON API</span>
+            </article>
+            <article class="panel metric-card">
+              <p class="eyebrow">RETRIEVAL</p>
+              <strong>Hybrid</strong>
+              <span>词法 · 语义 · 结构 · 记忆</span>
+            </article>
+            <article class="panel metric-card">
+              <p class="eyebrow">GRAPH</p>
+              <strong>Cold layer</strong>
+              <span>通过后台任务增量刷新</span>
+            </article>
+          </div>
+          <div class="two-column-layout system-actions">
+            <div class="panel">
+              <p class="eyebrow">MAINTENANCE</p>
+              <h2>后台任务</h2>
+              <p class="muted paragraph">领取并执行一个已排队的图谱刷新或记忆维护任务。</p>
+              <button id="run-worker" class="primary-button" type="button">运行一次 Worker</button>
+              <div id="worker-result" class="operation-result" aria-live="polite"></div>
+            </div>
+            <div class="panel">
+              <p class="eyebrow">RUNTIME NOTE</p>
+              <h2>模型由服务端配置</h2>
+              <p class="muted paragraph">回答、重排、Embedding 和图谱抽取模型均从 <code>search-agent.toml</code> 与环境变量读取。浏览器不会接触模型 API Key。</p>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
+    <script type="module" src="/assets/app.js"></script>
+  </body>
+</html>
