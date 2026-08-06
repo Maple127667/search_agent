@@ -74,6 +74,7 @@ def test_non_local_server_requires_token() -> None:
     with pytest.raises(ConfigurationError, match="requires"):
         ServerSettings(host="0.0.0.0")
     assert ServerSettings(host="0.0.0.0", api_token="secret").port == 8787
+    assert ServerSettings().max_body_bytes == 32_000_000
 
 
 def test_secrets_are_not_exposed_by_configuration_repr(tmp_path: Path) -> None:

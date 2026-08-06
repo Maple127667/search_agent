@@ -11,6 +11,7 @@ def test_loads_packaged_console_assets_with_exact_routes() -> None:
     styles = assets.get("/assets/app.css")
 
     assert index is not None and b"Search Agent V4" in index.content
+    assert b".docx" in index.content and b".xlsx" in index.content and b".pdf" in index.content
     assert index.content_type == "text/html; charset=utf-8"
     assert script is not None and b"SearchAgentApi" in script.content
     assert script.content_type == "text/javascript; charset=utf-8"

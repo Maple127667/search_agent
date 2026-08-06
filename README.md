@@ -57,8 +57,9 @@ search-agent serve
 ```
 
 然后打开 [http://127.0.0.1:8787/](http://127.0.0.1:8787/)。内置 Web 控制台可直接导入
-Markdown/纯文本/JSON 文件、执行带引用问答、写入分层记忆并触发一个后台维护任务，不需要
-Node.js 或单独的前端构建步骤。
+DOCX、文本型 PDF、XLSX/XLSM、Markdown、纯文本和 JSON 文件，执行带引用问答、写入分层
+记忆并触发一个后台维护任务，不需要 Node.js 或单独的前端构建步骤。扫描型 PDF 需要先 OCR；
+旧二进制 `.xls` 当前不在支持范围内。
 
 默认监听 `127.0.0.1:8787`。非本机绑定必须设置 `SEARCH_AGENT_HTTP_TOKEN`；此时可在
 页面左下角填写 token，它只保存在当前浏览器的 `sessionStorage` 中。模型 API Key 始终只

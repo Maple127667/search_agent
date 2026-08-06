@@ -138,6 +138,13 @@ function mediaType(file) {
   }
   const extension = file.name.toLowerCase().split(".").pop();
   return {
+    docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    docm: "application/vnd.ms-word.document.macroEnabled.12",
+    pdf: "application/pdf",
+    xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    xlsm: "application/vnd.ms-excel.sheet.macroEnabled.12",
+    xltx: "application/vnd.openxmlformats-officedocument.spreadsheetml.template",
+    xltm: "application/vnd.ms-excel.template.macroEnabled.12",
     md: "text/markdown",
     markdown: "text/markdown",
     json: "application/json",

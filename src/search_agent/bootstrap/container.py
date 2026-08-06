@@ -4,7 +4,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from search_agent.adapters.extraction import JsonExtractor, MarkdownExtractor, PlainTextExtractor
+from search_agent.adapters.extraction import (
+    DocxExtractor,
+    ExcelExtractor,
+    JsonExtractor,
+    MarkdownExtractor,
+    PdfExtractor,
+    PlainTextExtractor,
+)
 from search_agent.adapters.models import (
     ChatModelConfig,
     EmbeddingModelConfig,
@@ -133,7 +140,16 @@ def build_container(settings: AppSettings) -> ApplicationContainer:
     ingestion = IngestionService(
         catalog,
         clock,
-        ExtractorRegistry((MarkdownExtractor(), JsonExtractor(), PlainTextExtractor())),
+        ExtractorRegistry(
+            (
+                MarkdownExtractor(),
+                JsonExtractor(),
+                DocxExtractor(),
+                PdfExtractor(),
+                ExcelExtractor(),
+                PlainTextExtractor(),
+            )
+        ),
         KnowledgeNormalizer(),
     )
     vectorizer = NodeVectorizer(embedder) if settings.features.semantic else None

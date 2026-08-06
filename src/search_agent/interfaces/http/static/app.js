@@ -11,6 +11,7 @@ import {
 
 const api = new SearchAgentApi(storedToken());
 const tokenInput = document.querySelector("#api-token");
+const MAX_BROWSER_UPLOAD_BYTES = 20_000_000;
 let selectedFiles = [];
 
 tokenInput.value = storedToken();
@@ -93,15 +94,20 @@ function bindCorpus() {
     setLoading(button, true);
     const target = document.querySelector("#ingest-result");
     try {
+      const totalBytes = selectedFiles.reduce((total, file) => total + file.size, 0);
+      if (totalBytes > MAX_BROWSER_UPLOAD_BYTES) {
+        throw new Error("单次浏览器导入总大小不能超过 20 MB；更大的文件请使用 CLI 导入");
+      }
       const result = await api.ingest(
         selectedFiles,
         document.querySelector("#enqueue-graph").checked,
       );
       const created = (result.ingestions || []).filter((item) => item.status === "created").length;
       const unchanged = (result.ingestions || []).length - created;
+      const warnings = (result.ingestions || []).flatMap((item) => item.warnings || []);
       operationResult(
         target,
-        `快照已发布：${result.index?.snapshot?.snapshot_id || "unknown"}\n节点 ${result.index?.node_count ?? 0} · 新版本 ${created} · 未变化 ${unchanged}`,
+        `快照已发布：${result.index?.snapshot?.snapshot_id || "unknown"}\n节点 ${result.index?.node_count ?? 0} · 新版本 ${created} · 未变化 ${unchanged}${warnings.length ? `\n提示：${warnings.join("；")}` : ""}`,
       );
       notify("知识文件已导入并发布");
       setFiles([]);

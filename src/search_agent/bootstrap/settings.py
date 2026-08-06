@@ -78,7 +78,7 @@ class ServerSettings:
     host: str = "127.0.0.1"
     port: int = 8787
     api_token: str = field(default="", repr=False)
-    max_body_bytes: int = 2_000_000
+    max_body_bytes: int = 32_000_000
 
     def __post_init__(self) -> None:
         if not self.host.strip():
@@ -177,7 +177,7 @@ def load_settings(
                 environment, "SEARCH_AGENT_HTTP_PORT", _integer(server, "port", 8_787)
             ),
             api_token=environment.get("SEARCH_AGENT_HTTP_TOKEN", ""),
-            max_body_bytes=_integer(server, "max_body_bytes", 2_000_000),
+            max_body_bytes=_integer(server, "max_body_bytes", 32_000_000),
         ),
     )
 

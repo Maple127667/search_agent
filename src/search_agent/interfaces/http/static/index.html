@@ -146,8 +146,8 @@
               <label id="drop-zone" class="drop-zone" for="source-files">
                 <span class="drop-icon" aria-hidden="true">＋</span>
                 <strong>选择或拖入文件</strong>
-                <span>当前支持 Markdown、纯文本和 JSON</span>
-                <input id="source-files" type="file" multiple accept=".md,.markdown,.txt,.json,text/plain,text/markdown,application/json">
+                <span>支持 DOCX、PDF、XLSX/XLSM、Markdown、纯文本和 JSON</span>
+                <input id="source-files" type="file" multiple accept=".docx,.docm,.pdf,.xlsx,.xlsm,.xltx,.xltm,.md,.markdown,.txt,.json,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/pdf,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/plain,text/markdown,application/json">
               </label>
               <div id="selected-files" class="selected-files"></div>
               <div class="form-actions">
@@ -167,7 +167,7 @@
               <h2>文件不会被镜像复制</h2>
               <ol class="process-list">
                 <li><span>01</span><div><strong>计算指纹</strong><p>相同内容保持幂等，新内容形成新版本。</p></div></li>
-                <li><span>02</span><div><strong>保留结构</strong><p>提取标题、段落、行号和 JSON 路径。</p></div></li>
+                <li><span>02</span><div><strong>保留结构</strong><p>提取标题、PDF 页码、Excel 单元格范围、行号和 JSON 路径。</p></div></li>
                 <li><span>03</span><div><strong>发布快照</strong><p>全部索引成功后才原子切换查询版本。</p></div></li>
                 <li><span>04</span><div><strong>回到原文</strong><p>每条证据保留来源 URI 和精确定位。</p></div></li>
               </ol>

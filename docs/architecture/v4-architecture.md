@@ -85,8 +85,9 @@ flowchart TB
 
 ### 3.4 `adapters`
 
-当前提供文本、Markdown、JSON 提取器；SQLite 目录与 FTS5/结构/精确余弦向量索引；兼容
-OpenAI 协议的 Chat/Embedding 客户端；结构化重排与实体抽取；UTC 时钟、事件和租约队列。
+当前提供文本、Markdown、JSON、DOCX、PDF 与现代 Excel 提取器；SQLite 目录与 FTS5/结构/
+精确余弦向量索引；兼容 OpenAI 协议的 Chat/Embedding 客户端；结构化重排与实体抽取；UTC
+时钟、事件和租约队列。
 
 ### 3.5 `interfaces` 与 `bootstrap`
 
@@ -105,7 +106,12 @@ CLI、版本化 JSON HTTP API、后台 Worker 只负责输入输出和生命周�
 - 文本：保留行号和字符区间；
 - Markdown：识别标题层级，内容块继承 section path；
 - JSON：以 JSON path 作为结构定位；
-- 二进制办公文档：当前未内置，后续以新适配器接入，不改变应用层。
+- DOCX：按正文顺序提取标题、段落、列表和表格；流式版式不伪造页码；
+- PDF：逐页提取文本并保留页码；扫描页明确要求 OCR；
+- Excel：按工作表与连续行组提取，公式保留原文，定位到精确单元格范围。
+
+二进制适配器在进入第三方解析库前执行大小和复杂度限制；OOXML 额外校验条目数、展开大小、
+压缩比与加密状态。旧二进制 `.xls` 与 OCR 是独立扩展边界，不混入基础提取链路。
 
 ### 4.3 规范化对象
 
