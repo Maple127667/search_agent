@@ -81,7 +81,17 @@ search-agent sweep-memory
 支持 `working`、`episodic`、`semantic` 三层。只有明确需要跨会话保留的信息才应写入长期层；
 敏感信息应在进入系统前按业务策略过滤。
 
-### 2.4 Worker 与服务
+### 2.4 运行金标评测
+
+```powershell
+search-agent --pretty evaluate "evaluation/manuals-v1.json"
+search-agent evaluate "evaluation/manuals-v1.json" --require-pass
+```
+
+第二条命令在质量门失败时返回退出码 1，适合 CI。评测会使用当前数据库的 active snapshot 和
+当前模型配置；金标里的节点 ID 必须来自同一冻结语料版本。
+
+### 2.5 Worker 与服务
 
 ```powershell
 search-agent worker --once

@@ -54,6 +54,40 @@ mypy src
 报告器可比较基线和候选配置，并按设定容差阻止质量退化。不得只看“回答读起来不错”，也不得
 只看平均延迟。
 
+可直接执行：
+
+```powershell
+search-agent --pretty evaluate "evaluation/manuals-v1.json" --require-pass
+```
+
+金标文件格式如下：
+
+```json
+{
+  "suite_id": "manuals-v1",
+  "cases": [
+    {
+      "case_id": "cooling-first-check",
+      "question": "设备过热后首先检查什么？",
+      "intent": "lookup",
+      "history": [],
+      "relevant_node_ids": ["node-from-frozen-snapshot"],
+      "expected_answer_terms": ["进风口"],
+      "should_answer": true,
+      "latency_budget_ms": 8000,
+      "tags": ["exact-fact"]
+    },
+    {
+      "case_id": "unknown-warranty",
+      "question": "未收录产品的保修期是多少？",
+      "relevant_node_ids": [],
+      "should_answer": false,
+      "tags": ["unanswerable"]
+    }
+  ]
+}
+```
+
 ## 5. 建议金标集
 
 真实项目至少建立以下类别，每类先做 20–50 题，再根据线上错误扩充：
