@@ -11,6 +11,7 @@ requires-python = ">=3.11"
 license = { text = "Proprietary" }
 authors = [{ name = "Search Agent contributors" }]
 dependencies = [
+  "openpyxl>=3.1.5,<4",
   "pypdf>=6.10,<7",
   "python-docx>=1.2,<2",
 ]
@@ -24,6 +25,7 @@ dev = [
   "pytest>=8,<10",
   "pytest-cov>=6,<8",
   "ruff>=0.15,<0.16",
+  "types-openpyxl>=3.1.5,<4",
 ]
 
 [tool.setuptools.packages.find]
