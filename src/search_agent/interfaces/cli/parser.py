@@ -43,5 +43,5 @@ def build_parser() -> argparse.ArgumentParser:
     worker = commands.add_parser("worker", help="process background maintenance jobs")
     worker.add_argument("--once", action="store_true")
     worker.add_argument("--poll-seconds", type=float, default=1.0)
+    commands.add_parser("serve", help="run the local JSON HTTP API")
     return parser
-

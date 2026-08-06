@@ -7,6 +7,7 @@ from .settings import (
     FeatureSettings,
     ModelSettings,
     RetrievalSettings,
+    ServerSettings,
     StorageSettings,
     load_settings,
 )
@@ -18,8 +19,8 @@ __all__ = [
     "FeatureSettings",
     "ModelSettings",
     "RetrievalSettings",
+    "ServerSettings",
     "StorageSettings",
     "build_container",
     "load_settings",
 ]
-

@@ -20,6 +20,7 @@ from search_agent.domain import (
     QueryIntent,
     SourceKind,
 )
+from search_agent.interfaces.http import serve
 from search_agent.interfaces.workers import Worker, WorkerPolicy
 
 
@@ -65,6 +66,9 @@ async def dispatch(
             return await worker.run_once()
         stop = asyncio.Event()
         await worker.run(stop)
+        return {"status": "stopped"}
+    if command == "serve":
+        await asyncio.to_thread(serve, container, settings)
         return {"status": "stopped"}
     raise ValueError(f"unsupported command: {command}")
 

@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 
 from search_agent.adapters.models import StructuredOutputMode
-from search_agent.bootstrap import ConfigurationError, load_settings
+from search_agent.bootstrap import ConfigurationError, ServerSettings, load_settings
 
 
 def write_config(path: Path, *, base_url: str = "https://models.example/v1") -> None:
@@ -69,3 +69,8 @@ def test_rejects_missing_secret_invalid_toml_and_environment(tmp_path: Path) -> 
     with pytest.raises(ConfigurationError, match="could not load"):
         load_settings(path, environ={})
 
+
+def test_non_local_server_requires_token() -> None:
+    with pytest.raises(ConfigurationError, match="requires"):
+        ServerSettings(host="0.0.0.0")
+    assert ServerSettings(host="0.0.0.0", api_token="secret").port == 8787

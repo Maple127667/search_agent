@@ -74,11 +74,31 @@ class RetrievalSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class ServerSettings:
+    host: str = "127.0.0.1"
+    port: int = 8787
+    api_token: str = ""
+    max_body_bytes: int = 2_000_000
+
+    def __post_init__(self) -> None:
+        if not self.host.strip():
+            raise ConfigurationError("server.host must not be blank")
+        if not 1 <= self.port <= 65_535:
+            raise ConfigurationError("server.port must be within [1, 65535]")
+        if self.max_body_bytes < 1:
+            raise ConfigurationError("server.max_body_bytes must be positive")
+        local_hosts = {"127.0.0.1", "localhost", "::1"}
+        if self.host not in local_hosts and not self.api_token:
+            raise ConfigurationError("non-local HTTP binding requires SEARCH_AGENT_HTTP_TOKEN")
+
+
+@dataclass(frozen=True, slots=True)
 class AppSettings:
     storage: StorageSettings
     models: ModelSettings
     features: FeatureSettings = FeatureSettings()
     retrieval: RetrievalSettings = RetrievalSettings()
+    server: ServerSettings = ServerSettings()
 
 
 def load_settings(
@@ -98,6 +118,7 @@ def load_settings(
     models = _table(raw, "models")
     features = _table(raw, "features", required=False)
     retrieval = _table(raw, "retrieval", required=False)
+    server = _table(raw, "server", required=False)
     api_key_env = _string(models, "api_key_env", "SEARCH_AGENT_API_KEY")
     api_key = environment.get("SEARCH_AGENT_API_KEY") or environment.get(api_key_env, "")
     return AppSettings(
@@ -149,6 +170,14 @@ def load_settings(
             per_route_limit=_integer(retrieval, "per_route_limit", 24),
             final_limit=_integer(retrieval, "final_limit", 10),
             max_latency_ms=_integer(retrieval, "max_latency_ms", 2_000),
+        ),
+        server=ServerSettings(
+            host=environment.get("SEARCH_AGENT_HTTP_HOST", _string(server, "host", "127.0.0.1")),
+            port=_environment_int(
+                environment, "SEARCH_AGENT_HTTP_PORT", _integer(server, "port", 8_787)
+            ),
+            api_token=environment.get("SEARCH_AGENT_HTTP_TOKEN", ""),
+            max_body_bytes=_integer(server, "max_body_bytes", 2_000_000),
         ),
     )
 
@@ -207,4 +236,3 @@ def _structured_mode(value: str) -> StructuredOutputMode:
         return StructuredOutputMode(value)
     except ValueError as error:
         raise ConfigurationError(f"unsupported structured output mode: {value}") from error
-

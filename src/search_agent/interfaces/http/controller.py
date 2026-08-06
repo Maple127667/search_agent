@@ -1,0 +1,181 @@
+"""Map versioned JSON endpoints to application use cases."""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import hmac
+import json
+from collections.abc import Mapping
+from uuid import uuid4
+
+from search_agent.adapters.models import ModelTransportError
+from search_agent.application.corpus import UpdateCorpus
+from search_agent.application.ingestion import IngestSource
+from search_agent.application.memory import Remember
+from search_agent.application.querying import AskQuery
+from search_agent.application.retrieval import NoActiveSnapshotError
+from search_agent.bootstrap import ApplicationContainer, AppSettings
+from search_agent.domain import MemoryKind, MemoryProvenance, Query, QueryIntent, SourceKind
+from search_agent.interfaces.serialization import to_primitive
+from search_agent.interfaces.workers import Worker
+
+from .types import HttpRequest, HttpResponse
+
+
+class ApiController:
+    def __init__(self, container: ApplicationContainer, settings: AppSettings) -> None:
+        self._container = container
+        self._settings = settings
+
+    async def handle(self, request: HttpRequest) -> HttpResponse:
+        if not self._authorized(request):
+            return HttpResponse(401, {"error": "unauthorized"})
+        if request.method == "GET" and request.path == "/health":
+            return HttpResponse(200, {"status": "ok"})
+        if request.method != "POST":
+            return HttpResponse(404, {"error": "route not found"})
+        try:
+            payload = self._payload(request.body)
+            if request.path == "/v1/query":
+                result = await self._query(payload)
+            elif request.path == "/v1/corpus/sources":
+                result = await self._corpus(payload)
+            elif request.path == "/v1/memories":
+                result = await self._remember(payload)
+            elif request.path == "/v1/memory/sweep":
+                result = await self._container.memory.sweep()
+            elif request.path == "/v1/worker/run-once":
+                result = await Worker(
+                    self._container.jobs, self._container.maintenance
+                ).run_once()
+            else:
+                return HttpResponse(404, {"error": "route not found"})
+            return HttpResponse(200, to_primitive(result))
+        except json.JSONDecodeError:
+            return HttpResponse(400, {"error": "request body must be valid JSON"})
+        except (ValueError, KeyError, TypeError, binascii.Error) as error:
+            return HttpResponse(422, {"error": str(error)})
+        except NoActiveSnapshotError as error:
+            return HttpResponse(409, {"error": str(error)})
+        except ModelTransportError as error:
+            return HttpResponse(502, {"error": str(error)})
+        except RuntimeError:
+            return HttpResponse(500, {"error": "internal service error"})
+
+    def _authorized(self, request: HttpRequest) -> bool:
+        expected = self._settings.server.api_token
+        if not expected:
+            return True
+        headers = {key.casefold(): value for key, value in request.headers}
+        supplied = headers.get("authorization", "")
+        prefix = "Bearer "
+        return supplied.startswith(prefix) and hmac.compare_digest(
+            supplied[len(prefix) :], expected
+        )
+
+    @staticmethod
+    def _payload(body: bytes) -> dict[str, object]:
+        value = json.loads(body or b"{}")
+        if not isinstance(value, dict):
+            raise TypeError("request body must be a JSON object")
+        return value
+
+    async def _query(self, payload: Mapping[str, object]) -> object:
+        question = _required_string(payload, "question")
+        history = _string_list(payload.get("history", []), "history")
+        intent = QueryIntent(_optional_string(payload, "intent", QueryIntent.LOOKUP.value))
+        evidence_limit = payload.get("evidence_limit")
+        if evidence_limit is not None and not isinstance(evidence_limit, int):
+            raise TypeError("evidence_limit must be an integer")
+        query = Query(
+            f"query-{uuid4().hex}", question, intent, conversation_turns=history
+        )
+        return await self._container.querying.ask(
+            AskQuery(query, evidence_limit=evidence_limit)
+        )
+
+    async def _corpus(self, payload: Mapping[str, object]) -> object:
+        raw_sources = payload.get("sources")
+        if not isinstance(raw_sources, list):
+            raise TypeError("sources must be an array")
+        sources = tuple(self._source(item) for item in raw_sources)
+        return await self._container.corpus.update(
+            UpdateCorpus(
+                sources,
+                build_vector=_optional_bool(
+                    payload, "build_vector", self._settings.features.semantic
+                ),
+                activate=_optional_bool(payload, "activate", True),
+                enqueue_graph=_optional_bool(payload, "enqueue_graph", True),
+            )
+        )
+
+    async def _remember(self, payload: Mapping[str, object]) -> object:
+        return await self._container.memory.remember(
+            Remember(
+                _required_string(payload, "content"),
+                MemoryKind(_optional_string(payload, "kind", MemoryKind.EPISODIC.value)),
+                MemoryProvenance(
+                    _optional_string(
+                        payload, "provenance", MemoryProvenance.USER_ASSERTED.value
+                    )
+                ),
+                _optional_float(payload, "salience", 0.7),
+                _optional_float(payload, "confidence", 0.8),
+                _optional_float(payload, "priority_weight", 1.0),
+                pinned=_optional_bool(payload, "pinned", False),
+            )
+        )
+
+    @staticmethod
+    def _source(value: object) -> IngestSource:
+        if not isinstance(value, dict):
+            raise TypeError("each source must be an object")
+        if "content_base64" in value:
+            encoded = _required_string(value, "content_base64")
+            content = base64.b64decode(encoded, validate=True)
+        else:
+            content = _required_string(value, "content").encode()
+        metadata = value.get("metadata", {})
+        if not isinstance(metadata, dict):
+            raise TypeError("source metadata must be an object")
+        return IngestSource(
+            _required_string(value, "uri"),
+            _required_string(value, "display_name"),
+            _required_string(value, "media_type"),
+            SourceKind(_optional_string(value, "kind", SourceKind.URI.value)),
+            content,
+            metadata=tuple((str(key), str(item)) for key, item in metadata.items()),
+        )
+
+
+def _required_string(value: Mapping[str, object], key: str) -> str:
+    item = value[key]
+    if not isinstance(item, str) or not item.strip():
+        raise TypeError(f"{key} must be a non-blank string")
+    return item.strip()
+
+
+def _optional_string(value: Mapping[str, object], key: str, default: str) -> str:
+    return default if key not in value else _required_string(value, key)
+
+
+def _optional_bool(value: Mapping[str, object], key: str, default: bool) -> bool:
+    item = value.get(key, default)
+    if not isinstance(item, bool):
+        raise TypeError(f"{key} must be a boolean")
+    return item
+
+
+def _optional_float(value: Mapping[str, object], key: str, default: float) -> float:
+    item = value.get(key, default)
+    if not isinstance(item, (int, float)) or isinstance(item, bool):
+        raise TypeError(f"{key} must be numeric")
+    return float(item)
+
+
+def _string_list(value: object, key: str) -> tuple[str, ...]:
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise TypeError(f"{key} must be an array of strings")
+    return tuple(value)

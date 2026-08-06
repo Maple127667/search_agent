@@ -23,3 +23,8 @@ rerank = true
 per_route_limit = 24
 final_limit = 10
 max_latency_ms = 2000
+
+[server]
+host = "127.0.0.1"
+port = 8787
+max_body_bytes = 2000000
