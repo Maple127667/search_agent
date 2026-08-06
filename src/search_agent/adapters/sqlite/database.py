@@ -111,6 +111,23 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memory_documents USING fts5(
     content,
     tokenize = 'unicode61 remove_diacritics 2'
 );
+CREATE TABLE IF NOT EXISTS entity_projections (
+    node_id TEXT PRIMARY KEY,
+    content_digest TEXT NOT NULL,
+    entities_json TEXT NOT NULL,
+    extractor_id TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS graph_edges (
+    snapshot_id TEXT NOT NULL,
+    source_node_id TEXT NOT NULL,
+    target_node_id TEXT NOT NULL,
+    relation TEXT NOT NULL,
+    weight REAL NOT NULL,
+    evidence_ids_json TEXT NOT NULL,
+    PRIMARY KEY(snapshot_id, source_node_id, target_node_id, relation)
+);
+CREATE INDEX IF NOT EXISTS ix_graph_source ON graph_edges(snapshot_id, source_node_id);
+CREATE INDEX IF NOT EXISTS ix_graph_target ON graph_edges(snapshot_id, target_node_id);
 """
 
 

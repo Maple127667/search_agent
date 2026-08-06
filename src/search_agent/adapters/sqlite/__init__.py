@@ -2,6 +2,7 @@
 
 from .catalog import SqliteCatalog
 from .database import SqliteDatabase
+from .graph import SqliteEntityProjectionStore, SqliteGraphStore
 from .lexical import SqliteLexicalIndex
 from .memory import SqliteMemoryStore
 from .publication import SqliteSnapshotPublication
@@ -11,6 +12,8 @@ from .vector import SqliteVectorIndex
 __all__ = [
     "SqliteCatalog",
     "SqliteDatabase",
+    "SqliteEntityProjectionStore",
+    "SqliteGraphStore",
     "SqliteLexicalIndex",
     "SqliteMemoryStore",
     "SqliteSnapshotPublication",
