@@ -15,6 +15,11 @@ class ClockPort(Protocol):
 
 
 @runtime_checkable
+class TimerPort(Protocol):
+    def monotonic(self) -> float: ...
+
+
+@runtime_checkable
 class EventBusPort(Protocol):
     async def publish(self, events: Sequence[DomainEvent]) -> None: ...
 
@@ -28,4 +33,3 @@ class JobQueuePort(Protocol):
     async def acknowledge(self, job_id: str) -> None: ...
 
     async def fail(self, job_id: str, reason: str) -> None: ...
-

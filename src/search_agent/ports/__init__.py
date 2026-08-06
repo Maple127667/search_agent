@@ -15,7 +15,7 @@ from .dtos import (
     TokenUsage,
 )
 from .models import EmbedderPort, ExtractorPort, LanguageModelPort, RerankerPort
-from .ops import ClockPort, EventBusPort, JobQueuePort
+from .ops import ClockPort, EventBusPort, JobQueuePort, TimerPort
 from .storage import (
     CatalogPort,
     GraphStorePort,
@@ -57,6 +57,7 @@ __all__ = [
     "SnapshotPublicationPort",
     "SourceCatalogPort",
     "StructuralIndexPort",
+    "TimerPort",
     "TokenUsage",
     "VectorIndexPort",
 ]
