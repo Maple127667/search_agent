@@ -103,7 +103,7 @@ Authorization: Bearer <SEARCH_AGENT_HTTP_TOKEN>
 ### 3.1 健康检查
 
 ```http
-GET /v1/health
+GET /health
 ```
 
 成功响应为 `200`，用于确认进程和控制器可用，不代表外部模型一定可达。
@@ -111,19 +111,21 @@ GET /v1/health
 ### 3.2 更新语料
 
 ```http
-POST /v1/corpus/update
+POST /v1/corpus/sources
 Content-Type: application/json
 
 {
   "sources": [
     {
       "uri": "kb://manuals/cooling-guide.md",
+      "display_name": "Cooling guide",
       "content": "# 散热检查\n先确认进风口没有遮挡。",
       "media_type": "text/markdown"
     }
   ],
-  "publish_snapshot": true,
-  "enqueue_graph_refresh": true
+  "build_vector": true,
+  "activate": true,
+  "enqueue_graph": true
 }
 ```
 
@@ -165,7 +167,7 @@ Content-Type: application/json
 ```
 
 ```http
-POST /v1/maintenance/memory/sweep
+POST /v1/memory/sweep
 POST /v1/worker/run-once
 ```
 
