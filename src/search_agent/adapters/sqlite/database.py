@@ -91,6 +91,26 @@ CREATE TABLE IF NOT EXISTS vector_embeddings (
     values_blob BLOB NOT NULL,
     PRIMARY KEY(snapshot_id, node_id)
 );
+CREATE TABLE IF NOT EXISTS memories (
+    memory_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    content TEXT NOT NULL,
+    provenance TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    last_accessed_at TEXT NOT NULL,
+    salience REAL NOT NULL,
+    confidence REAL NOT NULL,
+    priority_weight REAL NOT NULL,
+    evidence_ids_json TEXT NOT NULL,
+    expires_at TEXT,
+    pinned INTEGER NOT NULL,
+    metadata_json TEXT NOT NULL
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_documents USING fts5(
+    memory_id UNINDEXED,
+    content,
+    tokenize = 'unicode61 remove_diacritics 2'
+);
 """
 
 
