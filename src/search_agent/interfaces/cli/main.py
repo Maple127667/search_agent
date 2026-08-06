@@ -7,6 +7,7 @@ import json
 import sys
 from collections.abc import Sequence
 
+from search_agent.application.evaluation import EvaluationReport
 from search_agent.bootstrap import ConfigurationError, build_container, load_settings
 from search_agent.interfaces.serialization import to_primitive
 
@@ -29,8 +30,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 separators=None if arguments.pretty else (",", ":"),
             )
         )
+        if (
+            arguments.command == "evaluate"
+            and arguments.require_pass
+            and isinstance(result, EvaluationReport)
+            and not result.passed
+        ):
+            return 1
         return 0
     except (ConfigurationError, ValueError, OSError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
-

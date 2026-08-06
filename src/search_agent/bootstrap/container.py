@@ -36,6 +36,12 @@ from search_agent.application.answering import (
     ClaimGate,
 )
 from search_agent.application.corpus import CorpusService
+from search_agent.application.evaluation import (
+    EvaluationRunner,
+    MetricCalculator,
+    QueryWorkflowTarget,
+    ReportBuilder,
+)
 from search_agent.application.evidence import EvidenceReranker, EvidenceSelector, EvidenceService
 from search_agent.application.graph import EntityGraphBuilder, GraphService
 from search_agent.application.indexing import IndexingService, NodeVectorizer
@@ -70,6 +76,8 @@ class ApplicationContainer:
     corpus: CorpusService
     indexing: IndexingService
     querying: QueryWorkflow
+    evaluation: EvaluationRunner
+    evaluation_target: QueryWorkflowTarget
     memory: MemoryService
     graph: GraphService | None
     maintenance: MaintenanceService
@@ -185,6 +193,11 @@ def build_container(settings: AppSettings) -> ApplicationContainer:
         ClaimGate(),
     )
     querying = QueryWorkflow(retrieval, evidence, answering, timer)
+    evaluation = EvaluationRunner(timer, MetricCalculator(), ReportBuilder())
+    evaluation_target = QueryWorkflowTarget(
+        f"answer={settings.models.answer_model};rerank={settings.models.rerank_model}",
+        querying,
+    )
     memory = MemoryService(memory_store, events, clock)
 
     graph: GraphService | None = None
@@ -216,6 +229,8 @@ def build_container(settings: AppSettings) -> ApplicationContainer:
         corpus,
         indexing,
         querying,
+        evaluation,
+        evaluation_target,
         memory,
         graph,
         maintenance,

@@ -10,6 +10,7 @@ from .reporting import (
     ReportDelta,
 )
 from .runner import EvaluationRunner, EvaluationTarget, RunnerPolicy
+from .target import QueryWorkflowTarget
 
 __all__ = [
     "CaseScore",
@@ -21,8 +22,8 @@ __all__ = [
     "EvaluationTarget",
     "EvaluationThresholds",
     "MetricCalculator",
+    "QueryWorkflowTarget",
     "ReportBuilder",
     "ReportDelta",
     "RunnerPolicy",
 ]
-

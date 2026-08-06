@@ -23,6 +23,8 @@ from search_agent.domain import (
 from search_agent.interfaces.http import serve
 from search_agent.interfaces.workers import Worker, WorkerPolicy
 
+from .evaluation import load_evaluation_suite
+
 
 async def dispatch(
     arguments: argparse.Namespace,
@@ -56,6 +58,9 @@ async def dispatch(
         )
     if command == "sweep-memory":
         return await container.memory.sweep()
+    if command == "evaluate":
+        suite = load_evaluation_suite(arguments.suite)
+        return await container.evaluation.run(suite, container.evaluation_target)
     if command == "worker":
         worker = Worker(
             container.jobs,

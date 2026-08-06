@@ -40,6 +40,13 @@ def build_parser() -> argparse.ArgumentParser:
     remember.add_argument("--pinned", action="store_true")
 
     commands.add_parser("sweep-memory", help="apply retention and expiry policies")
+    evaluate = commands.add_parser("evaluate", help="run a JSON gold suite against the query path")
+    evaluate.add_argument("suite", help="evaluation suite JSON path")
+    evaluate.add_argument(
+        "--require-pass",
+        action="store_true",
+        help="exit with status 1 when a configured quality gate fails",
+    )
     worker = commands.add_parser("worker", help="process background maintenance jobs")
     worker.add_argument("--once", action="store_true")
     worker.add_argument("--poll-seconds", type=float, default=1.0)
