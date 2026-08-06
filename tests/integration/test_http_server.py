@@ -1,0 +1,64 @@
+import json
+from threading import Thread
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+import pytest
+
+from search_agent.bootstrap import (
+    AppSettings,
+    FeatureSettings,
+    ModelSettings,
+    ServerSettings,
+    StorageSettings,
+    build_container,
+)
+from search_agent.interfaces.http import ApiController
+from search_agent.interfaces.http.server import handler_class
+
+
+def test_live_http_adapter_serves_json_and_enforces_body_limit(tmp_path) -> None:
+    settings = AppSettings(
+        StorageSettings(str(tmp_path / "http.sqlite")),
+        ModelSettings("https://models.example/v1", "secret"),
+        FeatureSettings(semantic=False, graph=False, rerank=False),
+        server=ServerSettings(api_token="test-token", max_body_bytes=8),
+    )
+    with build_container(settings) as container:
+        controller = ApiController(container, settings)
+        from http.server import ThreadingHTTPServer
+
+        server = ThreadingHTTPServer(
+            ("127.0.0.1", 0),
+            handler_class(controller, settings.server.max_body_bytes),
+        )
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        host, port = server.server_address
+        base_url = f"http://{host}:{port}"
+        try:
+            health = Request(
+                f"{base_url}/health",
+                headers={"Authorization": "Bearer test-token"},
+            )
+            with urlopen(health, timeout=2) as response:
+                assert response.status == 200
+                assert json.loads(response.read()) == {"status": "ok"}
+
+            oversized = Request(
+                f"{base_url}/v1/memories",
+                data=b'{"content":"too large"}',
+                headers={
+                    "Authorization": "Bearer test-token",
+                    "Content-Type": "application/json",
+                },
+                method="POST",
+            )
+            with pytest.raises(HTTPError) as raised:
+                urlopen(oversized, timeout=2)
+            assert raised.value.code == 413
+            assert json.loads(raised.value.read()) == {"error": "request body too large"}
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)

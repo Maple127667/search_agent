@@ -12,9 +12,12 @@ from .controller import ApiController
 from .types import HttpRequest, HttpResponse
 
 
-def serve(container: ApplicationContainer, settings: AppSettings) -> None:
-    controller = ApiController(container, settings)
-    max_body = settings.server.max_body_bytes
+def handler_class(
+    controller: ApiController,
+    max_body_bytes: int,
+) -> type[BaseHTTPRequestHandler]:
+    if max_body_bytes < 1:
+        raise ValueError("max_body_bytes must be positive")
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
@@ -29,7 +32,7 @@ def serve(container: ApplicationContainer, settings: AppSettings) -> None:
             except ValueError:
                 self._write(HttpResponse(400, {"error": "invalid Content-Length"}))
                 return
-            if length < 0 or length > max_body:
+            if length < 0 or length > max_body_bytes:
                 self._write(HttpResponse(413, {"error": "request body too large"}))
                 return
             body = self.rfile.read(length) if length else b""
@@ -55,7 +58,13 @@ def serve(container: ApplicationContainer, settings: AppSettings) -> None:
         def log_message(self, format: str, *args: object) -> None:
             return
 
-    server = ThreadingHTTPServer((settings.server.host, settings.server.port), Handler)
+    return Handler
+
+
+def serve(container: ApplicationContainer, settings: AppSettings) -> None:
+    controller = ApiController(container, settings)
+    handler = handler_class(controller, settings.server.max_body_bytes)
+    server = ThreadingHTTPServer((settings.server.host, settings.server.port), handler)
     try:
         server.serve_forever()
     finally:
