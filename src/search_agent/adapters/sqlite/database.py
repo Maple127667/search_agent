@@ -128,6 +128,22 @@ CREATE TABLE IF NOT EXISTS graph_edges (
 );
 CREATE INDEX IF NOT EXISTS ix_graph_source ON graph_edges(snapshot_id, source_node_id);
 CREATE INDEX IF NOT EXISTS ix_graph_target ON graph_edges(snapshot_id, target_node_id);
+CREATE TABLE IF NOT EXISTS domain_events (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    occurred_at TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS jobs (
+    job_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    attempts INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    reserved_at TEXT,
+    last_error TEXT
+);
 """
 
 
