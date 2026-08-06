@@ -15,7 +15,7 @@ from search_agent.domain import (
     SourceRevision,
 )
 
-from .dtos import EmbeddedNode, Embedding, GraphEdge, MemoryPage
+from .dtos import EmbeddedNode, Embedding, EntityProjection, GraphEdge, MemoryPage
 
 
 @runtime_checkable
@@ -90,6 +90,15 @@ class GraphStorePort(Protocol):
     ) -> tuple[GraphEdge, ...]: ...
 
     async def drop_snapshot(self, snapshot_id: str) -> None: ...
+
+
+@runtime_checkable
+class EntityProjectionStorePort(Protocol):
+    async def get_many(self, node_ids: Sequence[str]) -> tuple[EntityProjection, ...]: ...
+
+    async def upsert_many(self, projections: Sequence[EntityProjection]) -> None: ...
+
+    async def prune_except(self, node_ids: Sequence[str]) -> int: ...
 
 
 @runtime_checkable

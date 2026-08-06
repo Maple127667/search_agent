@@ -5,9 +5,9 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Protocol, runtime_checkable
 
-from search_agent.domain import Candidate, Source
+from search_agent.domain import Candidate, KnowledgeNode, Source
 
-from .dtos import Embedding, ExtractedDocument, ModelRequest, ModelResponse
+from .dtos import Embedding, EntityProjection, ExtractedDocument, ModelRequest, ModelResponse
 
 
 @runtime_checkable
@@ -48,3 +48,12 @@ class LanguageModelPort(Protocol):
 
     async def complete(self, request: ModelRequest) -> ModelResponse: ...
 
+
+@runtime_checkable
+class EntityExtractorPort(Protocol):
+    @property
+    def extractor_id(self) -> str: ...
+
+    async def extract_entities(
+        self, nodes: Sequence[KnowledgeNode]
+    ) -> tuple[EntityProjection, ...]: ...

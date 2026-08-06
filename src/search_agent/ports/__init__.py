@@ -4,8 +4,10 @@ from .dtos import (
     DomainEvent,
     EmbeddedNode,
     Embedding,
+    EntityProjection,
     ExtractedBlock,
     ExtractedDocument,
+    ExtractedEntity,
     GraphEdge,
     Job,
     MemoryPage,
@@ -15,10 +17,17 @@ from .dtos import (
     ModelRole,
     TokenUsage,
 )
-from .models import EmbedderPort, ExtractorPort, LanguageModelPort, RerankerPort
+from .models import (
+    EmbedderPort,
+    EntityExtractorPort,
+    ExtractorPort,
+    LanguageModelPort,
+    RerankerPort,
+)
 from .ops import ClockPort, EventBusPort, JobQueuePort, TimerPort
 from .storage import (
     CatalogPort,
+    EntityProjectionStorePort,
     GraphStorePort,
     KnowledgeCatalogPort,
     LexicalIndexPort,
@@ -37,9 +46,13 @@ __all__ = [
     "EmbeddedNode",
     "EmbedderPort",
     "Embedding",
+    "EntityExtractorPort",
+    "EntityProjection",
+    "EntityProjectionStorePort",
     "EventBusPort",
     "ExtractedBlock",
     "ExtractedDocument",
+    "ExtractedEntity",
     "ExtractorPort",
     "GraphEdge",
     "GraphStorePort",

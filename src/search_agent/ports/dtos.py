@@ -134,6 +134,37 @@ class GraphEdge:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class ExtractedEntity:
+    name: str
+    kind: str
+    confidence: float
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "name", _non_blank(self.name, "name"))
+        object.__setattr__(self, "kind", _non_blank(self.kind, "kind"))
+        if not 0.0 <= self.confidence <= 1.0:
+            raise ValueError("entity confidence must be between 0 and 1")
+
+
+@dataclass(frozen=True, slots=True)
+class EntityProjection:
+    node_id: str
+    content_digest: str
+    entities: tuple[ExtractedEntity, ...]
+    extractor_id: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "node_id", _non_blank(self.node_id, "node_id"))
+        object.__setattr__(
+            self,
+            "content_digest",
+            _non_blank(self.content_digest, "content_digest").lower(),
+        )
+        object.__setattr__(self, "extractor_id", _non_blank(self.extractor_id, "extractor_id"))
+        object.__setattr__(self, "entities", tuple(self.entities))
+
+
 class ModelRole(StrEnum):
     SYSTEM = "system"
     USER = "user"
