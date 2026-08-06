@@ -19,9 +19,12 @@ from .ops import ClockPort, EventBusPort, JobQueuePort
 from .storage import (
     CatalogPort,
     GraphStorePort,
+    KnowledgeCatalogPort,
     LexicalIndexPort,
     MemoryStorePort,
+    SnapshotCatalogPort,
     SnapshotPublicationPort,
+    SourceCatalogPort,
     StructuralIndexPort,
     VectorIndexPort,
 )
@@ -41,6 +44,7 @@ __all__ = [
     "GraphStorePort",
     "Job",
     "JobQueuePort",
+    "KnowledgeCatalogPort",
     "LanguageModelPort",
     "LexicalIndexPort",
     "MemoryStorePort",
@@ -49,9 +53,10 @@ __all__ = [
     "ModelResponse",
     "ModelRole",
     "RerankerPort",
+    "SnapshotCatalogPort",
     "SnapshotPublicationPort",
+    "SourceCatalogPort",
     "StructuralIndexPort",
     "TokenUsage",
     "VectorIndexPort",
 ]
-

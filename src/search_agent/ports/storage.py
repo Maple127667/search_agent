@@ -19,16 +19,10 @@ from .dtos import EmbeddedNode, Embedding, GraphEdge
 
 
 @runtime_checkable
-class CatalogPort(Protocol):
-    async def upsert_source(self, source: Source) -> None: ...
-
-    async def save_revision(self, revision: SourceRevision) -> None: ...
-
-    async def save_nodes(self, revision_id: str, nodes: Sequence[KnowledgeNode]) -> None: ...
-
-    async def save_snapshot(self, snapshot: Snapshot) -> None: ...
-
-    async def active_snapshot(self) -> Snapshot | None: ...
+class SourceCatalogPort(Protocol):
+    async def commit_ingestion(
+        self, source: Source, revision: SourceRevision, nodes: Sequence[KnowledgeNode]
+    ) -> None: ...
 
     async def source_by_uri(self, uri: str) -> Source | None: ...
 
@@ -36,7 +30,24 @@ class CatalogPort(Protocol):
         self, source_id: str, algorithm: str, digest: str
     ) -> SourceRevision | None: ...
 
+    async def nodes_by_revision(self, revision_id: str) -> tuple[KnowledgeNode, ...]: ...
+
+
+@runtime_checkable
+class SnapshotCatalogPort(Protocol):
+    async def save_snapshot(self, snapshot: Snapshot) -> None: ...
+
+    async def active_snapshot(self) -> Snapshot | None: ...
+
+
+@runtime_checkable
+class KnowledgeCatalogPort(Protocol):
     async def nodes_by_ids(self, node_ids: Sequence[str]) -> tuple[KnowledgeNode, ...]: ...
+
+
+@runtime_checkable
+class CatalogPort(SourceCatalogPort, SnapshotCatalogPort, KnowledgeCatalogPort, Protocol):
+    """Convenience aggregate; use the narrow protocols in application services."""
 
 
 @runtime_checkable
@@ -97,4 +108,3 @@ class SnapshotPublicationPort(Protocol):
     async def publish(self, snapshot_id: str) -> None: ...
 
     async def active_snapshot_id(self) -> str | None: ...
-

@@ -27,6 +27,8 @@ class ExtractedBlock:
     page_number: int | None = None
     line_start: int | None = None
     line_end: int | None = None
+    char_start: int | None = None
+    char_end: int | None = None
     metadata: Metadata = field(default_factory=tuple)
 
     def __post_init__(self) -> None:
@@ -48,6 +50,16 @@ class ExtractedBlock:
             and self.line_end < self.line_start
         ):
             raise ValueError("line_end must not precede line_start")
+        if self.char_start is not None and self.char_start < 0:
+            raise ValueError("char_start must be non-negative")
+        if self.char_end is not None and self.char_start is None:
+            raise ValueError("char_end requires char_start")
+        if (
+            self.char_start is not None
+            and self.char_end is not None
+            and self.char_end < self.char_start
+        ):
+            raise ValueError("char_end must not precede char_start")
         object.__setattr__(self, "metadata", freeze_metadata(self.metadata))
 
 
@@ -217,4 +229,3 @@ class Job:
         object.__setattr__(self, "payload", freeze_metadata(self.payload))
         if self.attempts < 0:
             raise ValueError("attempts must be non-negative")
-
