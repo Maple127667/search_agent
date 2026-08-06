@@ -23,7 +23,7 @@ class JsonTransport(Protocol):
 @dataclass(frozen=True, slots=True)
 class TransportConfig:
     base_url: str
-    api_key: str
+    api_key: str = field(repr=False)
     timeout_seconds: float = 30.0
     max_attempts: int = 3
     initial_backoff_seconds: float = 0.25

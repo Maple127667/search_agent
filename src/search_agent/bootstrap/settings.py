@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from search_agent.adapters.models import StructuredOutputMode
@@ -27,7 +27,7 @@ class StorageSettings:
 @dataclass(frozen=True, slots=True)
 class ModelSettings:
     base_url: str
-    api_key: str
+    api_key: str = field(repr=False)
     answer_model: str = "chat-fast"
     rerank_model: str = "chat-fast"
     entity_model: str = "reasoner"
@@ -77,7 +77,7 @@ class RetrievalSettings:
 class ServerSettings:
     host: str = "127.0.0.1"
     port: int = 8787
-    api_token: str = ""
+    api_token: str = field(default="", repr=False)
     max_body_bytes: int = 2_000_000
 
     def __post_init__(self) -> None:

@@ -91,6 +91,15 @@ def test_maps_invalid_requests_and_missing_snapshot(tmp_path: Path) -> None:
         invalid_shape = asyncio.run(
             controller.handle(request("/v1/corpus/sources", {"sources": "not-array"}, token=""))
         )
+        boolean_limit = asyncio.run(
+            controller.handle(
+                request(
+                    "/v1/query",
+                    {"question": "anything", "evidence_limit": True},
+                    token="",
+                )
+            )
+        )
         no_snapshot = asyncio.run(
             controller.handle(request("/v1/query", {"question": "anything"}, token=""))
         )
@@ -101,6 +110,7 @@ def test_maps_invalid_requests_and_missing_snapshot(tmp_path: Path) -> None:
 
     assert invalid_json.status == 400
     assert invalid_shape.status == 422
+    assert boolean_limit.status == 422
     assert no_snapshot.status == 409
     assert missing.status == 404
     assert wrong_method.status == 404

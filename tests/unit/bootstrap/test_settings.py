@@ -74,3 +74,16 @@ def test_non_local_server_requires_token() -> None:
     with pytest.raises(ConfigurationError, match="requires"):
         ServerSettings(host="0.0.0.0")
     assert ServerSettings(host="0.0.0.0", api_token="secret").port == 8787
+
+
+def test_secrets_are_not_exposed_by_configuration_repr(tmp_path: Path) -> None:
+    path = tmp_path / "search-agent.toml"
+    write_config(path)
+
+    settings = load_settings(
+        path,
+        environ={"EXAMPLE_MODEL_KEY": "model-secret", "SEARCH_AGENT_HTTP_TOKEN": "http-secret"},
+    )
+
+    assert "model-secret" not in repr(settings)
+    assert "http-secret" not in repr(settings)

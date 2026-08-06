@@ -99,3 +99,9 @@ def test_transport_config_validation(field: str, value: object) -> None:
             timeout_seconds=float(values["timeout_seconds"]),
             max_attempts=int(values["max_attempts"]),
         )
+
+
+def test_transport_config_repr_redacts_api_key() -> None:
+    config = TransportConfig("https://models.example/v1", "never-log-this")
+
+    assert "never-log-this" not in repr(config)

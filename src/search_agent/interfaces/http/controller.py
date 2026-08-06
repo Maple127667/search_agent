@@ -86,7 +86,9 @@ class ApiController:
         history = _string_list(payload.get("history", []), "history")
         intent = QueryIntent(_optional_string(payload, "intent", QueryIntent.LOOKUP.value))
         evidence_limit = payload.get("evidence_limit")
-        if evidence_limit is not None and not isinstance(evidence_limit, int):
+        if evidence_limit is not None and (
+            not isinstance(evidence_limit, int) or isinstance(evidence_limit, bool)
+        ):
             raise TypeError("evidence_limit must be an integer")
         query = Query(
             f"query-{uuid4().hex}", question, intent, conversation_turns=history
