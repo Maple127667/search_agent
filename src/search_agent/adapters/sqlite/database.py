@@ -1,0 +1,131 @@
+"""Connection ownership, migrations, and transaction serialization."""
+
+from __future__ import annotations
+
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from threading import RLock
+
+_SCHEMA = """
+PRAGMA foreign_keys = ON;
+CREATE TABLE IF NOT EXISTS sources (
+    source_id TEXT PRIMARY KEY,
+    uri TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    media_type TEXT NOT NULL,
+    metadata_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS revisions (
+    revision_id TEXT PRIMARY KEY,
+    source_id TEXT NOT NULL REFERENCES sources(source_id),
+    fingerprint_algorithm TEXT NOT NULL,
+    fingerprint_digest TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    byte_size INTEGER NOT NULL,
+    extractor_version TEXT NOT NULL,
+    source_modified_at TEXT,
+    UNIQUE(source_id, fingerprint_algorithm, fingerprint_digest)
+);
+CREATE TABLE IF NOT EXISTS knowledge_nodes (
+    node_id TEXT PRIMARY KEY,
+    revision_id TEXT NOT NULL REFERENCES revisions(revision_id),
+    source_id TEXT NOT NULL REFERENCES sources(source_id),
+    kind TEXT NOT NULL,
+    text TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    parent_id TEXT,
+    title TEXT,
+    uri TEXT NOT NULL,
+    section_path_json TEXT NOT NULL,
+    page_number INTEGER,
+    line_start INTEGER,
+    line_end INTEGER,
+    char_start INTEGER,
+    char_end INTEGER,
+    metadata_json TEXT NOT NULL,
+    UNIQUE(revision_id, ordinal)
+);
+CREATE INDEX IF NOT EXISTS ix_nodes_revision ON knowledge_nodes(revision_id, ordinal);
+CREATE TABLE IF NOT EXISTS snapshots (
+    snapshot_id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    state TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS snapshot_revisions (
+    snapshot_id TEXT NOT NULL REFERENCES snapshots(snapshot_id) ON DELETE CASCADE,
+    revision_id TEXT NOT NULL REFERENCES revisions(revision_id),
+    ordinal INTEGER NOT NULL,
+    PRIMARY KEY(snapshot_id, revision_id)
+);
+CREATE TABLE IF NOT EXISTS active_snapshot (
+    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+    snapshot_id TEXT NOT NULL REFERENCES snapshots(snapshot_id)
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS lexical_documents USING fts5(
+    snapshot_id UNINDEXED,
+    node_id UNINDEXED,
+    title,
+    text,
+    tokenize = 'unicode61 remove_diacritics 2'
+);
+CREATE TABLE IF NOT EXISTS structural_documents (
+    snapshot_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    title TEXT,
+    section_path_json TEXT NOT NULL,
+    PRIMARY KEY(snapshot_id, node_id)
+);
+CREATE INDEX IF NOT EXISTS ix_structural_snapshot ON structural_documents(snapshot_id);
+"""
+
+
+class SqliteDatabase:
+    """Own one SQLite connection; adapters sharing it share atomic visibility."""
+
+    def __init__(self, path: str | Path = ":memory:") -> None:
+        self.path = str(path)
+        if self.path != ":memory:":
+            Path(self.path).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
+        self._connection = sqlite3.connect(
+            self.path,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        self._connection.row_factory = sqlite3.Row
+        self._lock = RLock()
+        with self._lock:
+            self._connection.executescript(_SCHEMA)
+            self._connection.execute("PRAGMA journal_mode = WAL")
+            self._connection.execute("PRAGMA synchronous = NORMAL")
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        with self._lock:
+            self._connection.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._connection
+            except BaseException:
+                self._connection.rollback()
+                raise
+            else:
+                self._connection.commit()
+
+    @contextmanager
+    def read(self) -> Iterator[sqlite3.Connection]:
+        with self._lock:
+            yield self._connection
+
+    def close(self) -> None:
+        with self._lock:
+            self._connection.close()
+
+    def __enter__(self) -> SqliteDatabase:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
