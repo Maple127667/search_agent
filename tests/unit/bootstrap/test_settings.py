@@ -1,0 +1,71 @@
+from pathlib import Path
+
+import pytest
+
+from search_agent.adapters.models import StructuredOutputMode
+from search_agent.bootstrap import ConfigurationError, load_settings
+
+
+def write_config(path: Path, *, base_url: str = "https://models.example/v1") -> None:
+    path.write_text(
+        f"""
+[storage]
+database_path = "data/local.sqlite"
+
+[models]
+base_url = "{base_url}"
+api_key_env = "EXAMPLE_MODEL_KEY"
+answer_model = "chat-fast"
+embedding_dimensions = 768
+structured_output = "json_schema"
+
+[features]
+semantic = false
+graph = false
+
+[retrieval]
+final_limit = 7
+""",
+        encoding="utf-8",
+    )
+
+
+def test_loads_toml_and_environment_overrides(tmp_path: Path) -> None:
+    path = tmp_path / "search-agent.toml"
+    write_config(path)
+
+    settings = load_settings(
+        path,
+        environ={
+            "EXAMPLE_MODEL_KEY": "secret",
+            "SEARCH_AGENT_ANSWER_MODEL": "reasoner",
+            "SEARCH_AGENT_EMBEDDING_DIMENSIONS": "1024",
+            "SEARCH_AGENT_DATABASE_PATH": str(tmp_path / "override.sqlite"),
+        },
+    )
+
+    assert settings.models.api_key == "secret"
+    assert settings.models.answer_model == "reasoner"
+    assert settings.models.embedding_dimensions == 1_024
+    assert settings.models.structured_output is StructuredOutputMode.JSON_SCHEMA
+    assert not settings.features.semantic
+    assert settings.features.structural
+    assert settings.retrieval.final_limit == 7
+    assert settings.storage.database_path.endswith("override.sqlite")
+
+
+def test_rejects_missing_secret_invalid_toml_and_environment(tmp_path: Path) -> None:
+    path = tmp_path / "search-agent.toml"
+    write_config(path)
+
+    with pytest.raises(ConfigurationError, match="api_key"):
+        load_settings(path, environ={})
+    with pytest.raises(ConfigurationError, match="must be an integer"):
+        load_settings(
+            path,
+            environ={"EXAMPLE_MODEL_KEY": "secret", "SEARCH_AGENT_EMBEDDING_DIMENSIONS": "x"},
+        )
+    path.write_text("not = [valid", encoding="utf-8")
+    with pytest.raises(ConfigurationError, match="could not load"):
+        load_settings(path, environ={})
+

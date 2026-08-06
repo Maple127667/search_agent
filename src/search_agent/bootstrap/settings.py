@@ -1,0 +1,210 @@
+"""TOML plus environment configuration with secrets kept out of source files."""
+
+from __future__ import annotations
+
+import os
+import tomllib
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+
+from search_agent.adapters.models import StructuredOutputMode
+
+
+class ConfigurationError(ValueError):
+    """Raised when startup configuration is missing or malformed."""
+
+
+@dataclass(frozen=True, slots=True)
+class StorageSettings:
+    database_path: str = "data/search-agent.sqlite"
+
+    def __post_init__(self) -> None:
+        if not self.database_path.strip():
+            raise ConfigurationError("storage.database_path must not be blank")
+
+
+@dataclass(frozen=True, slots=True)
+class ModelSettings:
+    base_url: str
+    api_key: str
+    answer_model: str = "chat-fast"
+    rerank_model: str = "chat-fast"
+    entity_model: str = "reasoner"
+    embedding_model: str = "ali-text-embedding-v4"
+    embedding_dimensions: int = 1_024
+    structured_output: StructuredOutputMode = StructuredOutputMode.JSON_OBJECT
+    timeout_seconds: float = 30.0
+
+    def __post_init__(self) -> None:
+        for field_name in (
+            "base_url",
+            "api_key",
+            "answer_model",
+            "rerank_model",
+            "entity_model",
+            "embedding_model",
+        ):
+            if not getattr(self, field_name).strip():
+                raise ConfigurationError(f"models.{field_name} must not be blank")
+        if self.embedding_dimensions < 1:
+            raise ConfigurationError("models.embedding_dimensions must be positive")
+        if self.timeout_seconds <= 0:
+            raise ConfigurationError("models.timeout_seconds must be positive")
+
+
+@dataclass(frozen=True, slots=True)
+class FeatureSettings:
+    semantic: bool = True
+    structural: bool = True
+    memory: bool = True
+    graph: bool = True
+    rerank: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class RetrievalSettings:
+    per_route_limit: int = 24
+    final_limit: int = 10
+    max_latency_ms: int = 2_000
+
+    def __post_init__(self) -> None:
+        if min(self.per_route_limit, self.final_limit, self.max_latency_ms) < 1:
+            raise ConfigurationError("retrieval limits and latency must be positive")
+
+
+@dataclass(frozen=True, slots=True)
+class AppSettings:
+    storage: StorageSettings
+    models: ModelSettings
+    features: FeatureSettings = FeatureSettings()
+    retrieval: RetrievalSettings = RetrievalSettings()
+
+
+def load_settings(
+    path: str | Path,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> AppSettings:
+    environment = os.environ if environ is None else environ
+    config_path = Path(path)
+    try:
+        with config_path.open("rb") as stream:
+            raw = tomllib.load(stream)
+    except (OSError, tomllib.TOMLDecodeError) as error:
+        raise ConfigurationError(f"could not load configuration: {error}") from error
+
+    storage = _table(raw, "storage")
+    models = _table(raw, "models")
+    features = _table(raw, "features", required=False)
+    retrieval = _table(raw, "retrieval", required=False)
+    api_key_env = _string(models, "api_key_env", "SEARCH_AGENT_API_KEY")
+    api_key = environment.get("SEARCH_AGENT_API_KEY") or environment.get(api_key_env, "")
+    return AppSettings(
+        storage=StorageSettings(
+            environment.get(
+                "SEARCH_AGENT_DATABASE_PATH",
+                _string(storage, "database_path", "data/search-agent.sqlite"),
+            )
+        ),
+        models=ModelSettings(
+            base_url=environment.get(
+                "SEARCH_AGENT_MODEL_BASE_URL", _string(models, "base_url", "")
+            ),
+            api_key=api_key,
+            answer_model=environment.get(
+                "SEARCH_AGENT_ANSWER_MODEL", _string(models, "answer_model", "chat-fast")
+            ),
+            rerank_model=environment.get(
+                "SEARCH_AGENT_RERANK_MODEL", _string(models, "rerank_model", "chat-fast")
+            ),
+            entity_model=environment.get(
+                "SEARCH_AGENT_ENTITY_MODEL", _string(models, "entity_model", "reasoner")
+            ),
+            embedding_model=environment.get(
+                "SEARCH_AGENT_EMBEDDING_MODEL",
+                _string(models, "embedding_model", "ali-text-embedding-v4"),
+            ),
+            embedding_dimensions=_environment_int(
+                environment,
+                "SEARCH_AGENT_EMBEDDING_DIMENSIONS",
+                _integer(models, "embedding_dimensions", 1_024),
+            ),
+            structured_output=_structured_mode(
+                environment.get(
+                    "SEARCH_AGENT_STRUCTURED_OUTPUT",
+                    _string(models, "structured_output", "json_object"),
+                )
+            ),
+            timeout_seconds=_number(models, "timeout_seconds", 30.0),
+        ),
+        features=FeatureSettings(
+            semantic=_boolean(features, "semantic", True),
+            structural=_boolean(features, "structural", True),
+            memory=_boolean(features, "memory", True),
+            graph=_boolean(features, "graph", True),
+            rerank=_boolean(features, "rerank", True),
+        ),
+        retrieval=RetrievalSettings(
+            per_route_limit=_integer(retrieval, "per_route_limit", 24),
+            final_limit=_integer(retrieval, "final_limit", 10),
+            max_latency_ms=_integer(retrieval, "max_latency_ms", 2_000),
+        ),
+    )
+
+
+def _table(
+    value: Mapping[str, object], key: str, *, required: bool = True
+) -> Mapping[str, object]:
+    result = value.get(key)
+    if result is None and not required:
+        return {}
+    if not isinstance(result, dict):
+        raise ConfigurationError(f"{key} must be a TOML table")
+    return result
+
+
+def _string(table: Mapping[str, object], key: str, default: str) -> str:
+    value = table.get(key, default)
+    if not isinstance(value, str):
+        raise ConfigurationError(f"{key} must be a string")
+    return value
+
+
+def _integer(table: Mapping[str, object], key: str, default: int) -> int:
+    value = table.get(key, default)
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise ConfigurationError(f"{key} must be an integer")
+    return value
+
+
+def _number(table: Mapping[str, object], key: str, default: float) -> float:
+    value = table.get(key, default)
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        raise ConfigurationError(f"{key} must be a number")
+    return float(value)
+
+
+def _boolean(table: Mapping[str, object], key: str, default: bool) -> bool:
+    value = table.get(key, default)
+    if not isinstance(value, bool):
+        raise ConfigurationError(f"{key} must be a boolean")
+    return value
+
+
+def _environment_int(
+    environment: Mapping[str, str], key: str, default: int
+) -> int:
+    value = environment.get(key)
+    try:
+        return default if value is None else int(value)
+    except ValueError as error:
+        raise ConfigurationError(f"{key} must be an integer") from error
+
+
+def _structured_mode(value: str) -> StructuredOutputMode:
+    try:
+        return StructuredOutputMode(value)
+    except ValueError as error:
+        raise ConfigurationError(f"unsupported structured output mode: {value}") from error
+

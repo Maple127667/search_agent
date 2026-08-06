@@ -1,0 +1,25 @@
+[storage]
+database_path = "data/search-agent.sqlite"
+
+[models]
+base_url = "https://models.example/v1"
+api_key_env = "SEARCH_AGENT_API_KEY"
+answer_model = "chat-fast"
+rerank_model = "chat-fast"
+entity_model = "reasoner"
+embedding_model = "ali-text-embedding-v4"
+embedding_dimensions = 1024
+structured_output = "json_object"
+timeout_seconds = 30
+
+[features]
+semantic = true
+structural = true
+memory = true
+graph = true
+rerank = true
+
+[retrieval]
+per_route_limit = 24
+final_limit = 10
+max_latency_ms = 2000
