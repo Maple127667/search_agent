@@ -11,6 +11,7 @@ requires-python = ">=3.11"
 license = { text = "Proprietary" }
 authors = [{ name = "Search Agent contributors" }]
 dependencies = [
+  "pypdf>=6.10,<7",
   "python-docx>=1.2,<2",
 ]
 
