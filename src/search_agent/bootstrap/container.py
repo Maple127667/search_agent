@@ -43,6 +43,7 @@ from search_agent.application.ingestion import (
     IngestionService,
     KnowledgeNormalizer,
 )
+from search_agent.application.maintenance import MaintenanceService
 from search_agent.application.memory import MemoryService
 from search_agent.application.querying import QueryWorkflow
 from search_agent.application.retrieval import (
@@ -69,6 +70,7 @@ class ApplicationContainer:
     querying: QueryWorkflow
     memory: MemoryService
     graph: GraphService | None
+    maintenance: MaintenanceService
     jobs: SqliteJobQueue
 
     def close(self) -> None:
@@ -198,4 +200,7 @@ def build_container(settings: AppSettings) -> ApplicationContainer:
             graph_store,
             EntityGraphBuilder(),
         )
-    return ApplicationContainer(database, ingestion, indexing, querying, memory, graph, jobs)
+    maintenance = MaintenanceService(catalog, catalog, memory, graph)
+    return ApplicationContainer(
+        database, ingestion, indexing, querying, memory, graph, maintenance, jobs
+    )
