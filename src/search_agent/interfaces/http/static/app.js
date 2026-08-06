@@ -101,7 +101,7 @@ function bindCorpus() {
       const unchanged = (result.ingestions || []).length - created;
       operationResult(
         target,
-        `快照已发布：${result.index?.snapshot_id || "unknown"}\n节点 ${result.index?.node_count ?? 0} · 新版本 ${created} · 未变化 ${unchanged}`,
+        `快照已发布：${result.index?.snapshot?.snapshot_id || "unknown"}\n节点 ${result.index?.node_count ?? 0} · 新版本 ${created} · 未变化 ${unchanged}`,
       );
       notify("知识文件已导入并发布");
       setFiles([]);
