@@ -1,97 +1,142 @@
-# Search Agent V4 运行手册
+# 运行与接口参考
 
-## 1. 安装与配置
+本文件只描述 **CURRENT** 的安装、配置、命令、HTTP 和运维行为。架构理由见 `architecture/`，
+未来能力见 `roadmap.md`。
+
+## 1. 安装
+
+要求 Python 3.11+。在仓库根目录：
 
 ```powershell
 python -m pip install -e ".[dev]"
 Copy-Item search-agent.example.toml search-agent.toml
+$env:SEARCH_AGENT_API_KEY = "your-model-gateway-key"
 ```
 
-配置文件不是秘密载体。模型密钥和 HTTP token 只放在环境变量中：
+Runtime dependencies：`python-docx>=1.2,<2`、`pypdf>=6.10,<7`、`openpyxl>=3.1.5,<4`。
+Dev extra 包含 pytest/coverage、Ruff、strict mypy 和 openpyxl stubs。
 
-```powershell
-$env:SEARCH_AGENT_API_KEY = "..."
-$env:SEARCH_AGENT_HTTP_TOKEN = "..."
-```
+## 2. 配置
 
-支持以下环境覆盖：
+TOML 不保存秘密。完整模板为根目录 `search-agent.example.toml`。
 
-| 变量 | 作用 |
+| Section.key | 默认/模板值 | 语义 |
+| --- | --- | --- |
+| `storage.database_path` | `data/search-agent.sqlite` | SQLite 文件 |
+| `models.base_url` | 必填 | OpenAI-compatible API 根 URL |
+| `models.api_key_env` | `SEARCH_AGENT_API_KEY` | 读取密钥的环境变量名 |
+| `models.answer_model` | `chat-fast` | 回答模型 |
+| `models.rerank_model` | `chat-fast` | 在线结构化重排模型 |
+| `models.entity_model` | `reasoner` | Worker 冷层实体模型 |
+| `models.embedding_model` | `ali-text-embedding-v4` | 文档/查询 Embedding 模型 |
+| `models.embedding_dimensions` | `1024` | 必须和返回向量一致 |
+| `models.structured_output` | `json_object` | `json_schema/json_object/none` |
+| `models.timeout_seconds` | `30` | 每次模型 HTTP attempt timeout |
+| `features.semantic` | `true` | 建/查向量索引 |
+| `features.structural` | `true` | 结构召回 |
+| `features.memory` | `true` | 按需记忆召回 |
+| `features.graph` | `true` | 图服务、任务和按意图扩展 |
+| `features.rerank` | `true` | 模型重排；关闭后保留 RRF |
+| `retrieval.per_route_limit` | `24` | 每 route 最大候选 |
+| `retrieval.final_limit` | `10` | RRF 最终候选 |
+| `retrieval.max_latency_ms` | `2000` | 每 route deadline |
+| `server.host` | `127.0.0.1` | HTTP bind host |
+| `server.port` | `8787` | HTTP port |
+| `server.max_body_bytes` | `32000000` | HTTP request body 上限 |
+
+### 2.1 环境变量覆盖
+
+| 变量 | 覆盖项 |
 | --- | --- |
-| `SEARCH_AGENT_DATABASE_PATH` | SQLite 数据库路径 |
-| `SEARCH_AGENT_MODEL_BASE_URL` | OpenAI 兼容 API 根地址 |
-| `SEARCH_AGENT_API_KEY` | 模型网关密钥 |
-| `SEARCH_AGENT_ANSWER_MODEL` | 回答模型 |
-| `SEARCH_AGENT_RERANK_MODEL` | 重排模型 |
-| `SEARCH_AGENT_ENTITY_MODEL` | 冷层实体抽取模型 |
-| `SEARCH_AGENT_EMBEDDING_MODEL` | Embedding 模型 |
-| `SEARCH_AGENT_EMBEDDING_DIMENSIONS` | 向量维度，必须与实际响应一致 |
-| `SEARCH_AGENT_STRUCTURED_OUTPUT` | `json_object`、`json_schema` 或 `none` |
-| `SEARCH_AGENT_HTTP_HOST` | HTTP 监听地址 |
-| `SEARCH_AGENT_HTTP_PORT` | HTTP 端口 |
-| `SEARCH_AGENT_HTTP_TOKEN` | Bearer token；非本机监听时必填 |
+| `SEARCH_AGENT_DATABASE_PATH` | database path |
+| `SEARCH_AGENT_MODEL_BASE_URL` | model base URL |
+| `SEARCH_AGENT_API_KEY` | 优先于 `api_key_env` 指向的值 |
+| `SEARCH_AGENT_ANSWER_MODEL` | answer model |
+| `SEARCH_AGENT_RERANK_MODEL` | rerank model |
+| `SEARCH_AGENT_ENTITY_MODEL` | entity model |
+| `SEARCH_AGENT_EMBEDDING_MODEL` | embedding model |
+| `SEARCH_AGENT_EMBEDDING_DIMENSIONS` | dimensions，必须是整数 |
+| `SEARCH_AGENT_STRUCTURED_OUTPUT` | structured output mode |
+| `SEARCH_AGENT_HTTP_HOST` | bind host |
+| `SEARCH_AGENT_HTTP_PORT` | port，必须是整数 |
+| `SEARCH_AGENT_HTTP_TOKEN` | HTTP Bearer token；非 loopback 必填 |
 
-示例配置见根目录 `search-agent.example.toml`。模型 API 必须兼容 Chat Completions 的
-`/chat/completions` 和 Embeddings 的 `/embeddings`；客户端提供超时、可重试状态码退避、响应
-结构校验和 Embedding 维度校验。
+`timeout_seconds` 和 `max_body_bytes` 当前没有环境覆盖。配置对象 repr 隐藏 model key 和 HTTP
+token。模型端点必须提供 `<base_url>/chat/completions` 与 `<base_url>/embeddings`。
 
-## 2. CLI
+## 3. 支持格式
 
-所有命令都接受全局 `--config`，JSON 可用 `--pretty` 格式化。全局参数应放在子命令前：
+| 格式 | CLI/API | Browser chooser | 备注 |
+| --- | --- | --- | --- |
+| `.txt` | 是 | 是 | 按纯文本段落 |
+| `.csv/.tsv` | 是 | 未列入 chooser；可拖放 | 当前仍按纯文本段落，不解析单元格 |
+| `.md/.markdown` | 是 | 是 | 保留 heading/list/table/code |
+| `.json` | 是 | 是 | 保留 JSON path |
+| `.docx/.docm` | 是 | 是 | 图片无 OCR、无伪页码 |
+| `.pdf` | 是 | 是 | 需要文本层；扫描件先 OCR |
+| `.xlsx/.xlsm/.xltx/.xltm` | 是 | 是 | 保留公式文本和 cell range |
+| `.xls` | 否 | 否 | legacy 二进制格式尚未实现 |
+
+Web 单次选择的原文件总大小限制 20 MB，为 Base64/JSON 预留空间；HTTP 总请求体默认 32 MB。
+CLI 没有这两个封装限制，但各提取器仍执行格式安全上限。
+
+## 4. CLI
+
+全局参数必须放在子命令前：
 
 ```powershell
-search-agent --config search-agent.toml --pretty ask "保修期是多少？"
+search-agent --config search-agent.toml --pretty <command>
 ```
 
-### 2.1 导入并发布新快照
+### 4.1 摄取与发布
 
 ```powershell
-search-agent ingest "knowledge/产品概览.md" "knowledge/维修说明.txt"
+search-agent ingest "knowledge/example-guide.docx" "knowledge/example-table.xlsx"
+search-agent ingest "knowledge/draft.md" --skip-index
+search-agent ingest "knowledge/example.pdf" --no-graph-job
 ```
 
-导入多个路径时先并行读取，然后作为一个语料更新提交。默认会重建包含所有来源最新版本的
-完整快照，并在图谱开启时投递一个后台刷新任务。
+路径会去重、解析为绝对 `file://` URI 并并发读 bytes。默认摄取后基于**目录中所有来源的最新
+revision**构建并发布完整 snapshot；semantic flag 开启时构建向量；graph flag 开启且未传
+`--no-graph-job` 时投递 `graph.refresh`。
+
+`--skip-index` 只提交 source/revision/nodes，不发布新 snapshot。之后任意正常 ingest 会把它的
+最新 revision 纳入完整 snapshot。
+
+### 4.2 查询
 
 ```powershell
-search-agent ingest "knowledge/临时草稿.md" --skip-index
-search-agent ingest "knowledge/产品概览.md" --no-graph-job
+search-agent --pretty ask "示例设备过热后先检查什么？"
+search-agent ask "A 型和 B 型有什么区别？" --intent compare --evidence-limit 8
+search-agent ask "它还有什么例外？" --history "用户正在比较 A 型与 B 型"
 ```
 
-`--skip-index` 只登记来源，不发布快照，通常仅用于诊断。后续正式更新仍会把该来源的最新版本
-纳入完整快照。
+`--intent` 可选 `lookup/explain/summarize/compare/enumerate`；`--history` 可重复。输出包含完整
+retrieval、prepared evidence、answer、Locator、route diagnostics 和 stage timing。
 
-### 2.2 查询
-
-```powershell
-search-agent --pretty ask "A 型与 B 型有什么区别？" --intent compare
-search-agent ask "接着上一个问题，限制条件是什么？" --history "用户正在比较 A 型和 B 型"
-```
-
-意图值来自领域枚举，包括普通查找、比较和探索等。历史是有界查询上下文，不会自动写入长期
-记忆。输出包含状态、答案、证据、原文定位、阶段耗时和降级诊断。
-
-### 2.3 记忆
+### 4.3 记忆
 
 ```powershell
-search-agent remember "用户偏好用摄氏度" --kind semantic --confidence 0.95 --pinned
-search-agent remember "本次排查目标是风扇噪音" --kind working
+search-agent remember "用户偏好摄氏度" --kind semantic --confidence 0.95 --pinned
+search-agent remember "本轮目标是排查风扇" --kind working --salience 0.8
 search-agent sweep-memory
 ```
 
-支持 `working`、`episodic`、`semantic` 三层。只有明确需要跨会话保留的信息才应写入长期层；
-敏感信息应在进入系统前按业务策略过滤。
+`--kind` 为 `working/episodic/semantic`，默认 episodic；`--provenance` 默认 `user_asserted`，还可
+选 `observed/derived/imported`。CLI 当前公开 salience、confidence、priority 和 pinned，不公开
+自定义 TTL、反馈、访问和 promotion。
 
-### 2.4 运行金标评测
+### 4.4 评测
 
 ```powershell
 search-agent --pretty evaluate "evaluation/manuals-v1.json"
 search-agent evaluate "evaluation/manuals-v1.json" --require-pass
 ```
 
-第二条命令在质量门失败时返回退出码 1，适合 CI。评测会使用当前数据库的 active snapshot 和
-当前模型配置；金标里的节点 ID 必须来自同一冻结语料版本。
+`--require-pass` 在评测门失败时进程退出 1。suite 必须使用当前 active snapshot 的 node IDs；
+格式和质量门见 [代码质量](engineering/quality.md)。仓库当前没有真实业务冻结 suite。
 
-### 2.5 Worker 与服务
+### 4.5 Worker 和 HTTP
 
 ```powershell
 search-agent worker --once
@@ -99,43 +144,38 @@ search-agent worker --poll-seconds 1.0
 search-agent serve
 ```
 
-Worker 使用租约领取任务；成功后确认，异常则记录失败并允许后续重试。部署时 API 与 Worker
-可作为两个进程共享同一个 SQLite 文件，但应保持单机运行，并避免网络文件系统。
+Worker job 最多尝试 3 次，reservation 5 分钟过期后可重新领取；失败到上限进入 `dead`，记录
+的错误截断为 1,000 字符。当前 job kinds 是 `graph.refresh` 和 `memory.sweep`，但正常 corpus
+update 只自动投递 graph refresh。
 
-服务启动后访问 `http://127.0.0.1:8787/` 即可使用内置 Web 控制台。页面和 API 同源提供，
-因此不需要配置 CORS，也没有独立前端服务。浏览器可以：
+## 5. Web 控制台
 
-- 批量导入 DOCX、文本型 PDF、XLSX/XLSM、Markdown、纯文本和 JSON，并原子发布新快照；
-- 选择查询意图和证据上限，查看回答声明、证据原文、URI 与精确位置；
-- 写入 Working/Episodic/Semantic 记忆或触发记忆清扫；
-- 检查服务状态并领取执行一个后台维护任务。
+运行 `search-agent serve` 后打开 `http://127.0.0.1:8787/`。页面和 API 同源，不需要 Node.js
+build 或 CORS。支持文件批量导入、带引用查询、显式记忆、记忆清扫和执行一次 Worker。
 
-静态资源使用严格 CSP、禁止 iframe 嵌入并关闭 MIME 嗅探。配置了 HTTP token 时，页面本身
-仍可加载，但所有 API 操作都需要在左下角输入 token。token 仅保存在当前会话，关闭标签页
-后不会持久化。
+HTTP token 只存浏览器 `sessionStorage`，关闭 tab 后消失；模型 API key 不进入浏览器。页面使用
+严格 CSP、`X-Content-Type-Options: nosniff` 并禁止 iframe。服务更新后若页面仍显示旧格式，
+刷新或强制刷新浏览器。
 
-浏览器单次导入原始文件总大小限制为 20 MB，以给 Base64 与 JSON 封装留出空间；默认服务端
-请求体上限为 32 MB。CLI 不受浏览器上限影响，但各二进制提取器仍会执行文件大小、页数、
-单元格数和 OOXML 解压膨胀保护。PDF 必须含可提取文本，扫描件需先 OCR；Excel 当前支持
-XLSX/XLSM/XLTX/XLTM，不支持旧二进制 `.xls`。
+## 6. HTTP API
 
-## 3. HTTP API
-
-API 前缀为 `/v1`，请求和响应均为 JSON。若配置了 token，请附加：
+API prefix 为 `/v1`，请求/响应是 JSON。配置 token 后所有 controller API 和 `/health` 需要：
 
 ```text
 Authorization: Bearer <SEARCH_AGENT_HTTP_TOKEN>
 ```
 
-### 3.1 健康检查
+静态页面与 assets 可在未鉴权时加载。
+
+### 6.1 Health
 
 ```http
 GET /health
 ```
 
-成功响应为 `200`，用于确认进程和控制器可用，不代表外部模型一定可达。
+`200 {"status":"ok"}` 只证明进程/controller 可用，不探测模型网关或 active snapshot。
 
-### 3.2 更新语料
+### 6.2 Corpus update
 
 ```http
 POST /v1/corpus/sources
@@ -144,10 +184,12 @@ Content-Type: application/json
 {
   "sources": [
     {
-      "uri": "kb://manuals/cooling-guide.md",
-      "display_name": "Cooling guide",
-      "content": "# 散热检查\n先确认进风口没有遮挡。",
-      "media_type": "text/markdown"
+      "uri": "kb://examples/recovery.md",
+      "display_name": "Recovery example",
+      "media_type": "text/markdown",
+      "kind": "uri",
+      "content": "# Recovery\nKeep two verified backups.",
+      "metadata": {"tags": "operations,example"}
     }
   ],
   "build_vector": true,
@@ -156,27 +198,28 @@ Content-Type: application/json
 }
 ```
 
-二进制内容可使用 `content_base64`。单请求体默认限制 2 MB，可通过配置缩小，但不能通过 API
-动态放大。
+二进制使用 `content_base64` 代替 `content`。`sources` 必须非空且 URI 唯一；source kind 可选
+`file/uri/note/conversation`，API 默认 `uri`。成功返回 `ingestions`、`index` 和可选
+`graph_job_id`。
 
-### 3.3 查询
+### 6.3 Query
 
 ```http
 POST /v1/query
 Content-Type: application/json
 
 {
-  "question": "散热异常首先检查什么？",
+  "question": "恢复演练多久执行一次？",
   "intent": "lookup",
   "history": [],
   "evidence_limit": 8
 }
 ```
 
-回答可能是 `answered` 或安全拒答状态。调用方必须展示返回的来源定位，不应只展示自然语言
-答案。
+没有 active snapshot 返回 409。模型网关传输错误返回 502。回答状态见 query pipeline；调用方
+必须展示 evidence 与 Locator，不能只展示 answer text。
 
-### 3.4 写入记忆与维护
+### 6.4 Memory
 
 ```http
 POST /v1/memories
@@ -188,7 +231,7 @@ Content-Type: application/json
   "provenance": "user_asserted",
   "salience": 0.8,
   "confidence": 0.95,
-  "priority": 1.0,
+  "priority_weight": 1.0,
   "pinned": true
 }
 ```
@@ -198,49 +241,58 @@ POST /v1/memory/sweep
 POST /v1/worker/run-once
 ```
 
-最后一个端点适合本地开发；生产环境应运行独立 Worker，不应依赖用户请求触发维护。
+后两者 body 可为 `{}`。生产运行独立 Worker，不依赖用户请求触发维护。
 
-## 4. 状态与数据
+### 6.5 错误映射
 
-SQLite 文件同时保存：来源与节点目录、索引快照、FTS5/结构/向量数据、记忆、图谱投影、
-事件和任务。原文件不写入镜像目录；目录只保存它们的 URI、内容指纹、版本和规范化派生节点。
+| HTTP | 语义 |
+| ---: | --- |
+| 400 | JSON 语法非法 |
+| 401 | token 缺失或错误 |
+| 404 | route/method 不存在 |
+| 409 | 没有 active snapshot |
+| 413 | server 在读取前拒绝超大 body |
+| 422 | 类型、枚举、Base64、命令或提取输入非法 |
+| 502 | 模型 transport 失败 |
+| 500 | 其他 RuntimeError，以通用消息隐藏内部细节 |
 
-备份时：
+## 7. 备份、恢复与升级
 
-1. 暂停写入或使用 SQLite Online Backup API/数据库提供的安全备份方式；
-2. 同时备份原始文件仓库与 SQLite；
-3. 恢复后核对 active snapshot 和来源 URI 是否仍可访问；
-4. 必要时从原文件重建派生索引和图谱。
+SQLite 同时保存目录、节点、snapshot/index、记忆、图、事件和 jobs，但不保存原文件 bytes。
 
-不要在进程运行时直接复制可能处于事务中的主数据库文件作为唯一备份。
+备份：
 
-## 5. 可观测性与排错
+1. 暂停写入，或使用 SQLite Online Backup API；
+2. 同时备份原始文件仓库和 SQLite；
+3. 单独保存浏览器来源的原件，否则不能由 `browser-upload://` URI恢复；
+4. 记录代码版本、配置中的 model IDs/dimensions 和 active snapshot ID；
+5. 验证备份可在隔离路径打开并读取 active snapshot。
 
-查询响应包含每阶段耗时和召回诊断。优先按以下顺序定位慢请求：
+恢复后检查 URI 可访问性、snapshot state、vector model/dimensions、jobs 中 reserved 租约和模型
+网关。当前没有 schema migration runner；升级 `_SCHEMA` 前必须按 change playbook 提供迁移和回滚。
 
-1. query embedding 是否等待远程模型；
-2. 哪条召回路线超时或失败；
-3. 精确向量扫描是否随节点数线性增长；
-4. 重排模型延迟；
-5. 回答模型首字和完整生成延迟；
-6. 是否错误地在请求路径运行图谱刷新或重新摄取。
+## 8. 可观测性和排错
 
-常见故障：
+查询响应包含 route 状态/候选数/耗时、rerank error、evidence 过滤计数、回答 attempts/token 和
+阶段总耗时。当前没有 Prometheus/OpenTelemetry exporter，生产指标需后续 adapter。
 
-| 现象 | 检查项 |
+| 现象 | 先检查 |
 | --- | --- |
-| 启动时报密钥为空 | 设置 `SEARCH_AGENT_API_KEY` 或配置的 `api_key_env` |
-| Embedding 维度错误 | 配置维度必须与模型实际返回一致，改模型后需重建快照 |
-| 查询提示无 active snapshot | 先执行至少一次不带 `--skip-index` 的 ingest |
-| 专有编号召回差 | 确认 FTS 路线开启、提取结果未改写编号 |
-| 同义问题召回差 | 检查 semantic 开关、Embedding 模型和领域金标集 |
-| 图谱没有新数据 | 运行 Worker，检查 `graph.refresh` 任务失败原因 |
-| 证据有但拒答 | 检查声明引用结构、比较问题的双来源门槛和最低相关性 |
+| 启动提示 api key | 环境变量或 `api_key_env` 指向值是否存在 |
+| 页面 `Failed to fetch` | 8787 listener、`/health`、进程配置和浏览器刷新 |
+| 无 active snapshot | 运行一次不带 `--skip-index` 的 ingest |
+| 422 unsupported source | MIME/suffix、格式矩阵、是否扫描/损坏/加密 |
+| PDF 无文本 | 先 OCR；基础 adapter 不做 OCR |
+| Embedding dimension mismatch | 配置与响应维度一致后重建 snapshot |
+| 精确编号召回差 | lexical route、提取是否保留编号、query token |
+| 同义召回差 | semantic flag、网关、embedding model 和领域金标 |
+| compare 一直证据不足 | 是否至少两个非 memory source 达到 0.12 |
+| graph 无结果 | Worker 是否执行、job 状态、实体 model 输出和 snapshot ID |
+| evidence 有但 refused | claim JSON、未知 citation、无引用 claim、非逐字 quote |
+| 查询很慢 | query embedding → route diagnostics → vector scan → rerank → answer |
 
-## 6. 发布与回滚
+## 9. 部署安全边界
 
-每个功能模块与测试独立提交。发布前运行全部质量门，并保存评测报告。索引数据采用快照发布，
-代码回滚仍通过 Git/部署系统完成；不要手工修改数据库 active 指针作为常规代码回滚手段。
-
-功能开关允许紧急降级：可分别关闭 semantic、structural、memory、graph 和 rerank。关闭模型
-重排时仍保留确定性的 RRF、去重与证据门。
+默认只监听 loopback。要绑定其他地址，必须设置 HTTP token，并在可信反向代理后提供 TLS、限流
+和访问日志。当前 token 是单一共享 secret，不是用户身份系统；当前数据库也没有 tenant/ACL。
+在实现内容级授权前，不得把多用户敏感知识库直接暴露到不可信网络。
