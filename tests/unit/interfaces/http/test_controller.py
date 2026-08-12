@@ -114,3 +114,98 @@ def test_maps_invalid_requests_and_missing_snapshot(tmp_path: Path) -> None:
     assert no_snapshot.status == 409
     assert missing.status == 404
     assert wrong_method.status == 404
+
+
+def test_corpus_overview_returns_aggregated_sources(tmp_path: Path) -> None:
+    app_settings = settings(tmp_path)
+    with build_container(app_settings) as container:
+        controller = ApiController(container, app_settings)
+
+        # Seed two sources via the corpus endpoint
+        asyncio.run(
+            controller.handle(
+                request(
+                    "/v1/corpus/sources",
+                    {
+                        "sources": [
+                            {
+                                "uri": "memory://examples/handbook.md",
+                                "display_name": "Handbook",
+                                "media_type": "text/markdown",
+                                "content_base64": base64.b64encode(
+                                    b"# Handbook\n\nKeep two verified backups."
+                                ).decode(),
+                            },
+                            {
+                                "uri": "memory://examples/runbook.md",
+                                "display_name": "Runbook",
+                                "media_type": "text/markdown",
+                                "content_base64": base64.b64encode(
+                                    b"# Runbook\n\nTest restoration every month."
+                                ).decode(),
+                            },
+                        ]
+                    },
+                )
+            )
+        )
+
+        overview = asyncio.run(controller.handle(request("/v1/corpus/overview", method="GET")))
+
+    assert overview.status == 200
+    body = overview.body
+    assert isinstance(body, dict)
+    assert body["total_sources"] == 2
+    assert body["total_nodes"] >= 4
+    assert body["active_snapshot_id"] is not None
+    names = [s["display_name"] for s in body["sources"]]
+    assert names == ["Handbook", "Runbook"]
+
+
+def test_corpus_overview_deduplicates_same_display_name_from_different_uris(
+    tmp_path: Path,
+) -> None:
+    """Same file ingested via two URIs (browser upload + local file) collapses."""
+    app_settings = settings(tmp_path)
+    with build_container(app_settings) as container:
+        controller = ApiController(container, app_settings)
+        asyncio.run(
+            controller.handle(
+                request(
+                    "/v1/corpus/sources",
+                    {
+                        "sources": [
+                            {
+                                "uri": "browser-upload:///guide.md",
+                                "display_name": "Guide",
+                                "media_type": "text/markdown",
+                                "content_base64": base64.b64encode(b"# Guide\n\nContent.").decode(),
+                            },
+                            {
+                                "uri": "file:///local/guide.md",
+                                "display_name": "Guide",
+                                "media_type": "text/markdown",
+                                "content_base64": base64.b64encode(b"# Guide\n\nContent.").decode(),
+                            },
+                        ]
+                    },
+                )
+            )
+        )
+
+        overview = asyncio.run(controller.handle(request("/v1/corpus/overview", method="GET")))
+
+    body = overview.body
+    assert body["total_sources"] == 1
+    names = [s["display_name"] for s in body["sources"]]
+    assert names == ["Guide"]
+
+
+def test_corpus_overview_is_unauthorized_without_token(tmp_path: Path) -> None:
+    app_settings = settings(tmp_path)
+    with build_container(app_settings) as container:
+        controller = ApiController(container, app_settings)
+        response = asyncio.run(
+            controller.handle(request("/v1/corpus/overview", method="GET", token=""))
+        )
+    assert response.status == 401

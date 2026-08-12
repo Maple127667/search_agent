@@ -42,6 +42,25 @@ def test_batches_embeddings_and_restores_provider_index_order() -> None:
     assert asyncio.run(embedder.embed(())) == ()
 
 
+def test_send_dimensions_false_omits_dimensions_param() -> None:
+    """Gateways that reject the `dimensions` param (e.g. litellm for newer
+    embedding models) must be able to opt out without losing native dim parity."""
+    transport = FakeTransport(
+        {"data": [{"index": 0, "embedding": [1.0, 0.0]}]},
+    )
+    embedder = OpenAICompatibleEmbedder(
+        transport,
+        EmbeddingModelConfig("ali-text-embedding-v4", 2, send_dimensions=False),
+    )
+
+    asyncio.run(embedder.embed(("first",)))
+
+    payload = transport.calls[0][1]
+    assert "dimensions" not in payload
+    assert payload["model"] == "ali-text-embedding-v4"
+    assert payload["input"] == ["first"]
+
+
 @pytest.mark.parametrize(
     "data",
     [

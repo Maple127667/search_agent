@@ -18,6 +18,7 @@ from search_agent.domain import (
     SourceKind,
     SourceRevision,
 )
+from search_agent.ports import SourceSummary
 
 
 def source_command(uri: str) -> IngestSource:
@@ -46,11 +47,32 @@ class IngestionStub:
 
 
 class CatalogStub:
-    def __init__(self, revisions: tuple[SourceRevision, ...]) -> None:
+    def __init__(
+        self,
+        revisions: tuple[SourceRevision, ...] = (),
+        sources: tuple[SourceSummary, ...] = (),
+    ) -> None:
         self.revisions = revisions
+        self._sources = sources
 
     async def latest_revisions(self) -> tuple[SourceRevision, ...]:
         return self.revisions
+
+    async def all_sources(self) -> tuple[SourceSummary, ...]:
+        return self._sources
+
+
+class PublicationStub:
+    """Minimal SnapshotPublicationPort for corpus overview tests."""
+
+    def __init__(self, active_snapshot_id: str | None = None) -> None:
+        self._active = active_snapshot_id
+
+    async def publish(self, snapshot_id: str) -> None:
+        self._active = snapshot_id
+
+    async def active_snapshot_id(self) -> str | None:
+        return self._active
 
 
 class IndexingStub:
@@ -79,7 +101,12 @@ def test_rebuilds_from_all_latest_revisions_and_enqueues_cold_graph() -> None:
     indexing = IndexingStub()
     queue = QueueStub()
     service = CorpusService(
-        IngestionStub(), CatalogStub((added, existing)), indexing, queue, graph_enabled=True
+        IngestionStub(),
+        CatalogStub((added, existing)),
+        indexing,
+        queue,
+        PublicationStub(),
+        graph_enabled=True,
     )
 
     result = asyncio.run(
@@ -101,6 +128,7 @@ def test_skips_graph_for_disabled_or_non_activated_updates() -> None:
             CatalogStub((item_revision,)),
             IndexingStub(),
             queue,
+            PublicationStub(),
             graph_enabled=graph_enabled,
         )
         result = asyncio.run(
@@ -119,7 +147,59 @@ def test_validates_batch_and_catalog_contract() -> None:
     with pytest.raises(ValueError, match="unique"):
         UpdateCorpus((command, command))
     service = CorpusService(
-        IngestionStub(), CatalogStub(()), IndexingStub(), QueueStub(), graph_enabled=False
+        IngestionStub(),
+        CatalogStub(()),
+        IndexingStub(),
+        QueueStub(),
+        PublicationStub(),
+        graph_enabled=False,
     )
     with pytest.raises(RuntimeError, match="no revisions"):
         asyncio.run(service.update(UpdateCorpus((command,))))
+
+
+def _summary(name: str, nodes: int = 5) -> SourceSummary:
+    return SourceSummary(
+        display_name=name,
+        uri=f"file:///examples/{name}",
+        media_type="text/markdown",
+        node_count=nodes,
+        latest_observed_at=datetime(2026, 1, 2, tzinfo=UTC),
+    )
+
+
+def test_overview_returns_aggregated_counts_and_active_snapshot() -> None:
+    sources = (_summary("handbook.md", 5), _summary("runbook.md", 3))
+    service = CorpusService(
+        IngestionStub(),
+        CatalogStub(sources=sources),
+        IndexingStub(),
+        QueueStub(),
+        PublicationStub(active_snapshot_id="snapshot-abc"),
+        graph_enabled=False,
+    )
+
+    result = asyncio.run(service.overview())
+
+    assert result.active_snapshot_id == "snapshot-abc"
+    assert result.total_sources == 2
+    assert result.total_nodes == 8
+    assert [s.display_name for s in result.sources] == ["handbook.md", "runbook.md"]
+
+
+def test_overview_handles_empty_corpus_and_no_active_snapshot() -> None:
+    service = CorpusService(
+        IngestionStub(),
+        CatalogStub(),
+        IndexingStub(),
+        QueueStub(),
+        PublicationStub(active_snapshot_id=None),
+        graph_enabled=False,
+    )
+
+    result = asyncio.run(service.overview())
+
+    assert result.active_snapshot_id is None
+    assert result.total_sources == 0
+    assert result.total_nodes == 0
+    assert result.sources == ()

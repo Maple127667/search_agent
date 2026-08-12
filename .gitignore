@@ -16,3 +16,7 @@ htmlcov/
 dist/
 build/
 *.egg-info/
+.omo/
+旧版search_agent/
+opencode_operate/
+search-agent.toml

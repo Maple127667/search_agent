@@ -7,10 +7,59 @@ from search_agent.adapters.sqlite import (
     SqliteLexicalIndex,
     SqliteStructuralIndex,
 )
-from search_agent.domain import Query, QueryFilter, RetrievalRoute
+from search_agent.domain import (
+    ContentFingerprint,
+    KnowledgeNode,
+    Locator,
+    NodeKind,
+    Query,
+    QueryFilter,
+    RetrievalRoute,
+    Source,
+    SourceKind,
+    SourceRevision,
+)
 from search_agent.ports import LexicalIndexPort, StructuralIndexPort
 
 from .conftest import nodes, revision, source
+
+
+def _cjk_fixture() -> tuple[Source, SourceRevision, tuple[KnowledgeNode, ...]]:
+    cjk_source = Source(
+        "source-cn",
+        "file:///examples/handbook-cn.md",
+        SourceKind.FILE,
+        "中文运维手册",
+        "text/markdown",
+        (),
+    )
+    cjk_revision = SourceRevision(
+        "revision-cn",
+        cjk_source.source_id,
+        ContentFingerprint("sha256", "cd" * 32),
+        datetime(2026, 1, 2, tzinfo=UTC),
+        48,
+        "test-extractor-v1",
+        datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    cjk_nodes = (
+        KnowledgeNode(
+            "node-recovery-drill",
+            NodeKind.SECTION,
+            "每季度执行恢复演练并记录结果",
+            Locator(
+                cjk_source.source_id,
+                cjk_revision.revision_id,
+                cjk_source.uri,
+                ("灾难恢复", "恢复演练"),
+                line_start=1,
+                line_end=1,
+            ),
+            0,
+            title="恢复演练",
+        ),
+    )
+    return cjk_source, cjk_revision, cjk_nodes
 
 
 def test_fts5_search_ranks_content_and_honors_filters() -> None:
@@ -56,3 +105,35 @@ def test_structural_search_prefers_titles_and_honors_time_filter() -> None:
             == ()
         )
         asyncio.run(structural.drop_snapshot("snapshot-1"))
+
+
+def test_fts5_trigram_matches_long_cjk_substring() -> None:
+    """Bug 2 regression: trigram tokenizer must match 3+ char CJK queries."""
+    with SqliteDatabase() as database:
+        catalog = SqliteCatalog(database)
+        lexical = SqliteLexicalIndex(database)
+        cjk_source, cjk_revision, cjk_nodes = _cjk_fixture()
+        asyncio.run(catalog.commit_ingestion(cjk_source, cjk_revision, cjk_nodes))
+        asyncio.run(lexical.build_snapshot("snapshot-cn", cjk_nodes))
+
+        result = asyncio.run(lexical.search("snapshot-cn", Query("q1", "恢复演练"), 5))
+
+        assert len(result) >= 1
+        assert result[0].view.node_id == "node-recovery-drill"
+        assert result[0].route is RetrievalRoute.LEXICAL
+
+
+def test_fts5_like_fallback_matches_short_cjk() -> None:
+    """Bug 2 regression: 2-char CJK queries must fall back to LIKE."""
+    with SqliteDatabase() as database:
+        catalog = SqliteCatalog(database)
+        lexical = SqliteLexicalIndex(database)
+        cjk_source, cjk_revision, cjk_nodes = _cjk_fixture()
+        asyncio.run(catalog.commit_ingestion(cjk_source, cjk_revision, cjk_nodes))
+        asyncio.run(lexical.build_snapshot("snapshot-cn", cjk_nodes))
+
+        result = asyncio.run(lexical.search("snapshot-cn", Query("q1", "演练"), 5))
+
+        assert len(result) >= 1
+        assert result[0].view.node_id == "node-recovery-drill"
+        assert result[0].route is RetrievalRoute.LEXICAL

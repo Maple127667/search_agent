@@ -134,6 +134,8 @@ def build_container(settings: AppSettings) -> ApplicationContainer:
         EmbeddingModelConfig(
             settings.models.embedding_model,
             settings.models.embedding_dimensions,
+            batch_size=settings.models.embedding_batch_size,
+            send_dimensions=settings.models.embedding_send_dimensions,
         ),
     )
 
@@ -236,6 +238,7 @@ def build_container(settings: AppSettings) -> ApplicationContainer:
         catalog,
         indexing,
         jobs,
+        publication,
         graph_enabled=settings.features.graph,
     )
     maintenance = MaintenanceService(catalog, catalog, memory, graph)

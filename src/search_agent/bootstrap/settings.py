@@ -33,6 +33,8 @@ class ModelSettings:
     entity_model: str = "reasoner"
     embedding_model: str = "ali-text-embedding-v4"
     embedding_dimensions: int = 1_024
+    embedding_send_dimensions: bool = True
+    embedding_batch_size: int = 64
     structured_output: StructuredOutputMode = StructuredOutputMode.JSON_OBJECT
     timeout_seconds: float = 30.0
 
@@ -49,6 +51,8 @@ class ModelSettings:
                 raise ConfigurationError(f"models.{field_name} must not be blank")
         if self.embedding_dimensions < 1:
             raise ConfigurationError("models.embedding_dimensions must be positive")
+        if self.embedding_batch_size < 1:
+            raise ConfigurationError("models.embedding_batch_size must be positive")
         if self.timeout_seconds <= 0:
             raise ConfigurationError("models.timeout_seconds must be positive")
 
@@ -151,6 +155,16 @@ def load_settings(
                 "SEARCH_AGENT_EMBEDDING_DIMENSIONS",
                 _integer(models, "embedding_dimensions", 1_024),
             ),
+            embedding_send_dimensions=_environment_bool(
+                environment,
+                "SEARCH_AGENT_EMBEDDING_SEND_DIMENSIONS",
+                _boolean(models, "embedding_send_dimensions", True),
+            ),
+            embedding_batch_size=_environment_int(
+                environment,
+                "SEARCH_AGENT_EMBEDDING_BATCH_SIZE",
+                _integer(models, "embedding_batch_size", 64),
+            ),
             structured_output=_structured_mode(
                 environment.get(
                     "SEARCH_AGENT_STRUCTURED_OUTPUT",
@@ -229,6 +243,20 @@ def _environment_int(
         return default if value is None else int(value)
     except ValueError as error:
         raise ConfigurationError(f"{key} must be an integer") from error
+
+
+def _environment_bool(
+    environment: Mapping[str, str], key: str, default: bool
+) -> bool:
+    value = environment.get(key)
+    if value is None:
+        return default
+    lowered = value.strip().lower()
+    if lowered in {"1", "true", "yes", "on"}:
+        return True
+    if lowered in {"0", "false", "no", "off"}:
+        return False
+    raise ConfigurationError(f"{key} must be a boolean")
 
 
 def _structured_mode(value: str) -> StructuredOutputMode:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from search_agent.application.evidence import EvidenceReadiness
 from search_agent.domain import GateDecision, GateStatus
-from search_agent.ports import LanguageModelPort, TokenUsage
+from search_agent.ports import LanguageModelPort, ModelProtocolError, TokenUsage
 
 from .commands import GenerateAnswer
 from .errors import AnswerFormatError
@@ -56,12 +56,12 @@ class AnsweringService:
                 repair_issues=issues,
                 previous_output=previous,
             )
-            response = await self._model.complete(request)
-            input_tokens += response.usage.input_tokens
-            output_tokens += response.usage.output_tokens
-            last_model_id = response.model_id
-            previous = response.text
             try:
+                response = await self._model.complete(request)
+                input_tokens += response.usage.input_tokens
+                output_tokens += response.usage.output_tokens
+                last_model_id = response.model_id
+                previous = response.text
                 draft = self._parser.parse(response.text, command.prepared.evidence)
                 decision = self._gate.evaluate(draft, command.prepared.evidence)
                 last_decision = decision
@@ -76,6 +76,9 @@ class AnsweringService:
                         attempts=attempt,
                     )
                 issues = decision.reasons
+            except ModelProtocolError as error:
+                issues = (str(error),)
+                last_decision = GateDecision(GateStatus.REFUSE, 0.0, issues)
             except AnswerFormatError as error:
                 issues = (str(error),)
                 last_decision = GateDecision(GateStatus.REFUSE, 0.0, issues)

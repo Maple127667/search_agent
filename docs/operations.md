@@ -243,7 +243,38 @@ POST /v1/worker/run-once
 
 后两者 body 可为 `{}`。生产运行独立 Worker，不依赖用户请求触发维护。
 
-### 6.5 错误映射
+### 6.5 Corpus overview（内部接口）
+
+```http
+GET /v1/corpus/overview
+Authorization: Bearer <api_token>
+```
+
+只读端点，返回当前知识库的聚合清单，供运维和内部工具浏览；**不对 C 端用户暴露**。
+无请求体。响应：
+
+```json
+{
+  "active_snapshot_id": "snapshot_xxx",
+  "total_sources": 11,
+  "total_nodes": 1311,
+  "sources": [
+    {
+      "display_name": "roadmap.md",
+      "uri": "file:///...",
+      "media_type": "text/markdown",
+      "node_count": 125,
+      "latest_observed_at": "2026-08-12T07:05:57.909627+00:00"
+    }
+  ]
+}
+```
+
+`sources` 按 `display_name` 排序，每项包含节点数和最近 revision 时间。空知识库返回
+`total_sources: 0` 和 `sources: []`。鉴权与其它端点一致（本机无 token 时可省略
+`Authorization`）。
+
+### 6.6 错误映射
 
 | HTTP | 语义 |
 | ---: | --- |

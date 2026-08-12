@@ -69,7 +69,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS lexical_documents USING fts5(
     node_id UNINDEXED,
     title,
     text,
-    tokenize = 'unicode61 remove_diacritics 2'
+    tokenize = 'trigram'
 );
 CREATE TABLE IF NOT EXISTS structural_documents (
     snapshot_id TEXT NOT NULL,
@@ -109,7 +109,7 @@ CREATE TABLE IF NOT EXISTS memories (
 CREATE VIRTUAL TABLE IF NOT EXISTS memory_documents USING fts5(
     memory_id UNINDEXED,
     content,
-    tokenize = 'unicode61 remove_diacritics 2'
+    tokenize = 'trigram'
 );
 CREATE TABLE IF NOT EXISTS entity_projections (
     node_id TEXT PRIMARY KEY,
