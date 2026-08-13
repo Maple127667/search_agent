@@ -53,6 +53,7 @@ def test_system_prompt_embeds_json_schema_field_names() -> None:
     assert '"citations"' in system_message
     assert '"evidence_id"' in system_message
     assert '"quote"' in system_message
+    assert model.requests[0].max_output_tokens == 8_192
 
 
 def test_invalid_first_output_is_repaired_once() -> None:

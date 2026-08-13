@@ -183,7 +183,7 @@ Embedding、相同金标集的 recall/nDCG、引用、拒答、p95 和 token 消
 | Answer | 0 | 8,192 tokens | ClaimGate 允许额外修复 1 次；ModelProtocolError 进入修复，transport error 不重复 |
 | Rerank | 0 | `max(256, candidates × 32)` | evidence pool 最多 24；失败回退 |
 | Entity | 0 | `max(512, nodes × 128)` | 32 nodes/batch，最大 4 并发 |
-| Embedding | 不适用 | 64 texts/request，指定 dimensions | vectorizer 最大 4 batch 并发 |
+| Embedding | 不适用 | 默认 64 texts/request；dimensions 字段可关闭发送但仍校验返回 | vectorizer 最大 4 batch 并发 |
 | HTTP transport | 不适用 | 每次 timeout 默认 30 s | 最多 3 attempts，0.25 s 指数退避 |
 | Evaluation | 由真实 workflow 决定 | 默认每 case 1 次 | 最大 4 case 并发；单 case 异常隔离 |
 

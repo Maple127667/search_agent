@@ -83,7 +83,8 @@ OOXML 在进入第三方库前校验 ZIP 结构、必需 member、加密 flag、
 改写数字、不翻译术语。
 
 向量化以 64 nodes/batch、最大 4 并发调用 `EmbedderPort`；OpenAI-compatible embed adapter
-内部同样按最多 64 texts/request 分批，并严格验证返回数量、连续 index、model 和 dimensions。
+内部按可配置 `embedding_batch_size`（默认 64）分批，并严格验证返回数量、连续 index、model 和
+dimensions。`embedding_send_dimensions=false` 只省略请求字段，返回向量仍必须符合配置维度。
 
 每个 `KnowledgeNode` 包含：
 

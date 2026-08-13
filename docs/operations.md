@@ -30,6 +30,8 @@ TOML 不保存秘密。完整模板为根目录 `search-agent.example.toml`。
 | `models.entity_model` | `reasoner` | Worker 冷层实体模型 |
 | `models.embedding_model` | `ali-text-embedding-v4` | 文档/查询 Embedding 模型 |
 | `models.embedding_dimensions` | `1024` | 必须和返回向量一致 |
+| `models.embedding_send_dimensions` | `true` | 是否向网关发送 `dimensions`；不支持该参数的代理设为 `false` |
+| `models.embedding_batch_size` | `64` | 单个 Embedding 请求最多 texts；受上游 64-node batch 上限约束 |
 | `models.structured_output` | `json_object` | `json_schema/json_object/none` |
 | `models.timeout_seconds` | `30` | 每次模型 HTTP attempt timeout |
 | `features.semantic` | `true` | 建/查向量索引 |
@@ -56,6 +58,8 @@ TOML 不保存秘密。完整模板为根目录 `search-agent.example.toml`。
 | `SEARCH_AGENT_ENTITY_MODEL` | entity model |
 | `SEARCH_AGENT_EMBEDDING_MODEL` | embedding model |
 | `SEARCH_AGENT_EMBEDDING_DIMENSIONS` | dimensions，必须是整数 |
+| `SEARCH_AGENT_EMBEDDING_SEND_DIMENSIONS` | 是否发送 dimensions；接受 true/false、1/0、yes/no、on/off |
+| `SEARCH_AGENT_EMBEDDING_BATCH_SIZE` | embedding request batch size，正整数 |
 | `SEARCH_AGENT_STRUCTURED_OUTPUT` | structured output mode |
 | `SEARCH_AGENT_HTTP_HOST` | bind host |
 | `SEARCH_AGENT_HTTP_PORT` | port，必须是整数 |
