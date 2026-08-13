@@ -43,13 +43,6 @@ flowchart LR
 - **完成**：disable 从下一 snapshot 排除但可恢复；delete 有审计/派生清理；浏览器来源可重建或 UI
   明确选择“不保存原件”；备份恢复测试覆盖。
 
-### R0-3 版本化 schema migration
-
-- **状态**：PLANNED
-- **当前问题**：只有 `CREATE IF NOT EXISTS`，无法安全表达 breaking migration；
-- **方向**：schema version、向前迁移、备份钩子、核心表无损/派生表重建分类；
-- **完成**：至少验证 N-1 → N、失败恢复、空库初始化和重复执行幂等。
-
 ### R0-4 错误契约边界修复
 
 - **状态**：PLANNED
@@ -79,9 +72,10 @@ flowchart LR
 
 ### R1-2 领域分词与 lexical 查询分析
 
-- **状态**：IN PROGRESS（CJK 子串匹配已落地:trigram tokenizer + 3 字滑窗拆分 + LIKE 兜底）
-- **当前问题**：trigram 已覆盖中文 3+ 字子串与 1-2 字短词兜底,但领域缩写、短语边界和同义词仍未针对真实数据优化;
-- **方向**：从错误分析产生 phrase、identifier、CJK 和同义词策略;保留原词路线作基线;
+- **状态**：IN PROGRESS（精确 unicode61 + 独立 trigram + 有界短 CJK 兜底已落地）
+- **当前问题**：短编号基线和中文子串已有确定性回归测试，但领域缩写、短语边界和同义词仍未
+  针对真实数据优化；
+- **方向**：从错误分析产生 phrase、identifier、CJK 和同义词策略；保留原词路线作基线；
 - **完成**：编号类不退化,中文/领域类别 Recall/nDCG 有明确提升。
 
 ### R1-3 Parent/Child 与上下文检索

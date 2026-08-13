@@ -300,7 +300,10 @@ SQLite 同时保存目录、节点、snapshot/index、记忆、图、事件和 j
 5. 验证备份可在隔离路径打开并读取 active snapshot。
 
 恢复后检查 URI 可访问性、snapshot state、vector model/dimensions、jobs 中 reserved 租约和模型
-网关。当前没有 schema migration runner；升级 `_SCHEMA` 前必须按 change playbook 提供迁移和回滚。
+网关。打开数据库会按 `PRAGMA user_version` 顺序迁移；当前版本 1 会事务重建派生 FTS，迁移时
+需要与现有 FTS 近似的临时磁盘空间和短暂独占写锁。升级前仍应备份；失败时事务回滚并保持旧
+version。回滚到版本 0 代码时，额外的 `lexical_trigrams` 表可保留，旧代码继续读取
+`lexical_documents`，不得手工修改 active pointer。
 
 ## 8. 可观测性和排错
 

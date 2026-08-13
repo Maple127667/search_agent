@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import sqlite3
 from collections.abc import Sequence
 
 from search_agent.domain import Candidate, KnowledgeNode, Query, RetrievalRoute
@@ -12,6 +13,8 @@ from .search_support import CandidateHydrator
 
 _TERM = re.compile(r"[\w]+", re.UNICODE)
 _CJK = re.compile(r"[\u4e00-\u9fff]+")
+_MAX_QUERY_TERMS = 32
+_MAX_SHORT_CJK_PATTERNS = 8
 
 
 class SqliteLexicalIndex:
@@ -21,94 +24,149 @@ class SqliteLexicalIndex:
 
     async def build_snapshot(self, snapshot_id: str, nodes: Sequence[KnowledgeNode]) -> None:
         with self._database.transaction() as connection:
-            connection.execute(
-                "DELETE FROM lexical_documents WHERE snapshot_id = ?", (snapshot_id,)
-            )
-            connection.executemany(
-                "INSERT INTO lexical_documents VALUES (?, ?, ?, ?)",
-                [(snapshot_id, node.node_id, node.title or "", node.text) for node in nodes],
-            )
+            values = [
+                (snapshot_id, node.node_id, node.title or "", node.text) for node in nodes
+            ]
+            for table in ("lexical_documents", "lexical_trigrams"):
+                connection.execute(f"DELETE FROM {table} WHERE snapshot_id = ?", (snapshot_id,))
+                connection.executemany(f"INSERT INTO {table} VALUES (?, ?, ?, ?)", values)
 
     async def search(self, snapshot_id: str, query: Query, limit: int) -> tuple[Candidate, ...]:
         if limit < 1:
             return ()
-        expression = self._expression(query.text)
+        exact_expression = self._exact_expression(query.text)
+        trigram_expression = self._trigram_expression(query.text)
+        short_patterns = self._short_cjk_patterns(query.text)
+        pool_limit = max(limit * 4, 20)
         with self._database.read() as connection:
-            rows = connection.execute(
-                """SELECT node_id, -bm25(lexical_documents, 0.0, 0.0, 2.0, 1.0) AS score
-                   FROM lexical_documents
-                   WHERE lexical_documents MATCH ? AND snapshot_id = ?
-                   ORDER BY bm25(lexical_documents, 0.0, 0.0, 2.0, 1.0)
-                   LIMIT ?""",
-                (expression, snapshot_id, max(limit * 4, 20)),
-            ).fetchall() if expression else []
-            if not rows:
-                like_patterns = self._like_patterns(query.text)
-                if not like_patterns:
-                    return ()
-                clauses = " OR ".join(
-                    "text LIKE ? ESCAPE '\\'" for _ in like_patterns
-                )
-                rows = connection.execute(
-                    f"""SELECT DISTINCT node_id, -1.0 AS score
-                        FROM lexical_documents
-                        WHERE snapshot_id = ? AND ({clauses})
-                        LIMIT ?""",
-                    [snapshot_id, *like_patterns, max(limit * 4, 20)],
-                ).fetchall()
-        scored = tuple((str(row["node_id"]), float(row["score"])) for row in rows)
+            exact = self._fts_rows(
+                connection,
+                "lexical_documents",
+                snapshot_id,
+                exact_expression,
+                pool_limit,
+            )
+            trigrams = self._fts_rows(
+                connection,
+                "lexical_trigrams",
+                snapshot_id,
+                trigram_expression,
+                pool_limit,
+            )
+            short_cjk = self._like_rows(
+                connection, snapshot_id, short_patterns, pool_limit
+            )
+        scored = self._merge_ranked(exact, trigrams, short_cjk)
         return self._hydrator.hydrate(scored, query, RetrievalRoute.LEXICAL, limit)
 
     async def drop_snapshot(self, snapshot_id: str) -> None:
         with self._database.transaction() as connection:
-            connection.execute(
-                "DELETE FROM lexical_documents WHERE snapshot_id = ?", (snapshot_id,)
-            )
+            for table in ("lexical_documents", "lexical_trigrams"):
+                connection.execute(f"DELETE FROM {table} WHERE snapshot_id = ?", (snapshot_id,))
 
     @staticmethod
-    def _expression(text: str) -> str:
-        """Build an FTS5 trigram MATCH expression from query text.
+    def _exact_expression(text: str) -> str:
+        """Keep the unicode token route as the exact identifier baseline."""
 
-        CJK runs of 3+ characters are split into overlapping 3-character
-        trigrams so the trigram tokenizer can match them. Shorter CJK runs
-        (1-2 chars) cannot produce trigrams and are left to the LIKE fallback
-        in :meth:`search`. Non-CJK tokens are passed through unchanged.
-        """
         terms: list[str] = []
         for token in _TERM.findall(text):
-            lowered = token.casefold()
-            cjk_segments = _CJK.findall(lowered)
-            if cjk_segments:
-                for segment in cjk_segments:
-                    for i in range(len(segment) - 2):
-                        terms.append(segment[i : i + 3])
-                residual = _CJK.sub("", lowered)
-                if residual:
-                    terms.append(residual)
-            else:
-                terms.append(lowered)
-        unique = tuple(dict.fromkeys(terms))
-        return " OR ".join(f'"{t.replace(chr(34), chr(34) * 2)}"' for t in unique)
+            residual = _CJK.sub(" ", token.casefold())
+            for term in residual.split():
+                if term not in terms:
+                    terms.append(term)
+                if len(terms) == _MAX_QUERY_TERMS:
+                    return _quoted_or(terms)
+        return _quoted_or(terms)
 
     @staticmethod
-    def _like_patterns(text: str) -> list[str]:
-        """Build LIKE patterns for the CJK fallback when MATCH returns nothing.
+    def _trigram_expression(text: str) -> str:
+        """Return a bounded OR expression for CJK substring recall."""
 
-        Splits CJK runs into overlapping 2-character bigrams so that natural
-        language questions (where the whole sentence won't appear verbatim in
-        any document) still match via individual meaningful terms like
-        "摄取", "流程", "步骤".
-        """
-        segments = _CJK.findall(text)
-        if not segments:
-            return []
-        bigrams: list[str] = []
-        seen: set[str] = set()
-        for segment in segments:
-            for i in range(len(segment) - 1):
-                bigram = segment[i : i + 2]
-                if bigram not in seen:
-                    seen.add(bigram)
-                    escaped = bigram.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-                    bigrams.append(f"%{escaped}%")
-        return bigrams
+        terms: list[str] = []
+        for segment in _CJK.findall(text):
+            for offset in range(len(segment) - 2):
+                term = segment[offset : offset + 3]
+                if term not in terms:
+                    terms.append(term)
+                if len(terms) == _MAX_QUERY_TERMS:
+                    return _quoted_or(terms)
+        return _quoted_or(terms)
+
+    @staticmethod
+    def _short_cjk_patterns(text: str) -> tuple[str, ...]:
+        """Use bounded LIKE only for runs too short for the trigram tokenizer."""
+
+        patterns: list[str] = []
+        for segment in _CJK.findall(text):
+            if len(segment) > 2:
+                continue
+            escaped = (
+                segment.replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+            )
+            pattern = f"%{escaped}%"
+            if pattern not in patterns:
+                patterns.append(pattern)
+            if len(patterns) == _MAX_SHORT_CJK_PATTERNS:
+                break
+        return tuple(patterns)
+
+    @staticmethod
+    def _fts_rows(
+        connection: sqlite3.Connection,
+        table: str,
+        snapshot_id: str,
+        expression: str,
+        limit: int,
+    ) -> tuple[str, ...]:
+        if not expression:
+            return ()
+        rows = connection.execute(
+            f"""SELECT node_id
+                  FROM {table}
+                 WHERE {table} MATCH ? AND snapshot_id = ?
+                 ORDER BY bm25({table}, 0.0, 0.0, 2.0, 1.0), node_id
+                 LIMIT ?""",
+            (expression, snapshot_id, limit),
+        ).fetchall()
+        return tuple(str(row["node_id"]) for row in rows)
+
+    @staticmethod
+    def _like_rows(
+        connection: sqlite3.Connection,
+        snapshot_id: str,
+        patterns: Sequence[str],
+        limit: int,
+    ) -> tuple[str, ...]:
+        if not patterns:
+            return ()
+        clauses = " OR ".join(
+            "(title LIKE ? ESCAPE '\\' OR text LIKE ? ESCAPE '\\')" for _ in patterns
+        )
+        parameters = [value for pattern in patterns for value in (pattern, pattern)]
+        rows = connection.execute(
+            f"""SELECT DISTINCT node_id
+                  FROM lexical_documents
+                 WHERE snapshot_id = ? AND ({clauses})
+                 ORDER BY node_id
+                 LIMIT ?""",
+            [snapshot_id, *parameters, limit],
+        ).fetchall()
+        return tuple(str(row["node_id"]) for row in rows)
+
+    @staticmethod
+    def _merge_ranked(
+        exact: Sequence[str], trigrams: Sequence[str], short_cjk: Sequence[str]
+    ) -> tuple[tuple[str, float], ...]:
+        scores: dict[str, float] = {}
+        for rows, weight in ((exact, 1.0), (trigrams, 0.8), (short_cjk, 0.6)):
+            for rank, node_id in enumerate(rows, start=1):
+                scores[node_id] = scores.get(node_id, 0.0) + weight / (60 + rank)
+        return tuple(sorted(scores.items(), key=lambda item: (-item[1], item[0])))
+
+
+def _quoted_or(terms: Sequence[str]) -> str:
+    return " OR ".join(
+        f'"{term.replace(chr(34), chr(34) * 2)}"' for term in terms
+    )

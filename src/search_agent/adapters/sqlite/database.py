@@ -8,6 +8,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from threading import RLock
 
+from .migrations import migrate
+
 _SCHEMA = """
 PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS sources (
@@ -69,6 +71,13 @@ CREATE VIRTUAL TABLE IF NOT EXISTS lexical_documents USING fts5(
     node_id UNINDEXED,
     title,
     text,
+    tokenize = 'unicode61 remove_diacritics 2'
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS lexical_trigrams USING fts5(
+    snapshot_id UNINDEXED,
+    node_id UNINDEXED,
+    title,
+    text,
     tokenize = 'trigram'
 );
 CREATE TABLE IF NOT EXISTS structural_documents (
@@ -109,7 +118,7 @@ CREATE TABLE IF NOT EXISTS memories (
 CREATE VIRTUAL TABLE IF NOT EXISTS memory_documents USING fts5(
     memory_id UNINDEXED,
     content,
-    tokenize = 'trigram'
+    tokenize = 'unicode61 remove_diacritics 2'
 );
 CREATE TABLE IF NOT EXISTS entity_projections (
     node_id TEXT PRIMARY KEY,
@@ -163,6 +172,7 @@ class SqliteDatabase:
         self._lock = RLock()
         with self._lock:
             self._connection.executescript(_SCHEMA)
+            migrate(self._connection)
             self._connection.execute("PRAGMA journal_mode = WAL")
             self._connection.execute("PRAGMA synchronous = NORMAL")
 

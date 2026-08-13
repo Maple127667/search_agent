@@ -27,7 +27,7 @@ metadata 中逗号分隔的 tags，以及 source modified time 范围；CLI/HTTP
 
 | Route | 当前实现 | 强项 | 主要成本/限制 |
 | --- | --- | --- | --- |
-| lexical | SQLite FTS5 unicode61 + BM25 | 编号、错误码、原词、专名 | 查询按 token OR，复杂短语语义有限 |
+| lexical | SQLite FTS5 unicode61 + 独立 trigram 视图 | 编号、错误码、原词、专名、中文子串 | 查询分析有界；复杂短语语义有限 |
 | semantic | 一次 query embedding + exact cosine | 同义改写、自然语言 | O(N·d) 全扫描；依赖远程 embedding |
 | structural | title/path/kind 确定性评分 | 章节、工作表、JSON path | 当前扫描 snapshot 全结构行 |
 | memory | memory FTS + salience/confidence/priority 排序 | 用户偏好、历史上下文 | 只有路由判定需要时进入；非 snapshot 数据 |
@@ -38,9 +38,10 @@ deadline。返回候选必须 route 一致、数量不超 limit、rank 不重复
 
 当前路内评分细节：
 
-- lexical 将去重后的 Unicode word tokens 组成 OR 表达式;CJK 连续段(3+ 字)被拆分为
-  3 字滑窗 trigram 后加入表达式,1-2 字短 CJK 走 LIKE 兜底;FTS5 使用 `trigram`
-  tokenizer,BM25 title 权重 2、text 权重 1,并先取 `max(limit × 4, 20)` 供后续过滤;
+- lexical 保留 `unicode61` 精确 token 表，另写同内容 `trigram` 派生表；非 CJK token、CJK
+  trigrams 各自最多 32 个，1–2 字 CJK run 最多 8 个参数化 LIKE pattern；三路各按 BM25/node ID
+  或 node ID 稳定排序，再以路内 rank 权重 `1.0/0.8/0.6` 融合。该边界防止长查询生成无界 SQL，
+  同时保留 `AI`、`V4` 等短编号基线；
 - structural 对每个 query term 依次匹配 title/path/kind，单项权重 2/1/0.5，再除 term 数；
 - semantic 校验 snapshot 的 model/dimensions，解码 float32，计算 exact cosine；
 - SQLite routes 在 hydration 时应用 source/media/tag/modified filters，再将当前结果 min-max

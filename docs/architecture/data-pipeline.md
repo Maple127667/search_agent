@@ -137,6 +137,7 @@ stateDiagram-v2
 | `snapshot_revisions` | snapshot 与 revision 的有序多对多关系 |
 | `active_snapshot` | singleton=1 的当前 READY snapshot 指针 |
 | `lexical_documents` | FTS5 title/text，snapshot 和 node ID 不分词 |
+| `lexical_trigrams` | FTS5 CJK 子串派生视图；与精确词法表同 snapshot/node 集合 |
 | `structural_documents` | kind/title/section path 的 snapshot 视图 |
 | `vector_snapshots` | 每 snapshot 的 embedding model 和 dimensions |
 | `vector_embeddings` | node 的 little-endian float32 BLOB |
@@ -151,6 +152,11 @@ stateDiagram-v2
 | `domain_events` | 自增 sequence 的 append-only 事件日志 |
 | `jobs` | ready/reserved/completed/dead 状态、尝试次数、租约和错误 |
 
+SQLite schema version 当前为 `1`。版本 `0 → 1` 在打开数据库时用一个 `BEGIN IMMEDIATE`
+事务重建三个派生 FTS 表：`lexical_documents` 恢复 `unicode61` 精确 token 基线，新增
+`lexical_trigrams`，`memory_documents` 恢复 `unicode61`。来源、revision、节点、记忆记录、快照和
+active 指针不改变；重复打开幂等。迁移失败会回滚并保留 version 0，下一次打开可重试。
+
 SQLite 启用 foreign keys、WAL、`synchronous=NORMAL`。每个 `SqliteDatabase` 实例用 `RLock`
 序列化该进程内连接访问；这不是跨主机锁。
 
@@ -162,8 +168,8 @@ SQLite 启用 foreign keys、WAL、`synchronous=NORMAL`。每个 `SqliteDatabase
   使用新 model ID 或显式清理重建，长期修复见路线图；
 - 提取器行为变化必须提升 extractor ID，并在当前失效债务修复前提供显式 catalog 迁移/重建；
 - FTS、结构、向量和图损坏时应从 catalog/原文件重建，禁止手工修补分数；
-- schema 当前使用 `CREATE TABLE IF NOT EXISTS`，没有版本化迁移；任何不兼容 schema 变化在
-  migration 机制完成前都必须附带备份、升级和回滚步骤。
+- schema 使用 `PRAGMA user_version` 顺序迁移；新增版本必须提供 N-1 升级、空库、重复执行、失败
+  回滚测试。版本 1 只迁移可重建 FTS；核心表变化仍必须单独设计无损 backfill 和 downgrade。
 
 未来持久化和来源生命周期工作见 [路线图](../roadmap.md)。
 
@@ -181,6 +187,7 @@ SQLite 启用 foreign keys、WAL、`synchronous=NORMAL`。每个 `SqliteDatabase
 | `snapshot_revisions` | snapshot/revision FKs; `ordinal`; composite PK(snapshot, revision) |
 | `active_snapshot` | `singleton PK CHECK = 1`; `snapshot_id FK` |
 | `lexical_documents` | FTS5 `snapshot_id UNINDEXED`; `node_id UNINDEXED`; `title`; `text` |
+| `lexical_trigrams` | FTS5 `snapshot_id UNINDEXED`; `node_id UNINDEXED`; `title`; `text`; trigram tokenizer |
 | `structural_documents` | `snapshot_id`; `node_id`; `kind`; nullable `title`; `section_path_json`; composite PK(snapshot, node) |
 | `vector_snapshots` | `snapshot_id PK`; `model_id`; `dimensions` |
 | `vector_embeddings` | snapshot FK with cascade; `node_id`; `values_blob`; composite PK(snapshot, node) |
