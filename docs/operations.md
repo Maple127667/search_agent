@@ -246,7 +246,7 @@ POST /v1/worker/run-once
 ### 6.5 Corpus overview（内部接口）
 
 ```http
-GET /v1/corpus/overview
+GET /v1/corpus/overview?offset=0&limit=100
 Authorization: Bearer <api_token>
 ```
 
@@ -258,6 +258,10 @@ Authorization: Bearer <api_token>
   "active_snapshot_id": "snapshot_xxx",
   "total_sources": 11,
   "total_nodes": 1311,
+  "offset": 0,
+  "limit": 100,
+  "returned_sources": 11,
+  "next_offset": null,
   "sources": [
     {
       "display_name": "roadmap.md",
@@ -270,9 +274,11 @@ Authorization: Bearer <api_token>
 }
 ```
 
-`sources` 按 `display_name` 排序，每项包含节点数和最近 revision 时间。空知识库返回
-`total_sources: 0` 和 `sources: []`。鉴权与其它端点一致（本机无 token 时可省略
-`Authorization`）。
+结果只统计 active snapshot 中的 revision，不累计历史版本；同名但 URI 不同的来源保持独立。
+`sources` 按 `display_name`、URI、source ID 稳定排序，每项包含该 snapshot revision 的节点数和
+观测时间。默认每页 100，`limit` 范围 1–500；还有下一页时返回 `next_offset`。空知识库或没有
+active snapshot 时返回 `total_sources: 0`、`next_offset: null` 和 `sources: []`。鉴权与其它端点
+一致（本机无 token 时可省略 `Authorization`）。
 
 ### 6.6 错误映射
 

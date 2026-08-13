@@ -1,6 +1,6 @@
 """Stable public surface of the Search Agent domain layer."""
 
-from ._validation import Metadata, freeze_metadata, stable_id
+from ._validation import Metadata, as_utc, freeze_metadata, stable_id
 from .answering import AnswerDraft, Citation, Claim, GateDecision, GateStatus
 from .knowledge import EvidenceView, KnowledgeNode, Locator, NodeKind
 from .memory import MemoryItem, MemoryKind, MemoryProvenance, RetentionPolicy
@@ -43,7 +43,7 @@ __all__ = [
     "Source",
     "SourceKind",
     "SourceRevision",
+    "as_utc",
     "freeze_metadata",
     "stable_id",
 ]
-

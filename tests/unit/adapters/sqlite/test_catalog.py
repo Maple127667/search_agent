@@ -101,25 +101,69 @@ def test_returns_only_latest_revision_for_each_source() -> None:
         assert asyncio.run(catalog.latest_revisions()) == (second,)
 
 
-def test_all_sources_aggregates_node_counts_and_orders_by_display_name() -> None:
+def test_source_summaries_use_snapshot_revision_and_preserve_same_names() -> None:
     with SqliteDatabase() as database:
         catalog = SqliteCatalog(database)
         item_source = source()
-        item_revision = revision(item_source)
-        item_nodes = nodes(item_source, item_revision)
-        asyncio.run(catalog.commit_ingestion(item_source, item_revision, item_nodes))
+        first = revision(item_source)
+        first_nodes = nodes(item_source, first)
+        second = SourceRevision(
+            "revision-current",
+            item_source.source_id,
+            ContentFingerprint("sha256", "ef" * 32),
+            datetime(2026, 1, 4, tzinfo=UTC),
+            44,
+            "test-extractor-v1",
+        )
+        second_nodes = (
+            replace(
+                first_nodes[0],
+                node_id="node-current",
+                locator=replace(first_nodes[0].locator, revision_id=second.revision_id),
+            ),
+        )
+        other_source = source(source_id="source-2")
+        other_revision = revision(other_source, revision_id="revision-other")
+        other_nodes = tuple(
+            replace(
+                node,
+                node_id=f"{node.node_id}-other",
+                locator=replace(
+                    node.locator,
+                    source_id=other_source.source_id,
+                    revision_id=other_revision.revision_id,
+                    uri=other_source.uri,
+                ),
+            )
+            for node in nodes(other_source, other_revision)
+        )
+        asyncio.run(catalog.commit_ingestion(item_source, first, first_nodes))
+        asyncio.run(catalog.commit_ingestion(item_source, second, second_nodes))
+        asyncio.run(catalog.commit_ingestion(other_source, other_revision, other_nodes))
+        snapshot = Snapshot(
+            "snapshot-current",
+            datetime(2026, 1, 5, tzinfo=UTC),
+            SnapshotState.READY,
+            (second, other_revision),
+        )
+        asyncio.run(catalog.save_snapshot(snapshot))
 
-        summary = asyncio.run(catalog.all_sources())
+        page = asyncio.run(catalog.source_summaries("snapshot-current", 0, 1))
+        second_page = asyncio.run(catalog.source_summaries("snapshot-current", 1, 1))
 
-    assert len(summary) == 1
-    entry = summary[0]
+    assert page.total_sources == 2
+    assert page.total_nodes == len(second_nodes) + len(other_nodes)
+    assert len(page.items) == 1
+    entry = page.items[0]
     assert entry.display_name == "Example handbook"
-    assert entry.uri == item_source.uri
-    assert entry.node_count == len(item_nodes)
-    assert entry.latest_observed_at == item_revision.observed_at
+    assert entry.node_count in (len(second_nodes), len(other_nodes))
+    assert second_page.items[0].uri != entry.uri
 
 
-def test_all_sources_is_empty_for_fresh_database() -> None:
+def test_source_summaries_are_empty_for_unknown_snapshot() -> None:
     with SqliteDatabase() as database:
         catalog = SqliteCatalog(database)
-        assert asyncio.run(catalog.all_sources()) == ()
+        page = asyncio.run(catalog.source_summaries("missing", 0, 100))
+        assert page.items == ()
+        assert page.total_sources == 0
+        assert page.total_nodes == 0

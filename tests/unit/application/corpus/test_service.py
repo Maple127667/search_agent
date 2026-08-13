@@ -3,7 +3,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from search_agent.application.corpus import CorpusService, UpdateCorpus
+from search_agent.application.corpus import BrowseCorpus, CorpusService, UpdateCorpus
 from search_agent.application.indexing import IndexBuildResult, IndexBuildStatus
 from search_agent.application.ingestion import (
     IngestionResult,
@@ -18,7 +18,7 @@ from search_agent.domain import (
     SourceKind,
     SourceRevision,
 )
-from search_agent.ports import SourceSummary
+from search_agent.ports import SourceSummary, SourceSummaryPage
 
 
 def source_command(uri: str) -> IngestSource:
@@ -58,8 +58,15 @@ class CatalogStub:
     async def latest_revisions(self) -> tuple[SourceRevision, ...]:
         return self.revisions
 
-    async def all_sources(self) -> tuple[SourceSummary, ...]:
-        return self._sources
+    async def source_summaries(
+        self, snapshot_id: str, offset: int, limit: int
+    ) -> SourceSummaryPage:
+        items = self._sources[offset : offset + limit]
+        return SourceSummaryPage(
+            items,
+            total_sources=len(self._sources),
+            total_nodes=sum(item.node_count for item in self._sources),
+        )
 
 
 class PublicationStub:
@@ -179,12 +186,14 @@ def test_overview_returns_aggregated_counts_and_active_snapshot() -> None:
         graph_enabled=False,
     )
 
-    result = asyncio.run(service.overview())
+    result = asyncio.run(service.overview(BrowseCorpus(limit=1)))
 
     assert result.active_snapshot_id == "snapshot-abc"
     assert result.total_sources == 2
     assert result.total_nodes == 8
-    assert [s.display_name for s in result.sources] == ["handbook.md", "runbook.md"]
+    assert result.returned_sources == 1
+    assert result.next_offset == 1
+    assert [s.display_name for s in result.sources] == ["handbook.md"]
 
 
 def test_overview_handles_empty_corpus_and_no_active_snapshot() -> None:
@@ -197,9 +206,21 @@ def test_overview_handles_empty_corpus_and_no_active_snapshot() -> None:
         graph_enabled=False,
     )
 
-    result = asyncio.run(service.overview())
+    result = asyncio.run(service.overview(BrowseCorpus(offset=10, limit=20)))
 
     assert result.active_snapshot_id is None
     assert result.total_sources == 0
     assert result.total_nodes == 0
+    assert result.offset == 10
+    assert result.limit == 20
+    assert result.next_offset is None
     assert result.sources == ()
+
+
+def test_browse_corpus_validates_pagination_bounds() -> None:
+    with pytest.raises(ValueError, match="offset"):
+        BrowseCorpus(offset=-1)
+    with pytest.raises(ValueError, match="limit"):
+        BrowseCorpus(limit=0)
+    with pytest.raises(ValueError, match="limit"):
+        BrowseCorpus(limit=501)

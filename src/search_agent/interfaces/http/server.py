@@ -44,12 +44,16 @@ def handler_class(
                 self._write(HttpResponse(413, {"error": "request body too large"}))
                 return
             body = self.rfile.read(length) if length else b""
-            request = HttpRequest(
-                self.command,
-                self.path,
-                body,
-                tuple((key, value) for key, value in self.headers.items()),
-            )
+            try:
+                request = HttpRequest(
+                    self.command,
+                    self.path,
+                    body,
+                    tuple((key, value) for key, value in self.headers.items()),
+                )
+            except ValueError:
+                self._write(HttpResponse(400, {"error": "invalid request target"}))
+                return
             response = asyncio.run(controller.handle(request))
             self._write(response)
 

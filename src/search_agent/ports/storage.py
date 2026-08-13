@@ -15,7 +15,14 @@ from search_agent.domain import (
     SourceRevision,
 )
 
-from .dtos import EmbeddedNode, Embedding, EntityProjection, GraphEdge, MemoryPage, SourceSummary
+from .dtos import (
+    EmbeddedNode,
+    Embedding,
+    EntityProjection,
+    GraphEdge,
+    MemoryPage,
+    SourceSummaryPage,
+)
 
 
 @runtime_checkable
@@ -34,7 +41,9 @@ class SourceCatalogPort(Protocol):
 
     async def latest_revisions(self) -> tuple[SourceRevision, ...]: ...
 
-    async def all_sources(self) -> tuple[SourceSummary, ...]: ...
+    async def source_summaries(
+        self, snapshot_id: str, offset: int, limit: int
+    ) -> SourceSummaryPage: ...
 
 
 @runtime_checkable

@@ -7,7 +7,7 @@ from datetime import datetime
 from enum import StrEnum
 from math import isfinite
 
-from search_agent.domain import MemoryItem, Metadata, NodeKind, freeze_metadata
+from search_agent.domain import MemoryItem, Metadata, NodeKind, as_utc, freeze_metadata
 
 
 def _non_blank(value: str, field_name: str) -> str:
@@ -291,5 +291,26 @@ class SourceSummary:
         object.__setattr__(self, "display_name", _non_blank(self.display_name, "display_name"))
         object.__setattr__(self, "uri", _non_blank(self.uri, "uri"))
         object.__setattr__(self, "media_type", _non_blank(self.media_type, "media_type"))
+        object.__setattr__(
+            self,
+            "latest_observed_at",
+            as_utc(self.latest_observed_at, "latest_observed_at"),
+        )
         if self.node_count < 0:
             raise ValueError("node_count must be non-negative")
+
+
+@dataclass(frozen=True, slots=True)
+class SourceSummaryPage:
+    """Bounded active-snapshot source summaries and whole-snapshot totals."""
+
+    items: tuple[SourceSummary, ...]
+    total_sources: int
+    total_nodes: int
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "items", tuple(self.items))
+        if self.total_sources < len(self.items):
+            raise ValueError("total_sources must cover every returned source")
+        if self.total_nodes < sum(item.node_count for item in self.items):
+            raise ValueError("total_nodes must cover every returned node")

@@ -16,6 +16,7 @@ from .dtos import (
     ModelResponse,
     ModelRole,
     SourceSummary,
+    SourceSummaryPage,
     TokenUsage,
 )
 from .errors import ModelProtocolError
@@ -75,6 +76,7 @@ __all__ = [
     "SnapshotPublicationPort",
     "SourceCatalogPort",
     "SourceSummary",
+    "SourceSummaryPage",
     "StructuralIndexPort",
     "TimerPort",
     "TokenUsage",

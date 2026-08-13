@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from uuid import uuid4
 
 from search_agent.adapters.models import ModelTransportError
-from search_agent.application.corpus import UpdateCorpus
+from search_agent.application.corpus import BrowseCorpus, UpdateCorpus
 from search_agent.application.ingestion import IngestSource
 from search_agent.application.memory import Remember
 from search_agent.application.querying import AskQuery
@@ -34,8 +34,18 @@ class ApiController:
         if request.method == "GET" and request.path == "/health":
             return HttpResponse(200, {"status": "ok"})
         if request.method == "GET" and request.path == "/v1/corpus/overview":
-            overview = await self._container.corpus.overview()
-            return HttpResponse(200, to_primitive(overview))
+            try:
+                overview = await self._container.corpus.overview(
+                    BrowseCorpus(
+                        offset=_query_integer(request, "offset", 0),
+                        limit=_query_integer(request, "limit", 100),
+                    )
+                )
+                return HttpResponse(200, to_primitive(overview))
+            except (ValueError, TypeError) as error:
+                return HttpResponse(422, {"error": str(error)})
+            except RuntimeError:
+                return HttpResponse(500, {"error": "internal service error"})
         if request.method != "POST":
             return HttpResponse(404, {"error": "route not found"})
         try:
@@ -184,3 +194,15 @@ def _string_list(value: object, key: str) -> tuple[str, ...]:
     if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
         raise TypeError(f"{key} must be an array of strings")
     return tuple(value)
+
+
+def _query_integer(request: HttpRequest, key: str, default: int) -> int:
+    values = [value for name, value in request.query if name == key]
+    if not values:
+        return default
+    if len(values) > 1:
+        raise TypeError(f"{key} must appear at most once")
+    try:
+        return int(values[0])
+    except ValueError as error:
+        raise TypeError(f"{key} must be an integer") from error

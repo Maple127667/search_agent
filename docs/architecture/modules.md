@@ -43,7 +43,7 @@ Domain 类型使用 `@dataclass(frozen=True, slots=True)`；构造即验证。�
 | `models.py` | `ExtractorPort`、`EmbedderPort`、`RerankerPort`、`LanguageModelPort`、`EntityExtractorPort` |
 | `storage.py` | 来源/快照/知识目录、词法/结构/向量索引、记忆、图、投影和发布端口 |
 | `ops.py` | UTC 时钟、单调计时器、领域事件和持久任务队列 |
-| `dtos.py` | 提取块、Embedding、图边、实体投影、模型消息/响应、事件、任务、分页 |
+| `dtos.py` | 提取块、Embedding、图边、实体投影、模型消息/响应、事件、任务、来源分页 |
 
 应用服务应依赖最窄端口，例如只需读取节点就用 `KnowledgeCatalogPort`，不要为了方便统一依赖
 `CatalogPort`。端口是行为契约，不包含 SQLite SQL、HTTP 状态码或模型品牌。
