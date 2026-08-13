@@ -80,6 +80,20 @@
   大小/页数/单元格/ZIP 膨胀边界；不伪造页码、不执行宏/公式。
 - **后果**：结构可检索、故障明确；OCR 和旧 `.xls` 保持独立扩展。
 
+### ADR-010 精确词法与 CJK trigram 分离并版本化迁移
+
+- **状态**：ACCEPTED
+- **上下文**：用 trigram 直接替换 unicode61 虽改善中文子串，却使少于 3 字符的 `AI`、`V4`
+  等编号无法命中；`CREATE IF NOT EXISTS` 也不会升级现有 FTS tokenizer。
+- **选项**：维持 trigram-only；只用 unicode61 + 全表 LIKE；或保留精确表并增加独立 CJK
+  trigram 派生表。
+- **决策**：`lexical_documents` 固定为 unicode61 精确基线，`lexical_trigrams` 保存同一 snapshot
+  的 CJK 子串视图；查询词和短 CJK pattern 严格有界并以稳定 rank 融合。使用
+  `PRAGMA user_version` 在事务中重建派生 FTS，核心记录和 active pointer 不迁移。
+- **后果**：短编号不退化、中文仍可召回，代价是 FTS 存储约翻倍；版本 0 回滚代码会忽略新增
+  表并继续使用精确表。后续核心表迁移仍需独立无损方案。
+- **验证**：空库、trigram-only 旧库、重复打开、短编号、长 CJK 上限和稳定排序测试。
+
 ## 2. 检索研究取舍
 
 论文只证明其数据集和实验条件下的结果。下表“DEFERRED”不表示方法无效，而表示当前没有

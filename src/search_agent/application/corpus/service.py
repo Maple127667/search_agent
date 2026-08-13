@@ -10,7 +10,7 @@ from search_agent.application.ingestion import IngestionResult, IngestSource
 from search_agent.domain import stable_id
 from search_agent.ports import Job, JobQueuePort, SnapshotPublicationPort, SourceCatalogPort
 
-from .commands import UpdateCorpus
+from .commands import BrowseCorpus, UpdateCorpus
 from .results import CorpusOverviewResult, CorpusUpdateResult
 
 
@@ -66,18 +66,29 @@ class CorpusService:
             )
         return CorpusUpdateResult(tuple(ingestions), indexed, graph_job_id)
 
-    async def overview(self) -> CorpusOverviewResult:
+    async def overview(self, command: BrowseCorpus) -> CorpusOverviewResult:
         """Return a read-only corpus listing for internal/ops browsing.
 
-        Delegates to the catalog to enumerate all sources aggregated by
-        display name, and to the publication port for the active snapshot.
+        Pagination is anchored to the active immutable snapshot, so totals and
+        entries cannot mix historical revisions.
         """
-        sources = await self._catalog.all_sources()
         active_snapshot_id = await self._publication.active_snapshot_id()
-        total_nodes = sum(item.node_count for item in sources)
+        if active_snapshot_id is None:
+            return CorpusOverviewResult(
+                None, 0, 0, command.offset, command.limit, 0, None, ()
+            )
+        page = await self._catalog.source_summaries(
+            active_snapshot_id, command.offset, command.limit
+        )
+        candidate_offset = command.offset + len(page.items)
+        next_offset = candidate_offset if candidate_offset < page.total_sources else None
         return CorpusOverviewResult(
             active_snapshot_id=active_snapshot_id,
-            total_sources=len(sources),
-            total_nodes=total_nodes,
-            sources=sources,
+            total_sources=page.total_sources,
+            total_nodes=page.total_nodes,
+            offset=command.offset,
+            limit=command.limit,
+            returned_sources=len(page.items),
+            next_offset=next_offset,
+            sources=page.items,
         )

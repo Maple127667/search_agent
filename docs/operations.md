@@ -30,6 +30,8 @@ TOML 不保存秘密。完整模板为根目录 `search-agent.example.toml`。
 | `models.entity_model` | `reasoner` | Worker 冷层实体模型 |
 | `models.embedding_model` | `ali-text-embedding-v4` | 文档/查询 Embedding 模型 |
 | `models.embedding_dimensions` | `1024` | 必须和返回向量一致 |
+| `models.embedding_send_dimensions` | `true` | 是否向网关发送 `dimensions`；不支持该参数的代理设为 `false` |
+| `models.embedding_batch_size` | `64` | 单个 Embedding 请求最多 texts；受上游 64-node batch 上限约束 |
 | `models.structured_output` | `json_object` | `json_schema/json_object/none` |
 | `models.timeout_seconds` | `30` | 每次模型 HTTP attempt timeout |
 | `features.semantic` | `true` | 建/查向量索引 |
@@ -56,6 +58,8 @@ TOML 不保存秘密。完整模板为根目录 `search-agent.example.toml`。
 | `SEARCH_AGENT_ENTITY_MODEL` | entity model |
 | `SEARCH_AGENT_EMBEDDING_MODEL` | embedding model |
 | `SEARCH_AGENT_EMBEDDING_DIMENSIONS` | dimensions，必须是整数 |
+| `SEARCH_AGENT_EMBEDDING_SEND_DIMENSIONS` | 是否发送 dimensions；接受 true/false、1/0、yes/no、on/off |
+| `SEARCH_AGENT_EMBEDDING_BATCH_SIZE` | embedding request batch size，正整数 |
 | `SEARCH_AGENT_STRUCTURED_OUTPUT` | structured output mode |
 | `SEARCH_AGENT_HTTP_HOST` | bind host |
 | `SEARCH_AGENT_HTTP_PORT` | port，必须是整数 |
@@ -216,7 +220,8 @@ Content-Type: application/json
 }
 ```
 
-没有 active snapshot 返回 409。模型网关传输错误返回 502。回答状态见 query pipeline；调用方
+没有 active snapshot 返回 409。模型网关在 adapter 的有界重试后仍传输失败返回 502，不进入
+回答格式修复。回答状态见 query pipeline；调用方
 必须展示 evidence 与 Locator，不能只展示 answer text。
 
 ### 6.4 Memory
@@ -246,7 +251,7 @@ POST /v1/worker/run-once
 ### 6.5 Corpus overview（内部接口）
 
 ```http
-GET /v1/corpus/overview
+GET /v1/corpus/overview?offset=0&limit=100
 Authorization: Bearer <api_token>
 ```
 
@@ -258,6 +263,10 @@ Authorization: Bearer <api_token>
   "active_snapshot_id": "snapshot_xxx",
   "total_sources": 11,
   "total_nodes": 1311,
+  "offset": 0,
+  "limit": 100,
+  "returned_sources": 11,
+  "next_offset": null,
   "sources": [
     {
       "display_name": "roadmap.md",
@@ -270,9 +279,11 @@ Authorization: Bearer <api_token>
 }
 ```
 
-`sources` 按 `display_name` 排序，每项包含节点数和最近 revision 时间。空知识库返回
-`total_sources: 0` 和 `sources: []`。鉴权与其它端点一致（本机无 token 时可省略
-`Authorization`）。
+结果只统计 active snapshot 中的 revision，不累计历史版本；同名但 URI 不同的来源保持独立。
+`sources` 按 `display_name`、URI、source ID 稳定排序，每项包含该 snapshot revision 的节点数和
+观测时间。默认每页 100，`limit` 范围 1–500；还有下一页时返回 `next_offset`。空知识库或没有
+active snapshot 时返回 `total_sources: 0`、`next_offset: null` 和 `sources: []`。鉴权与其它端点
+一致（本机无 token 时可省略 `Authorization`）。
 
 ### 6.6 错误映射
 
@@ -284,7 +295,7 @@ Authorization: Bearer <api_token>
 | 409 | 没有 active snapshot |
 | 413 | server 在读取前拒绝超大 body |
 | 422 | 类型、枚举、Base64、命令或提取输入非法 |
-| 502 | 模型 transport 失败 |
+| 502 | 模型 transport 在有界重试后仍失败；协议/格式错误由回答门修复或拒答 |
 | 500 | 其他 RuntimeError，以通用消息隐藏内部细节 |
 
 ## 7. 备份、恢复与升级
@@ -300,7 +311,10 @@ SQLite 同时保存目录、节点、snapshot/index、记忆、图、事件和 j
 5. 验证备份可在隔离路径打开并读取 active snapshot。
 
 恢复后检查 URI 可访问性、snapshot state、vector model/dimensions、jobs 中 reserved 租约和模型
-网关。当前没有 schema migration runner；升级 `_SCHEMA` 前必须按 change playbook 提供迁移和回滚。
+网关。打开数据库会按 `PRAGMA user_version` 顺序迁移；当前版本 1 会事务重建派生 FTS，迁移时
+需要与现有 FTS 近似的临时磁盘空间和短暂独占写锁。升级前仍应备份；失败时事务回滚并保持旧
+version。回滚到版本 0 代码时，额外的 `lexical_trigrams` 表可保留，旧代码继续读取
+`lexical_documents`，不得手工修改 active pointer。
 
 ## 8. 可观测性和排错
 

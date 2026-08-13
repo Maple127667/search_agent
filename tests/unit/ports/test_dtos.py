@@ -15,6 +15,8 @@ from search_agent.ports import (
     ModelRequest,
     ModelResponse,
     ModelRole,
+    SourceSummary,
+    SourceSummaryPage,
     TokenUsage,
 )
 
@@ -78,3 +80,16 @@ def test_ops_dtos_freeze_payload_and_require_aware_time() -> None:
     with pytest.raises(ValueError, match="timezone-aware"):
         DomainEvent("event-2", "invalid", datetime(2026, 1, 1))
 
+
+def test_source_summary_page_validates_utc_and_whole_snapshot_totals() -> None:
+    observed_at = datetime(2026, 1, 1, tzinfo=UTC)
+    item = SourceSummary("Guide", "file:///examples/guide.md", "text/markdown", 2, observed_at)
+    page = SourceSummaryPage((item,), total_sources=3, total_nodes=7)
+
+    assert page.items == (item,)
+    with pytest.raises(ValueError, match="timezone-aware"):
+        SourceSummary(
+            "Guide", "file:///examples/guide.md", "text/markdown", 2, datetime(2026, 1, 1)
+        )
+    with pytest.raises(ValueError, match="total_sources"):
+        SourceSummaryPage((item,), total_sources=0, total_nodes=2)

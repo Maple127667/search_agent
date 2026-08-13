@@ -12,6 +12,7 @@ from search_agent.bootstrap import (
     build_container,
 )
 from search_agent.interfaces.http import ApiController, HttpRequest
+from search_agent.ports import ModelTransportError
 
 
 def settings(tmp_path: Path, token: str = "secret") -> AppSettings:
@@ -116,6 +117,23 @@ def test_maps_invalid_requests_and_missing_snapshot(tmp_path: Path) -> None:
     assert wrong_method.status == 404
 
 
+def test_maps_stable_model_transport_error_without_adapter_dependency(tmp_path: Path) -> None:
+    class UnavailableQuery:
+        async def ask(self, command):
+            raise ModelTransportError("model endpoint HTTP 502", status_code=502)
+
+    app_settings = settings(tmp_path, token="")
+    with build_container(app_settings) as container:
+        controller = ApiController(container, app_settings)
+        container.querying = UnavailableQuery()
+        response = asyncio.run(
+            controller.handle(request("/v1/query", {"question": "anything"}, token=""))
+        )
+
+    assert response.status == 502
+    assert response.body == {"error": "model endpoint HTTP 502"}
+
+
 def test_corpus_overview_returns_aggregated_sources(tmp_path: Path) -> None:
     app_settings = settings(tmp_path)
     with build_container(app_settings) as container:
@@ -162,10 +180,10 @@ def test_corpus_overview_returns_aggregated_sources(tmp_path: Path) -> None:
     assert names == ["Handbook", "Runbook"]
 
 
-def test_corpus_overview_deduplicates_same_display_name_from_different_uris(
+def test_corpus_overview_preserves_same_display_name_and_supports_pagination(
     tmp_path: Path,
 ) -> None:
-    """Same file ingested via two URIs (browser upload + local file) collapses."""
+    """Distinct source URIs remain visible even when display names collide."""
     app_settings = settings(tmp_path)
     with build_container(app_settings) as container:
         controller = ApiController(container, app_settings)
@@ -193,12 +211,40 @@ def test_corpus_overview_deduplicates_same_display_name_from_different_uris(
             )
         )
 
-        overview = asyncio.run(controller.handle(request("/v1/corpus/overview", method="GET")))
+        overview = asyncio.run(
+            controller.handle(request("/v1/corpus/overview?offset=0&limit=1", method="GET"))
+        )
+        next_page = asyncio.run(
+            controller.handle(request("/v1/corpus/overview?offset=1&limit=1", method="GET"))
+        )
 
     body = overview.body
-    assert body["total_sources"] == 1
+    assert body["total_sources"] == 2
+    assert body["returned_sources"] == 1
+    assert body["next_offset"] == 1
     names = [s["display_name"] for s in body["sources"]]
     assert names == ["Guide"]
+    assert next_page.body["returned_sources"] == 1
+    assert next_page.body["next_offset"] is None
+
+
+def test_corpus_overview_rejects_invalid_pagination(tmp_path: Path) -> None:
+    app_settings = settings(tmp_path)
+    with build_container(app_settings) as container:
+        controller = ApiController(container, app_settings)
+        non_integer = asyncio.run(
+            controller.handle(request("/v1/corpus/overview?limit=many", method="GET"))
+        )
+        too_large = asyncio.run(
+            controller.handle(request("/v1/corpus/overview?limit=501", method="GET"))
+        )
+        repeated = asyncio.run(
+            controller.handle(request("/v1/corpus/overview?limit=1&limit=2", method="GET"))
+        )
+
+    assert non_integer.status == 422
+    assert too_large.status == 422
+    assert repeated.status == 422
 
 
 def test_corpus_overview_is_unauthorized_without_token(tmp_path: Path) -> None:

@@ -25,5 +25,9 @@ class CorpusOverviewResult:
     active_snapshot_id: str | None
     total_sources: int
     total_nodes: int
+    offset: int
+    limit: int
+    returned_sources: int
+    next_offset: int | None
     sources: tuple[SourceSummary, ...]
 

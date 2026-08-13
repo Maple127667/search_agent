@@ -68,8 +68,8 @@ flowchart TD
 - 具体实现只能在 `bootstrap/container.py` 选择；
 - `interfaces` 只做传输转换和生命周期，不把 HTTP/CLI 形状泄露给应用层。
 
-当前已知边界债务：`interfaces/http/controller.py` 为映射 502 直接导入了 adapter 层的
-`ModelTransportError`。不得新增同类依赖；迁移到稳定的核心错误契约列在路线图 P1。
+模型 transport/protocol 错误由 `ports.errors` 定义稳定语义；adapter 负责产生它们，application
+只对协议/格式错误执行回答修复，interface 只将 transport 不可用映射为 502，不导入具体 adapter。
 
 ## 5. 写入面
 

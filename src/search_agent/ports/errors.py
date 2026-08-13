@@ -16,3 +16,16 @@ class ModelProtocolError(RuntimeError):
     reachable but produced an unusable response, so the repair loop may
     attempt another call rather than bubbling a transport-level error.
     """
+
+
+class ModelTransportError(RuntimeError):
+    """A model port remained unavailable after its bounded transport retries.
+
+    Application services do not repeat this as a format-repair attempt because
+    the adapter already owns retry/backoff. Interfaces may map it to a stable
+    availability status without importing the concrete model adapter.
+    """
+
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code

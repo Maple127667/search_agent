@@ -27,7 +27,7 @@ metadata 中逗号分隔的 tags，以及 source modified time 范围；CLI/HTTP
 
 | Route | 当前实现 | 强项 | 主要成本/限制 |
 | --- | --- | --- | --- |
-| lexical | SQLite FTS5 unicode61 + BM25 | 编号、错误码、原词、专名 | 查询按 token OR，复杂短语语义有限 |
+| lexical | SQLite FTS5 unicode61 + 独立 trigram 视图 | 编号、错误码、原词、专名、中文子串 | 查询分析有界；复杂短语语义有限 |
 | semantic | 一次 query embedding + exact cosine | 同义改写、自然语言 | O(N·d) 全扫描；依赖远程 embedding |
 | structural | title/path/kind 确定性评分 | 章节、工作表、JSON path | 当前扫描 snapshot 全结构行 |
 | memory | memory FTS + salience/confidence/priority 排序 | 用户偏好、历史上下文 | 只有路由判定需要时进入；非 snapshot 数据 |
@@ -38,9 +38,10 @@ deadline。返回候选必须 route 一致、数量不超 limit、rank 不重复
 
 当前路内评分细节：
 
-- lexical 将去重后的 Unicode word tokens 组成 OR 表达式;CJK 连续段(3+ 字)被拆分为
-  3 字滑窗 trigram 后加入表达式,1-2 字短 CJK 走 LIKE 兜底;FTS5 使用 `trigram`
-  tokenizer,BM25 title 权重 2、text 权重 1,并先取 `max(limit × 4, 20)` 供后续过滤;
+- lexical 保留 `unicode61` 精确 token 表，另写同内容 `trigram` 派生表；非 CJK token、CJK
+  trigrams 各自最多 32 个，1–2 字 CJK run 最多 8 个参数化 LIKE pattern；三路各按 BM25/node ID
+  或 node ID 稳定排序，再以路内 rank 权重 `1.0/0.8/0.6` 融合。该边界防止长查询生成无界 SQL，
+  同时保留 `AI`、`V4` 等短编号基线；
 - structural 对每个 query term 依次匹配 title/path/kind，单项权重 2/1/0.5，再除 term 数；
 - semantic 校验 snapshot 的 model/dimensions，解码 float32，计算 exact cosine；
 - SQLite routes 在 hydration 时应用 source/media/tag/modified filters，再将当前结果 min-max
@@ -116,6 +117,9 @@ source bonus，过滤近重复和单来源垄断。`compare` 至少需要两个�
 当前门策略：引用覆盖率必须 100%，最多 12 个 claims，首次失败最多修复 1 次。未知 evidence
 ID、无引用事实声明或非逐字 quote 均不能发布。最终状态：
 
+空 content、非法 JSON/字段等 success-response 协议错误进入这一次修复；HTTP/网络 transport
+错误已经在 adapter 内有界重试，耗尽后直接向 interface 传播为 502，不再当作格式修复重复调用。
+
 | 状态 | 语义 |
 | --- | --- |
 | `answered` | 结构合法且 ClaimGate PASS |
@@ -176,10 +180,10 @@ Embedding、相同金标集的 recall/nDCG、引用、拒答、p95 和 token 消
 
 | 调用 | temperature | output 上限/批量 | 并发/重试 |
 | --- | ---: | --- | --- |
-| Answer | 0 | 8,192 tokens | ClaimGate 允许额外修复 1 次;空响应(ModelProtocolError)同样进入修复 |
+| Answer | 0 | 8,192 tokens | ClaimGate 允许额外修复 1 次；ModelProtocolError 进入修复，transport error 不重复 |
 | Rerank | 0 | `max(256, candidates × 32)` | evidence pool 最多 24；失败回退 |
 | Entity | 0 | `max(512, nodes × 128)` | 32 nodes/batch，最大 4 并发 |
-| Embedding | 不适用 | 64 texts/request，指定 dimensions | vectorizer 最大 4 batch 并发 |
+| Embedding | 不适用 | 默认 64 texts/request；dimensions 字段可关闭发送但仍校验返回 | vectorizer 最大 4 batch 并发 |
 | HTTP transport | 不适用 | 每次 timeout 默认 30 s | 最多 3 attempts，0.25 s 指数退避 |
 | Evaluation | 由真实 workflow 决定 | 默认每 case 1 次 | 最大 4 case 并发；单 case 异常隔离 |
 

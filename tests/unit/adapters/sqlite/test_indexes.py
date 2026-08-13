@@ -137,3 +137,74 @@ def test_fts5_like_fallback_matches_short_cjk() -> None:
         assert len(result) >= 1
         assert result[0].view.node_id == "node-recovery-drill"
         assert result[0].route is RetrievalRoute.LEXICAL
+
+
+def test_fts5_preserves_short_identifiers_and_bounds_long_cjk_queries() -> None:
+    with SqliteDatabase() as database:
+        catalog = SqliteCatalog(database)
+        lexical = SqliteLexicalIndex(database)
+        item_source = source()
+        item_revision = revision(item_source)
+        item_nodes = (
+            KnowledgeNode(
+                "node-identifiers",
+                NodeKind.PARAGRAPH,
+                "AI model V4 uses DB2 for the local catalog.",
+                Locator(
+                    item_source.source_id,
+                    item_revision.revision_id,
+                    item_source.uri,
+                    ("Runtime",),
+                    line_start=1,
+                    line_end=1,
+                ),
+                0,
+            ),
+        )
+        asyncio.run(catalog.commit_ingestion(item_source, item_revision, item_nodes))
+        asyncio.run(lexical.build_snapshot("snapshot-identifiers", item_nodes))
+
+        for query_text in ("AI", "V4", "DB2"):
+            result = asyncio.run(
+                lexical.search(
+                    "snapshot-identifiers", Query(f"q-{query_text}", query_text), 5
+                )
+            )
+            assert [candidate.view.node_id for candidate in result] == ["node-identifiers"]
+
+        long_query = "".join(chr(0x4E00 + offset) for offset in range(1_105))
+        assert (
+            asyncio.run(
+                lexical.search(
+                    "snapshot-identifiers", Query("q-long-cjk", long_query), 5
+                )
+            )
+            == ()
+        )
+
+
+def test_fts5_like_fallback_has_stable_node_id_tie_breaker() -> None:
+    with SqliteDatabase() as database:
+        catalog = SqliteCatalog(database)
+        lexical = SqliteLexicalIndex(database)
+        cjk_source, cjk_revision, _ = _cjk_fixture()
+        cjk_nodes = tuple(
+            KnowledgeNode(
+                node_id,
+                NodeKind.PARAGRAPH,
+                text,
+                Locator(cjk_source.source_id, cjk_revision.revision_id, cjk_source.uri, ()),
+                ordinal,
+            )
+            for ordinal, (node_id, text) in enumerate(
+                (("node-b", "先执行恢复演练"), ("node-a", "再次执行恢复演练"))
+            )
+        )
+        asyncio.run(catalog.commit_ingestion(cjk_source, cjk_revision, cjk_nodes))
+        asyncio.run(lexical.build_snapshot("snapshot-cn", cjk_nodes))
+
+        first = asyncio.run(lexical.search("snapshot-cn", Query("q1", "演练"), 5))
+        second = asyncio.run(lexical.search("snapshot-cn", Query("q2", "演练"), 5))
+
+        assert [candidate.view.node_id for candidate in first] == ["node-a", "node-b"]
+        assert [candidate.view.node_id for candidate in second] == ["node-a", "node-b"]

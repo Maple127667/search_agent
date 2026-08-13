@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from datetime import datetime
 
 from search_agent.domain import KnowledgeNode, Snapshot, Source, SourceRevision
-from search_agent.ports import SourceSummary
+from search_agent.ports import SourceSummary, SourceSummaryPage
 
 from .codec import (
     dump_pairs,
@@ -112,37 +112,45 @@ class SqliteCatalog:
             ).fetchall()
         return tuple(revision_from_row(row) for row in rows)
 
-    async def all_sources(self) -> tuple[SourceSummary, ...]:
-        """Aggregate sources joined with their latest revision and node counts.
+    async def source_summaries(
+        self, snapshot_id: str, offset: int, limit: int
+    ) -> SourceSummaryPage:
+        """Page immutable sources from exactly one published snapshot."""
 
-        Sources sharing the same ``display_name`` are collapsed into one
-        entry (keeping the source with the most recent ``observed_at``), so
-        the listing reflects logical files rather than raw catalog rows that
-        may duplicate when the same file is ingested from different URIs.
-        """
+        if offset < 0 or limit < 1:
+            raise ValueError("source summary page requires non-negative offset and positive limit")
+        current_sources = """WITH current_sources AS (
+            SELECT s.source_id AS source_id,
+                   s.display_name AS display_name,
+                   s.uri AS uri,
+                   s.media_type AS media_type,
+                   r.observed_at AS latest_observed_at,
+                   COUNT(k.node_id) AS node_count
+              FROM snapshot_revisions AS sr
+              JOIN revisions AS r ON r.revision_id = sr.revision_id
+              JOIN sources AS s ON s.source_id = r.source_id
+              LEFT JOIN knowledge_nodes AS k ON k.revision_id = r.revision_id
+             WHERE sr.snapshot_id = ?
+             GROUP BY s.source_id, r.revision_id
+        )"""
         with self._database.read() as connection:
-            rows = connection.execute(
-                """WITH ranked AS (
-                       SELECT s.display_name AS display_name,
-                              s.uri AS uri,
-                              s.media_type AS media_type,
-                              COUNT(k.node_id) AS node_count,
-                              MAX(r.observed_at) AS latest_observed_at,
-                              ROW_NUMBER() OVER (
-                                  PARTITION BY s.display_name
-                                  ORDER BY MAX(r.observed_at) DESC, s.uri
-                              ) AS position
-                         FROM sources AS s
-                         JOIN revisions AS r ON r.source_id = s.source_id
-                         JOIN knowledge_nodes AS k ON k.revision_id = r.revision_id
-                        GROUP BY s.display_name, s.uri, s.media_type
-                   )
-                   SELECT display_name, uri, media_type, node_count, latest_observed_at
-                     FROM ranked
-                    WHERE position = 1
-                    ORDER BY display_name"""
+            totals = connection.execute(
+                current_sources
+                + """ SELECT COUNT(*) AS total_sources,
+                              COALESCE(SUM(node_count), 0) AS total_nodes
+                         FROM current_sources""",
+                (snapshot_id,),
             ).fetchall()
-        return tuple(
+            rows = connection.execute(
+                current_sources
+                + """ SELECT display_name, uri, media_type, node_count,
+                              latest_observed_at
+                         FROM current_sources
+                        ORDER BY display_name, uri, source_id
+                        LIMIT ? OFFSET ?""",
+                (snapshot_id, limit, offset),
+            ).fetchall()
+        items = tuple(
             SourceSummary(
                 display_name=row["display_name"],
                 uri=row["uri"],
@@ -151,6 +159,11 @@ class SqliteCatalog:
                 latest_observed_at=datetime.fromisoformat(row["latest_observed_at"]),
             )
             for row in rows
+        )
+        return SourceSummaryPage(
+            items,
+            total_sources=int(totals[0]["total_sources"]),
+            total_nodes=int(totals[0]["total_nodes"]),
         )
 
     async def nodes_by_ids(self, node_ids: Sequence[str]) -> tuple[KnowledgeNode, ...]:

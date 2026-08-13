@@ -9,6 +9,8 @@ rerank_model = "chat-fast"
 entity_model = "reasoner"
 embedding_model = "ali-text-embedding-v4"
 embedding_dimensions = 1024
+embedding_send_dimensions = true
+embedding_batch_size = 64
 structured_output = "json_object"
 timeout_seconds = 30
 
