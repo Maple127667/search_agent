@@ -21,12 +21,7 @@ ALLOWED_PREFIXES = {
         "search_agent.ports",
     ),
 }
-KNOWN_EXCEPTIONS = {
-    (
-        "src/search_agent/interfaces/http/controller.py",
-        "search_agent.adapters.models",
-    ),
-}
+KNOWN_EXCEPTIONS: set[tuple[str, str]] = set()
 
 
 def test_core_packages_only_import_allowed_layers() -> None:

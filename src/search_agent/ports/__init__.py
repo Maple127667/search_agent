@@ -19,7 +19,7 @@ from .dtos import (
     SourceSummaryPage,
     TokenUsage,
 )
-from .errors import ModelProtocolError
+from .errors import ModelProtocolError, ModelTransportError
 from .models import (
     EmbedderPort,
     EntityExtractorPort,
@@ -71,6 +71,7 @@ __all__ = [
     "ModelRequest",
     "ModelResponse",
     "ModelRole",
+    "ModelTransportError",
     "RerankerPort",
     "SnapshotCatalogPort",
     "SnapshotPublicationPort",

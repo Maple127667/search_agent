@@ -41,6 +41,7 @@ Domain 类型使用 `@dataclass(frozen=True, slots=True)`；构造即验证。�
 | 文件 | 能力边界 |
 | --- | --- |
 | `models.py` | `ExtractorPort`、`EmbedderPort`、`RerankerPort`、`LanguageModelPort`、`EntityExtractorPort` |
+| `errors.py` | 模型 transport 不可用与 success payload 协议错误的稳定跨层语义 |
 | `storage.py` | 来源/快照/知识目录、词法/结构/向量索引、记忆、图、投影和发布端口 |
 | `ops.py` | UTC 时钟、单调计时器、领域事件和持久任务队列 |
 | `dtos.py` | 提取块、Embedding、图边、实体投影、模型消息/响应、事件、任务、来源分页 |

@@ -216,7 +216,8 @@ Content-Type: application/json
 }
 ```
 
-没有 active snapshot 返回 409。模型网关传输错误返回 502。回答状态见 query pipeline；调用方
+没有 active snapshot 返回 409。模型网关在 adapter 的有界重试后仍传输失败返回 502，不进入
+回答格式修复。回答状态见 query pipeline；调用方
 必须展示 evidence 与 Locator，不能只展示 answer text。
 
 ### 6.4 Memory
@@ -290,7 +291,7 @@ active snapshot 时返回 `total_sources: 0`、`next_offset: null` 和 `sources:
 | 409 | 没有 active snapshot |
 | 413 | server 在读取前拒绝超大 body |
 | 422 | 类型、枚举、Base64、命令或提取输入非法 |
-| 502 | 模型 transport 失败 |
+| 502 | 模型 transport 在有界重试后仍失败；协议/格式错误由回答门修复或拒答 |
 | 500 | 其他 RuntimeError，以通用消息隐藏内部细节 |
 
 ## 7. 备份、恢复与升级

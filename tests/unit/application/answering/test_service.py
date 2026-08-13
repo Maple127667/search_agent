@@ -1,5 +1,7 @@
 import asyncio
 
+import pytest
+
 from search_agent.application.answering import (
     AnsweringService,
     AnswerParser,
@@ -10,6 +12,7 @@ from search_agent.application.answering import (
 )
 from search_agent.application.evidence import EvidenceReadiness
 from search_agent.domain import GateStatus, Query
+from search_agent.ports import ModelTransportError
 
 from .fakes import ModelStub, ProtocolErrorStub, prepared
 
@@ -117,3 +120,22 @@ def test_repeated_empty_model_response_is_safely_refused() -> None:
     assert result.status is AnswerStatus.REFUSED
     assert result.attempts == 2
     assert result.gate.status is GateStatus.REFUSE
+
+
+def test_transport_failure_is_not_repeated_as_format_repair() -> None:
+    class UnavailableModel:
+        model_id = "unavailable"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def complete(self, request):
+            self.calls += 1
+            raise ModelTransportError("model endpoint HTTP 502", status_code=502)
+
+    model = UnavailableModel()
+    command = GenerateAnswer(Query("q1", "Recovery?"), prepared())
+
+    with pytest.raises(ModelTransportError, match="502"):
+        asyncio.run(service(model).generate(command))
+    assert model.calls == 1

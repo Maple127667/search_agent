@@ -9,7 +9,6 @@ import json
 from collections.abc import Mapping
 from uuid import uuid4
 
-from search_agent.adapters.models import ModelTransportError
 from search_agent.application.corpus import BrowseCorpus, UpdateCorpus
 from search_agent.application.ingestion import IngestSource
 from search_agent.application.memory import Remember
@@ -19,6 +18,7 @@ from search_agent.bootstrap import ApplicationContainer, AppSettings
 from search_agent.domain import MemoryKind, MemoryProvenance, Query, QueryIntent, SourceKind
 from search_agent.interfaces.serialization import to_primitive
 from search_agent.interfaces.workers import Worker
+from search_agent.ports import ModelTransportError
 
 from .types import HttpRequest, HttpResponse
 

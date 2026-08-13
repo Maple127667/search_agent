@@ -12,6 +12,7 @@ from search_agent.bootstrap import (
     build_container,
 )
 from search_agent.interfaces.http import ApiController, HttpRequest
+from search_agent.ports import ModelTransportError
 
 
 def settings(tmp_path: Path, token: str = "secret") -> AppSettings:
@@ -114,6 +115,23 @@ def test_maps_invalid_requests_and_missing_snapshot(tmp_path: Path) -> None:
     assert no_snapshot.status == 409
     assert missing.status == 404
     assert wrong_method.status == 404
+
+
+def test_maps_stable_model_transport_error_without_adapter_dependency(tmp_path: Path) -> None:
+    class UnavailableQuery:
+        async def ask(self, command):
+            raise ModelTransportError("model endpoint HTTP 502", status_code=502)
+
+    app_settings = settings(tmp_path, token="")
+    with build_container(app_settings) as container:
+        controller = ApiController(container, app_settings)
+        container.querying = UnavailableQuery()
+        response = asyncio.run(
+            controller.handle(request("/v1/query", {"question": "anything"}, token=""))
+        )
+
+    assert response.status == 502
+    assert response.body == {"error": "model endpoint HTTP 502"}
 
 
 def test_corpus_overview_returns_aggregated_sources(tmp_path: Path) -> None:

@@ -117,6 +117,9 @@ source bonus，过滤近重复和单来源垄断。`compare` 至少需要两个�
 当前门策略：引用覆盖率必须 100%，最多 12 个 claims，首次失败最多修复 1 次。未知 evidence
 ID、无引用事实声明或非逐字 quote 均不能发布。最终状态：
 
+空 content、非法 JSON/字段等 success-response 协议错误进入这一次修复；HTTP/网络 transport
+错误已经在 adapter 内有界重试，耗尽后直接向 interface 传播为 502，不再当作格式修复重复调用。
+
 | 状态 | 语义 |
 | --- | --- |
 | `answered` | 结构合法且 ClaimGate PASS |
@@ -177,7 +180,7 @@ Embedding、相同金标集的 recall/nDCG、引用、拒答、p95 和 token 消
 
 | 调用 | temperature | output 上限/批量 | 并发/重试 |
 | --- | ---: | --- | --- |
-| Answer | 0 | 8,192 tokens | ClaimGate 允许额外修复 1 次;空响应(ModelProtocolError)同样进入修复 |
+| Answer | 0 | 8,192 tokens | ClaimGate 允许额外修复 1 次；ModelProtocolError 进入修复，transport error 不重复 |
 | Rerank | 0 | `max(256, candidates × 32)` | evidence pool 最多 24；失败回退 |
 | Entity | 0 | `max(512, nodes × 128)` | 32 nodes/batch，最大 4 并发 |
 | Embedding | 不适用 | 64 texts/request，指定 dimensions | vectorizer 最大 4 batch 并发 |

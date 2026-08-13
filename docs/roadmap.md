@@ -43,13 +43,6 @@ flowchart LR
 - **完成**：disable 从下一 snapshot 排除但可恢复；delete 有审计/派生清理；浏览器来源可重建或 UI
   明确选择“不保存原件”；备份恢复测试覆盖。
 
-### R0-4 错误契约边界修复
-
-- **状态**：PLANNED
-- **当前问题**：HTTP controller 直接依赖 adapter `ModelTransportError`；
-- **方向**：核心可用性错误或 application 结果语义，adapter 转换，interface 只映射稳定错误；
-- **完成**：删除 dependency test 的唯一 exception，HTTP 502 行为不变。
-
 ### R0-5 派生版本签名与强制重建
 
 - **状态**：PLANNED
