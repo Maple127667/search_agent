@@ -15,8 +15,10 @@ from .dtos import (
     ModelRequest,
     ModelResponse,
     ModelRole,
+    SourceSummary,
     TokenUsage,
 )
+from .errors import ModelProtocolError
 from .models import (
     EmbedderPort,
     EntityExtractorPort,
@@ -64,6 +66,7 @@ __all__ = [
     "MemoryPage",
     "MemoryStorePort",
     "ModelMessage",
+    "ModelProtocolError",
     "ModelRequest",
     "ModelResponse",
     "ModelRole",
@@ -71,6 +74,7 @@ __all__ = [
     "SnapshotCatalogPort",
     "SnapshotPublicationPort",
     "SourceCatalogPort",
+    "SourceSummary",
     "StructuralIndexPort",
     "TimerPort",
     "TokenUsage",

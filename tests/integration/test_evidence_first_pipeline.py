@@ -127,6 +127,7 @@ def test_full_pipeline_is_cited_stable_and_retains_incremental_sources(tmp_path:
             catalog,
             indexing,
             SqliteJobQueue(database, clock),
+            publication,
             graph_enabled=False,
         )
         retrieval = RetrievalService(

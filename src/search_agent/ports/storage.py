@@ -15,7 +15,7 @@ from search_agent.domain import (
     SourceRevision,
 )
 
-from .dtos import EmbeddedNode, Embedding, EntityProjection, GraphEdge, MemoryPage
+from .dtos import EmbeddedNode, Embedding, EntityProjection, GraphEdge, MemoryPage, SourceSummary
 
 
 @runtime_checkable
@@ -33,6 +33,8 @@ class SourceCatalogPort(Protocol):
     async def nodes_by_revision(self, revision_id: str) -> tuple[KnowledgeNode, ...]: ...
 
     async def latest_revisions(self) -> tuple[SourceRevision, ...]: ...
+
+    async def all_sources(self) -> tuple[SourceSummary, ...]: ...
 
 
 @runtime_checkable

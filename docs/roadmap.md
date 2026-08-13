@@ -79,10 +79,10 @@ flowchart LR
 
 ### R1-2 领域分词与 lexical 查询分析
 
-- **状态**：PLANNED
-- **当前问题**：FTS unicode61 + OR 是可靠基线，但领域缩写、中文边界和短语未针对真实数据优化；
-- **方向**：从错误分析产生 phrase、identifier、CJK 和同义词策略；保留原词路线作基线；
-- **完成**：编号类不退化，中文/领域类别 Recall/nDCG 有明确提升。
+- **状态**：IN PROGRESS（CJK 子串匹配已落地:trigram tokenizer + 3 字滑窗拆分 + LIKE 兜底）
+- **当前问题**：trigram 已覆盖中文 3+ 字子串与 1-2 字短词兜底,但领域缩写、短语边界和同义词仍未针对真实数据优化;
+- **方向**：从错误分析产生 phrase、identifier、CJK 和同义词策略;保留原词路线作基线;
+- **完成**：编号类不退化,中文/领域类别 Recall/nDCG 有明确提升。
 
 ### R1-3 Parent/Child 与上下文检索
 

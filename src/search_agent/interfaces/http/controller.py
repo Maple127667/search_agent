@@ -33,6 +33,9 @@ class ApiController:
             return HttpResponse(401, {"error": "unauthorized"})
         if request.method == "GET" and request.path == "/health":
             return HttpResponse(200, {"status": "ok"})
+        if request.method == "GET" and request.path == "/v1/corpus/overview":
+            overview = await self._container.corpus.overview()
+            return HttpResponse(200, to_primitive(overview))
         if request.method != "POST":
             return HttpResponse(404, {"error": "route not found"})
         try:

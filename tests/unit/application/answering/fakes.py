@@ -6,7 +6,7 @@ from search_agent.application.evidence import (
     PreparedEvidence,
 )
 from search_agent.domain import Evidence, EvidenceView, Locator, RetrievalRoute
-from search_agent.ports import ModelRequest, ModelResponse, TokenUsage
+from search_agent.ports import ModelProtocolError, ModelRequest, ModelResponse, TokenUsage
 
 
 def prepared(readiness: EvidenceReadiness = EvidenceReadiness.READY) -> PreparedEvidence:
@@ -45,4 +45,35 @@ class ModelStub:
             self.model_id,
             TokenUsage(input_tokens=10, output_tokens=5),
         )
+
+
+class ProtocolErrorStub:
+    """Model stub that raises ``ModelProtocolError`` on selected calls.
+
+    ``error_on_calls`` is a set of 1-based attempt numbers that should raise.
+    All other calls delegate to ``fallback`` for a normal response.
+    """
+
+    model_id = "answer-test"
+
+    def __init__(
+        self,
+        fallback: ModelStub,
+        *,
+        error_on_calls: frozenset[int],
+    ) -> None:
+        self._fallback = fallback
+        self._error_on_calls = error_on_calls
+        self.requests: list[ModelRequest] = []
+
+    @property
+    def fallback_requests(self) -> list[ModelRequest]:
+        return self._fallback.requests
+
+    async def complete(self, request: ModelRequest) -> ModelResponse:
+        self.requests.append(request)
+        attempt = len(self.requests)
+        if attempt in self._error_on_calls:
+            raise ModelProtocolError("chat response message contains no text")
+        return await self._fallback.complete(request)
 

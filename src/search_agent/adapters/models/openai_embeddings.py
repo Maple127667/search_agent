@@ -16,6 +16,7 @@ class EmbeddingModelConfig:
     model_id: str
     dimensions: int
     batch_size: int = 64
+    send_dimensions: bool = True
 
     def __post_init__(self) -> None:
         if not self.model_id.strip():
@@ -44,15 +45,14 @@ class OpenAICompatibleEmbedder:
         output: list[Embedding] = []
         for offset in range(0, len(values), self._config.batch_size):
             batch = values[offset : offset + self._config.batch_size]
-            response = await self._transport.post(
-                "embeddings",
-                {
-                    "model": self.model_id,
-                    "input": list(batch),
-                    "dimensions": self.dimensions,
-                    "encoding_format": "float",
-                },
-            )
+            payload: dict[str, object] = {
+                "model": self.model_id,
+                "input": list(batch),
+                "encoding_format": "float",
+            }
+            if self._config.send_dimensions:
+                payload["dimensions"] = self.dimensions
+            response = await self._transport.post("embeddings", payload)
             output.extend(self._parse(response.get("data"), len(batch)))
         return tuple(output)
 

@@ -99,3 +99,27 @@ def test_returns_only_latest_revision_for_each_source() -> None:
         asyncio.run(catalog.commit_ingestion(item_source, second, second_nodes))
 
         assert asyncio.run(catalog.latest_revisions()) == (second,)
+
+
+def test_all_sources_aggregates_node_counts_and_orders_by_display_name() -> None:
+    with SqliteDatabase() as database:
+        catalog = SqliteCatalog(database)
+        item_source = source()
+        item_revision = revision(item_source)
+        item_nodes = nodes(item_source, item_revision)
+        asyncio.run(catalog.commit_ingestion(item_source, item_revision, item_nodes))
+
+        summary = asyncio.run(catalog.all_sources())
+
+    assert len(summary) == 1
+    entry = summary[0]
+    assert entry.display_name == "Example handbook"
+    assert entry.uri == item_source.uri
+    assert entry.node_count == len(item_nodes)
+    assert entry.latest_observed_at == item_revision.observed_at
+
+
+def test_all_sources_is_empty_for_fresh_database() -> None:
+    with SqliteDatabase() as database:
+        catalog = SqliteCatalog(database)
+        assert asyncio.run(catalog.all_sources()) == ()

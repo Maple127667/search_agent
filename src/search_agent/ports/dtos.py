@@ -275,3 +275,21 @@ class MemoryPage:
                 "next_cursor",
                 _non_blank(self.next_cursor, "next_cursor"),
             )
+
+
+@dataclass(frozen=True, slots=True)
+class SourceSummary:
+    """Aggregated view of one source for corpus overview listings."""
+
+    display_name: str
+    uri: str
+    media_type: str
+    node_count: int
+    latest_observed_at: datetime
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "display_name", _non_blank(self.display_name, "display_name"))
+        object.__setattr__(self, "uri", _non_blank(self.uri, "uri"))
+        object.__setattr__(self, "media_type", _non_blank(self.media_type, "media_type"))
+        if self.node_count < 0:
+            raise ValueError("node_count must be non-negative")

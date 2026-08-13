@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Sequence
+from datetime import datetime
 
 from search_agent.domain import KnowledgeNode, Snapshot, Source, SourceRevision
+from search_agent.ports import SourceSummary
 
 from .codec import (
     dump_pairs,
@@ -109,6 +111,47 @@ class SqliteCatalog:
                    ORDER BY current.source_id"""
             ).fetchall()
         return tuple(revision_from_row(row) for row in rows)
+
+    async def all_sources(self) -> tuple[SourceSummary, ...]:
+        """Aggregate sources joined with their latest revision and node counts.
+
+        Sources sharing the same ``display_name`` are collapsed into one
+        entry (keeping the source with the most recent ``observed_at``), so
+        the listing reflects logical files rather than raw catalog rows that
+        may duplicate when the same file is ingested from different URIs.
+        """
+        with self._database.read() as connection:
+            rows = connection.execute(
+                """WITH ranked AS (
+                       SELECT s.display_name AS display_name,
+                              s.uri AS uri,
+                              s.media_type AS media_type,
+                              COUNT(k.node_id) AS node_count,
+                              MAX(r.observed_at) AS latest_observed_at,
+                              ROW_NUMBER() OVER (
+                                  PARTITION BY s.display_name
+                                  ORDER BY MAX(r.observed_at) DESC, s.uri
+                              ) AS position
+                         FROM sources AS s
+                         JOIN revisions AS r ON r.source_id = s.source_id
+                         JOIN knowledge_nodes AS k ON k.revision_id = r.revision_id
+                        GROUP BY s.display_name, s.uri, s.media_type
+                   )
+                   SELECT display_name, uri, media_type, node_count, latest_observed_at
+                     FROM ranked
+                    WHERE position = 1
+                    ORDER BY display_name"""
+            ).fetchall()
+        return tuple(
+            SourceSummary(
+                display_name=row["display_name"],
+                uri=row["uri"],
+                media_type=row["media_type"],
+                node_count=int(row["node_count"]),
+                latest_observed_at=datetime.fromisoformat(row["latest_observed_at"]),
+            )
+            for row in rows
+        )
 
     async def nodes_by_ids(self, node_ids: Sequence[str]) -> tuple[KnowledgeNode, ...]:
         if not node_ids:

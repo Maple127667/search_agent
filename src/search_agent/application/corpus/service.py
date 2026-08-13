@@ -8,10 +8,10 @@ from typing import Protocol
 from search_agent.application.indexing import BuildIndex, IndexBuildResult
 from search_agent.application.ingestion import IngestionResult, IngestSource
 from search_agent.domain import stable_id
-from search_agent.ports import Job, JobQueuePort, SourceCatalogPort
+from search_agent.ports import Job, JobQueuePort, SnapshotPublicationPort, SourceCatalogPort
 
 from .commands import UpdateCorpus
-from .results import CorpusUpdateResult
+from .results import CorpusOverviewResult, CorpusUpdateResult
 
 
 class IngestionUseCase(Protocol):
@@ -29,6 +29,7 @@ class CorpusService:
         catalog: SourceCatalogPort,
         indexing: IndexBuildUseCase,
         jobs: JobQueuePort,
+        publication: SnapshotPublicationPort,
         *,
         graph_enabled: bool,
     ) -> None:
@@ -36,6 +37,7 @@ class CorpusService:
         self._catalog = catalog
         self._indexing = indexing
         self._jobs = jobs
+        self._publication = publication
         self._graph_enabled = graph_enabled
 
     async def update(self, command: UpdateCorpus) -> CorpusUpdateResult:
@@ -63,3 +65,19 @@ class CorpusService:
                 )
             )
         return CorpusUpdateResult(tuple(ingestions), indexed, graph_job_id)
+
+    async def overview(self) -> CorpusOverviewResult:
+        """Return a read-only corpus listing for internal/ops browsing.
+
+        Delegates to the catalog to enumerate all sources aggregated by
+        display name, and to the publication port for the active snapshot.
+        """
+        sources = await self._catalog.all_sources()
+        active_snapshot_id = await self._publication.active_snapshot_id()
+        total_nodes = sum(item.node_count for item in sources)
+        return CorpusOverviewResult(
+            active_snapshot_id=active_snapshot_id,
+            total_sources=len(sources),
+            total_nodes=total_nodes,
+            sources=sources,
+        )

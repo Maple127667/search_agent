@@ -38,9 +38,9 @@ deadline。返回候选必须 route 一致、数量不超 limit、rank 不重复
 
 当前路内评分细节：
 
-- lexical 将去重后的 Unicode word tokens 组成 OR 表达式；FTS5 使用
-  `unicode61 remove_diacritics 2`，BM25 title 权重 2、text 权重 1，并先取
-  `max(limit × 4, 20)` 供后续过滤；
+- lexical 将去重后的 Unicode word tokens 组成 OR 表达式;CJK 连续段(3+ 字)被拆分为
+  3 字滑窗 trigram 后加入表达式,1-2 字短 CJK 走 LIKE 兜底;FTS5 使用 `trigram`
+  tokenizer,BM25 title 权重 2、text 权重 1,并先取 `max(limit × 4, 20)` 供后续过滤;
 - structural 对每个 query term 依次匹配 title/path/kind，单项权重 2/1/0.5，再除 term 数；
 - semantic 校验 snapshot 的 model/dimensions，解码 float32，计算 exact cosine；
 - SQLite routes 在 hydration 时应用 source/media/tag/modified filters，再将当前结果 min-max
@@ -176,7 +176,7 @@ Embedding、相同金标集的 recall/nDCG、引用、拒答、p95 和 token 消
 
 | 调用 | temperature | output 上限/批量 | 并发/重试 |
 | --- | ---: | --- | --- |
-| Answer | 0 | 2,048 tokens | ClaimGate 允许额外修复 1 次 |
+| Answer | 0 | 8,192 tokens | ClaimGate 允许额外修复 1 次;空响应(ModelProtocolError)同样进入修复 |
 | Rerank | 0 | `max(256, candidates × 32)` | evidence pool 最多 24；失败回退 |
 | Entity | 0 | `max(512, nodes × 128)` | 32 nodes/batch，最大 4 并发 |
 | Embedding | 不适用 | 64 texts/request，指定 dimensions | vectorizer 最大 4 batch 并发 |
