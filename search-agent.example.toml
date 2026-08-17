@@ -25,6 +25,14 @@ rerank = true
 per_route_limit = 24
 final_limit = 10
 max_latency_ms = 2000
+query_expansion = false
+intent_classification = false
+intent_timeout_ms = 2000
+rerank_retrieval_weight = 0.3
+rerank_timeout_ms = 10000
+
+[segmentation]
+jieba_dict_path = ""
 
 [server]
 host = "127.0.0.1"

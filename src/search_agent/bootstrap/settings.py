@@ -71,10 +71,39 @@ class RetrievalSettings:
     per_route_limit: int = 24
     final_limit: int = 10
     max_latency_ms: int = 2_000
+    evidence_max_per_source: int = 3
+    fusion_rrf_k: int = 60
+    fusion_structural_weight: float = 0.8
+    query_expansion: bool = False
+    intent_classification: bool = False
+    intent_timeout_ms: int = 2_000
+    rerank_retrieval_weight: float = 0.3
+    rerank_timeout_ms: int = 10_000
 
     def __post_init__(self) -> None:
         if min(self.per_route_limit, self.final_limit, self.max_latency_ms) < 1:
             raise ConfigurationError("retrieval limits and latency must be positive")
+        if self.evidence_max_per_source < 1:
+            raise ConfigurationError("evidence_max_per_source must be positive")
+        if self.fusion_rrf_k < 1:
+            raise ConfigurationError("fusion_rrf_k must be positive")
+        if self.fusion_structural_weight <= 0:
+            raise ConfigurationError("fusion_structural_weight must be positive")
+        if not 0.0 <= self.rerank_retrieval_weight <= 1.0:
+            raise ConfigurationError("rerank_retrieval_weight must be between 0 and 1")
+        if self.rerank_timeout_ms < 1:
+            raise ConfigurationError("rerank_timeout_ms must be positive")
+        if self.intent_timeout_ms < 1:
+            raise ConfigurationError("intent_timeout_ms must be positive")
+
+
+@dataclass(frozen=True, slots=True)
+class SegmentationSettings:
+    jieba_dict_path: str = ""
+
+    def __post_init__(self) -> None:
+        # Empty string is valid (means no custom dict); non-empty must be a path
+        pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +131,7 @@ class AppSettings:
     models: ModelSettings
     features: FeatureSettings = FeatureSettings()
     retrieval: RetrievalSettings = RetrievalSettings()
+    segmentation: SegmentationSettings = SegmentationSettings()
     server: ServerSettings = ServerSettings()
 
 
@@ -122,9 +152,35 @@ def load_settings(
     models = _table(raw, "models")
     features = _table(raw, "features", required=False)
     retrieval = _table(raw, "retrieval", required=False)
+    segmentation_table = _table(raw, "segmentation", required=False)
     server = _table(raw, "server", required=False)
     api_key_env = _string(models, "api_key_env", "SEARCH_AGENT_API_KEY")
     api_key = environment.get("SEARCH_AGENT_API_KEY") or environment.get(api_key_env, "")
+    query_expansion_env = _environment_bool(
+        environment,
+        "SEARCH_AGENT_QUERY_EXPANSION",
+        _boolean(retrieval, "query_expansion", False),
+    )
+    rerank_weight_env = _environment_number(
+        environment,
+        "SEARCH_AGENT_RERANK_RETRIEVAL_WEIGHT",
+        _number(retrieval, "rerank_retrieval_weight", 0.3),
+    )
+    rerank_timeout_env = _environment_int(
+        environment,
+        "SEARCH_AGENT_RERANK_TIMEOUT_MS",
+        _integer(retrieval, "rerank_timeout_ms", 10_000),
+    )
+    intent_classification_env = _environment_bool(
+        environment,
+        "SEARCH_AGENT_INTENT_CLASSIFICATION",
+        _boolean(retrieval, "intent_classification", False),
+    )
+    intent_timeout_env = _environment_int(
+        environment,
+        "SEARCH_AGENT_INTENT_TIMEOUT_MS",
+        _integer(retrieval, "intent_timeout_ms", 2_000),
+    )
     return AppSettings(
         storage=StorageSettings(
             environment.get(
@@ -184,6 +240,17 @@ def load_settings(
             per_route_limit=_integer(retrieval, "per_route_limit", 24),
             final_limit=_integer(retrieval, "final_limit", 10),
             max_latency_ms=_integer(retrieval, "max_latency_ms", 2_000),
+            evidence_max_per_source=_integer(retrieval, "evidence_max_per_source", 3),
+            fusion_rrf_k=_integer(retrieval, "fusion_rrf_k", 60),
+            fusion_structural_weight=_number(retrieval, "fusion_structural_weight", 0.8),
+            query_expansion=query_expansion_env,
+            intent_classification=intent_classification_env,
+            intent_timeout_ms=intent_timeout_env,
+            rerank_retrieval_weight=rerank_weight_env,
+            rerank_timeout_ms=rerank_timeout_env,
+        ),
+        segmentation=SegmentationSettings(
+            jieba_dict_path=_string(segmentation_table, "jieba_dict_path", "")
         ),
         server=ServerSettings(
             host=environment.get("SEARCH_AGENT_HTTP_HOST", _string(server, "host", "127.0.0.1")),
@@ -243,6 +310,16 @@ def _environment_int(
         return default if value is None else int(value)
     except ValueError as error:
         raise ConfigurationError(f"{key} must be an integer") from error
+
+
+def _environment_number(
+    environment: Mapping[str, str], key: str, default: float
+) -> float:
+    value = environment.get(key)
+    try:
+        return default if value is None else float(value)
+    except ValueError as error:
+        raise ConfigurationError(f"{key} must be a number") from error
 
 
 def _environment_bool(

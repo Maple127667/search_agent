@@ -10,6 +10,7 @@ from .errors import (
 )
 from .fusion import FusionPolicy, ReciprocalRankFusion
 from .graph import GraphExpander
+from .intent import IntentClassification, LLMIntentClassifier
 from .results import FusedCandidate, RetrievalResult, RouteDiagnostic, RouteStatus
 from .router import QueryRouter, RoutingPolicy
 from .routes import LexicalRecall, MemoryRecall, RecallRoute, SemanticRecall, StructuralRecall
@@ -19,6 +20,8 @@ __all__ = [
     "FusedCandidate",
     "FusionPolicy",
     "GraphExpander",
+    "IntentClassification",
+    "LLMIntentClassifier",
     "LexicalRecall",
     "MemoryRecall",
     "NoActiveSnapshotError",

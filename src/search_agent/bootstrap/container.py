@@ -23,6 +23,7 @@ from search_agent.adapters.models import (
     UrllibJsonTransport,
 )
 from search_agent.adapters.runtime import SystemClock, SystemTimer
+from search_agent.adapters.segmentation import JiebaSegmenter
 from search_agent.adapters.sqlite import (
     SqliteCatalog,
     SqliteDatabase,
@@ -49,7 +50,13 @@ from search_agent.application.evaluation import (
     QueryWorkflowTarget,
     ReportBuilder,
 )
-from search_agent.application.evidence import EvidenceReranker, EvidenceSelector, EvidenceService
+from search_agent.application.evidence import (
+    EvidencePolicy,
+    EvidenceReranker,
+    EvidenceSelector,
+    EvidenceService,
+    RerankPolicy,
+)
 from search_agent.application.graph import EntityGraphBuilder, GraphService
 from search_agent.application.indexing import IndexingService, NodeVectorizer
 from search_agent.application.ingestion import (
@@ -61,6 +68,7 @@ from search_agent.application.maintenance import MaintenanceService
 from search_agent.application.memory import MemoryService
 from search_agent.application.querying import QueryWorkflow
 from search_agent.application.retrieval import (
+    FusionPolicy,
     GraphExpander,
     LexicalRecall,
     MemoryRecall,
@@ -102,12 +110,17 @@ class ApplicationContainer:
 
 def build_container(settings: AppSettings) -> ApplicationContainer:
     database = SqliteDatabase(settings.storage.database_path)
+    if settings.segmentation.jieba_dict_path:
+        import jieba  # type: ignore[import-untyped]
+
+        jieba.load_userdict(settings.segmentation.jieba_dict_path)
+    segmenter = JiebaSegmenter()
     catalog = SqliteCatalog(database)
     publication = SqliteSnapshotPublication(database)
-    lexical = SqliteLexicalIndex(database)
-    structural = SqliteStructuralIndex(database)
+    lexical = SqliteLexicalIndex(database, segmenter)
+    structural = SqliteStructuralIndex(database, segmenter)
     vector = SqliteVectorIndex(database)
-    memory_store = SqliteMemoryStore(database)
+    memory_store = SqliteMemoryStore(database, segmenter)
     graph_store = SqliteGraphStore(database)
     projections = SqliteEntityProjectionStore(database)
     clock = SystemClock()
@@ -138,6 +151,24 @@ def build_container(settings: AppSettings) -> ApplicationContainer:
             send_dimensions=settings.models.embedding_send_dimensions,
         ),
     )
+
+    query_expander = None
+    if settings.retrieval.query_expansion:
+        from search_agent.application.retrieval.expansion import QueryExpander
+
+        query_expander = QueryExpander(
+            answer_model,
+            timeout_ms=settings.retrieval.max_latency_ms,
+        )
+
+    intent_classifier = None
+    if settings.retrieval.intent_classification:
+        from search_agent.application.retrieval.intent import LLMIntentClassifier
+
+        intent_classifier = LLMIntentClassifier(
+            answer_model,
+            timeout_ms=settings.retrieval.intent_timeout_ms,
+        )
 
     ingestion = IngestionService(
         catalog,
@@ -189,9 +220,17 @@ def build_container(settings: AppSettings) -> ApplicationContainer:
         publication,
         routes,
         router,
-        ReciprocalRankFusion(),
+        ReciprocalRankFusion(
+            FusionPolicy.with_overrides(
+                settings.retrieval.fusion_rrf_k,
+                settings.retrieval.fusion_structural_weight,
+            )
+        ),
         timer,
         graph=graph_expander,
+        expander=query_expander,
+        catalog=catalog,
+        intent_classifier=intent_classifier,
     )
     reranker = None
     if settings.features.rerank:
@@ -203,7 +242,24 @@ def build_container(settings: AppSettings) -> ApplicationContainer:
             ),
         )
         reranker = StructuredModelReranker(rerank_model)
-    evidence = EvidenceService(EvidenceReranker(reranker), EvidenceSelector())
+    from search_agent.application.evidence import RelevanceGate
+    relevance_gate = RelevanceGate(
+        answer_model,
+        timeout_ms=settings.retrieval.rerank_timeout_ms,
+    )
+    evidence = EvidenceService(
+        EvidenceReranker(
+            reranker,
+            RerankPolicy(
+                retrieval_weight=settings.retrieval.rerank_retrieval_weight,
+                timeout_ms=settings.retrieval.rerank_timeout_ms,
+            ),
+        ),
+        EvidenceSelector(
+            EvidencePolicy(max_per_source=settings.retrieval.evidence_max_per_source)
+        ),
+        relevance_gate,
+    )
     answering = AnsweringService(
         answer_model,
         AnswerPromptBuilder(),

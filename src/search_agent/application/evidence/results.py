@@ -33,6 +33,8 @@ class EvidenceDiagnostics:
     source_limited: int = 0
     reranked: bool = False
     rerank_error: str | None = None
+    relevance_filtered: int = 0
+    relevance_error: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

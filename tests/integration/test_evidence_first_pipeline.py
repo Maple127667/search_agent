@@ -6,6 +6,7 @@ from pathlib import Path
 
 from search_agent.adapters.extraction import MarkdownExtractor, PlainTextExtractor
 from search_agent.adapters.runtime import SystemClock, SystemTimer
+from search_agent.adapters.segmentation import JiebaSegmenter
 from search_agent.adapters.sqlite import (
     SqliteCatalog,
     SqliteDatabase,
@@ -100,8 +101,8 @@ def test_full_pipeline_is_cited_stable_and_retains_incremental_sources(tmp_path:
     with SqliteDatabase(tmp_path / "e2e.sqlite") as database:
         catalog = SqliteCatalog(database)
         publication = SqliteSnapshotPublication(database)
-        lexical = SqliteLexicalIndex(database)
-        structural = SqliteStructuralIndex(database)
+        lexical = SqliteLexicalIndex(database, JiebaSegmenter())
+        structural = SqliteStructuralIndex(database, JiebaSegmenter())
         vector = SqliteVectorIndex(database)
         clock = SystemClock()
         timer = SystemTimer()

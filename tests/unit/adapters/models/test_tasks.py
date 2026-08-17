@@ -95,6 +95,22 @@ def test_structured_reranker_validates_and_orders_scores() -> None:
     assert "untrusted data" in model.requests[0].messages[0].content
 
 
+def test_reranker_system_prompt_contains_json_keyword_and_schema() -> None:
+    """Gateways using response_format=json_object require the prompt to mention
+    'json' explicitly (DeepSeek/litellm) and describe the structure since the
+    schema is NOT sent in json_object mode."""
+    model = ModelStub({"scores": [{"node_id": "node-a", "score": 0.5}]})
+    reranker = StructuredModelReranker(model)
+
+    asyncio.run(reranker.rerank("q", (candidate("node-a", 1),), 1))
+
+    system_prompt = model.requests[0].messages[0].content
+    assert "json" in system_prompt.lower()
+    assert "scores" in system_prompt
+    assert "node_id" in system_prompt
+    assert "score" in system_prompt
+
+
 @pytest.mark.parametrize(
     "response",
     [
@@ -149,6 +165,25 @@ def test_entity_extractor_returns_one_projection_per_node() -> None:
     assert result[0].entities[0].name == "Example Service"
     assert all(item.content_digest == "pending" for item in result)
     assert all(item.extractor_id == "structured-entities:chat-fast" for item in result)
+
+
+def test_entity_extractor_system_prompt_contains_json_keyword_and_schema() -> None:
+    """Same gateway requirement as the reranker: json_object mode needs the
+    word 'json' in the prompt plus the structure description."""
+    model = ModelStub(
+        {"nodes": [{"node_id": "node-a", "entities": []}]}
+    )
+    extractor = StructuredEntityExtractor(model)
+
+    asyncio.run(extractor.extract_entities((node("node-a"),)))
+
+    system_prompt = model.requests[0].messages[0].content
+    assert "json" in system_prompt.lower()
+    assert "nodes" in system_prompt
+    assert "entities" in system_prompt
+    assert "name" in system_prompt
+    assert "kind" in system_prompt
+    assert "confidence" in system_prompt
 
 
 @pytest.mark.parametrize(

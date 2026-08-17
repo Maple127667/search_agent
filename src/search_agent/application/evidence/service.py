@@ -5,6 +5,7 @@ from __future__ import annotations
 from search_agent.domain import Evidence, QueryIntent, stable_id
 
 from .commands import PrepareEvidence
+from .relevance import RelevanceGate
 from .reranking import EvidenceReranker
 from .results import (
     EvidenceDiagnostics,
@@ -16,15 +17,33 @@ from .similarity import matched_query_terms
 
 
 class EvidenceService:
-    def __init__(self, reranker: EvidenceReranker, selector: EvidenceSelector) -> None:
+    def __init__(
+        self,
+        reranker: EvidenceReranker,
+        selector: EvidenceSelector,
+        relevance_gate: RelevanceGate | None = None,
+    ) -> None:
         self._reranker = reranker
         self._selector = selector
+        self._relevance_gate = relevance_gate
 
     async def prepare(self, command: PrepareEvidence) -> PreparedEvidence:
         reranked = await self._reranker.rerank(
             command.query.text, command.candidates, command.rerank
         )
-        selection = self._selector.select(reranked.candidates, command.limit)
+        candidates = reranked.candidates
+        relevance_used = False
+        relevance_error: str | None = None
+        relevance_filtered = 0
+        if self._relevance_gate is not None and len(candidates) > 1:
+            outcome = await self._relevance_gate.filter(
+                command.query.text, candidates
+            )
+            candidates = outcome.candidates
+            relevance_used = outcome.used
+            relevance_error = outcome.error
+            relevance_filtered = outcome.filtered_count
+        selection = self._selector.select(candidates, command.limit)
         evidence = tuple(
             Evidence(
                 evidence_id=stable_id(
@@ -63,6 +82,8 @@ class EvidenceService:
                 source_limited=selection.source_limited,
                 reranked=reranked.used,
                 rerank_error=reranked.error,
+                relevance_filtered=relevance_filtered if relevance_used else 0,
+                relevance_error=relevance_error,
             ),
             distinct_source_count=len(source_ids),
         )

@@ -1,6 +1,7 @@
 """Citation-ready evidence selection and reranking."""
 
 from .commands import PrepareEvidence
+from .relevance import RelevanceGate, RelevanceOutcome
 from .reranking import EvidenceReranker, RerankOutcome, RerankPolicy
 from .results import (
     EvidenceDiagnostics,
@@ -20,6 +21,8 @@ __all__ = [
     "EvidenceService",
     "PrepareEvidence",
     "PreparedEvidence",
+    "RelevanceGate",
+    "RelevanceOutcome",
     "RerankOutcome",
     "RerankPolicy",
     "ScoredCandidate",
