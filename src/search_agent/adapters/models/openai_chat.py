@@ -7,7 +7,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 
-from search_agent.ports import ModelRequest, ModelResponse, TokenUsage
+from search_agent.ports import (
+    ModelRequest,
+    ModelResponse,
+    ModelTransportError,
+    TokenUsage,
+)
 
 from .errors import ModelProtocolError
 from .transport import JsonObject, JsonTransport
@@ -51,12 +56,25 @@ class OpenAICompatibleChatModel:
             "max_tokens": request.max_output_tokens,
             **self._config.parameters,
         }
-        if (
-            request.response_schema
+        schema = request.response_schema
+        structured = (
+            schema is not None
             and self._config.structured_output is not StructuredOutputMode.NONE
-        ):
-            payload["response_format"] = self._response_format(request.response_schema)
-        response = await self._transport.post("chat/completions", payload)
+        )
+        if schema is not None and structured:
+            payload["response_format"] = self._response_format(schema)
+        try:
+            response = await self._transport.post("chat/completions", payload)
+        except ModelTransportError as error:
+            if not structured or error.status_code != 400:
+                raise
+            if "response_format" not in str(error):
+                raise
+            # Some gateways/models reject response_format ("unavailable now")
+            # while still honoring JSON instructions in the prompt; retry once
+            # without the parameter before surfacing the failure.
+            del payload["response_format"]
+            response = await self._transport.post("chat/completions", payload)
         choices = response.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             raise ModelProtocolError("chat response requires at least one choice")
@@ -64,13 +82,13 @@ class OpenAICompatibleChatModel:
         message = choice.get("message")
         if not isinstance(message, dict):
             raise ModelProtocolError("chat choice is missing its message")
-        content = self._content(message.get("content"))
-        model = response.get("model", self.model_id)
-        if not isinstance(model, str) or not model.strip():
-            raise ModelProtocolError("chat response model identifier is invalid")
         finish_reason = choice.get("finish_reason") or "unknown"
         if not isinstance(finish_reason, str):
             finish_reason = "unknown"
+        content = self._content(message.get("content"), finish_reason)
+        model = response.get("model", self.model_id)
+        if not isinstance(model, str) or not model.strip():
+            raise ModelProtocolError("chat response model identifier is invalid")
         return ModelResponse(content, model, self._usage(response.get("usage")), finish_reason)
 
     def _response_format(self, schema_text: str) -> JsonObject:
@@ -88,7 +106,7 @@ class OpenAICompatibleChatModel:
         }
 
     @staticmethod
-    def _content(value: object) -> str:
+    def _content(value: object, finish_reason: str = "unknown") -> str:
         if isinstance(value, str) and value.strip():
             return value
         if isinstance(value, list):
@@ -101,7 +119,14 @@ class OpenAICompatibleChatModel:
             text = "".join(parts)
             if text.strip():
                 return text
-        raise ModelProtocolError("chat response message contains no text")
+        hint = (
+            "reasoning output may have exhausted the token budget"
+            if finish_reason == "length"
+            else "the model returned an empty message"
+        )
+        raise ModelProtocolError(
+            f"chat response message contains no text (finish_reason={finish_reason}; {hint})"
+        )
 
     @staticmethod
     def _usage(value: object) -> TokenUsage:

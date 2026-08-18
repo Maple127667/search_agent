@@ -33,11 +33,7 @@ class QueryWorkflowTarget:
             for evidence in result.prepared.evidence
         }
         cited_evidence_ids = (
-            tuple(
-                citation.evidence_id
-                for claim in result.answer.draft.claims
-                for citation in claim.citations
-            )
+            result.answer.draft.cited_evidence_ids
             if result.answer.draft is not None
             else ()
         )

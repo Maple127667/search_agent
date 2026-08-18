@@ -18,6 +18,7 @@ class EvidencePolicy:
     redundancy_penalty: float = 0.2
     new_source_bonus: float = 0.05
     minimum_evidence: int = 1
+    drop_title_only: bool = True
 
     def __post_init__(self) -> None:
         for field_name in (
@@ -52,6 +53,16 @@ class EvidenceSelector:
     ) -> SelectionResult:
         below = sum(item.relevance < self.policy.minimum_score for item in candidates)
         eligible = [item for item in candidates if item.relevance >= self.policy.minimum_score]
+        if self.policy.drop_title_only:
+            # Heading nodes whose whole text equals their title match BM25 strongly
+            # (title weighting) but carry no answer content beyond the title itself.
+            kept = [
+                item
+                for item in eligible
+                if not _is_title_only(item.fused.view.text, item.fused.view.title)
+            ]
+            below += len(eligible) - len(kept)
+            eligible = kept
         exact = 0
         unique: dict[str, ScoredCandidate] = {}
         for item in eligible:
@@ -102,3 +113,9 @@ class EvidenceSelector:
     @staticmethod
     def _fused(candidate: ScoredCandidate) -> FusedCandidate:
         return candidate.fused
+
+
+def _is_title_only(text: str, title: str | None) -> bool:
+    if not title:
+        return False
+    return normalize_text(text) == normalize_text(title)

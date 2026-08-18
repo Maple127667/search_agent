@@ -37,6 +37,8 @@ class ModelSettings:
     embedding_batch_size: int = 64
     structured_output: StructuredOutputMode = StructuredOutputMode.JSON_OBJECT
     timeout_seconds: float = 30.0
+    answer_max_output_tokens: int = 8_192
+    answer_max_repair_attempts: int = 1
 
     def __post_init__(self) -> None:
         for field_name in (
@@ -55,6 +57,12 @@ class ModelSettings:
             raise ConfigurationError("models.embedding_batch_size must be positive")
         if self.timeout_seconds <= 0:
             raise ConfigurationError("models.timeout_seconds must be positive")
+        if self.answer_max_output_tokens < 1:
+            raise ConfigurationError("models.answer_max_output_tokens must be positive")
+        if self.answer_max_repair_attempts < 0:
+            raise ConfigurationError(
+                "models.answer_max_repair_attempts must be non-negative"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,6 +87,10 @@ class RetrievalSettings:
     intent_timeout_ms: int = 2_000
     rerank_retrieval_weight: float = 0.3
     rerank_timeout_ms: int = 10_000
+    document_reading: bool = False
+    document_token_budget: int = 12_000
+    document_max_documents: int = 4
+    document_judge_timeout_ms: int = 10_000
 
     def __post_init__(self) -> None:
         if min(self.per_route_limit, self.final_limit, self.max_latency_ms) < 1:
@@ -95,6 +107,12 @@ class RetrievalSettings:
             raise ConfigurationError("rerank_timeout_ms must be positive")
         if self.intent_timeout_ms < 1:
             raise ConfigurationError("intent_timeout_ms must be positive")
+        if self.document_token_budget < 1_000:
+            raise ConfigurationError("document_token_budget must be at least 1000")
+        if self.document_max_documents < 1:
+            raise ConfigurationError("document_max_documents must be positive")
+        if self.document_judge_timeout_ms < 1:
+            raise ConfigurationError("document_judge_timeout_ms must be positive")
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,6 +199,26 @@ def load_settings(
         "SEARCH_AGENT_INTENT_TIMEOUT_MS",
         _integer(retrieval, "intent_timeout_ms", 2_000),
     )
+    document_reading_env = _environment_bool(
+        environment,
+        "SEARCH_AGENT_DOCUMENT_READING",
+        _boolean(retrieval, "document_reading", False),
+    )
+    document_budget_env = _environment_int(
+        environment,
+        "SEARCH_AGENT_DOCUMENT_TOKEN_BUDGET",
+        _integer(retrieval, "document_token_budget", 12_000),
+    )
+    document_max_env = _environment_int(
+        environment,
+        "SEARCH_AGENT_DOCUMENT_MAX_DOCUMENTS",
+        _integer(retrieval, "document_max_documents", 4),
+    )
+    document_judge_timeout_env = _environment_int(
+        environment,
+        "SEARCH_AGENT_DOCUMENT_JUDGE_TIMEOUT_MS",
+        _integer(retrieval, "document_judge_timeout_ms", 10_000),
+    )
     return AppSettings(
         storage=StorageSettings(
             environment.get(
@@ -228,6 +266,16 @@ def load_settings(
                 )
             ),
             timeout_seconds=_number(models, "timeout_seconds", 30.0),
+            answer_max_output_tokens=_environment_int(
+                environment,
+                "SEARCH_AGENT_ANSWER_MAX_OUTPUT_TOKENS",
+                _integer(models, "answer_max_output_tokens", 8_192),
+            ),
+            answer_max_repair_attempts=_environment_int(
+                environment,
+                "SEARCH_AGENT_ANSWER_MAX_REPAIR_ATTEMPTS",
+                _integer(models, "answer_max_repair_attempts", 1),
+            ),
         ),
         features=FeatureSettings(
             semantic=_boolean(features, "semantic", True),
@@ -248,6 +296,10 @@ def load_settings(
             intent_timeout_ms=intent_timeout_env,
             rerank_retrieval_weight=rerank_weight_env,
             rerank_timeout_ms=rerank_timeout_env,
+            document_reading=document_reading_env,
+            document_token_budget=document_budget_env,
+            document_max_documents=document_max_env,
+            document_judge_timeout_ms=document_judge_timeout_env,
         ),
         segmentation=SegmentationSettings(
             jieba_dict_path=_string(segmentation_table, "jieba_dict_path", "")

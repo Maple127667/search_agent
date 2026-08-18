@@ -34,13 +34,17 @@ _INTENT_DEFINITIONS = (
     "contains (e.g. which files are in the library, what documents do you "
     "have). The question targets the collection, NOT file contents.\n"
     "- compare: asks for differences or a comparison between two or more things.\n"
-    "- explain: asks why or how something works, or about relationships or "
-    "causes.\n"
+    "- explain: asks why or how something works, about relationships or causes, "
+    "or for an overview of a system, project, plan, or mechanism (e.g. "
+    '"what is the architecture of X", "X是什么架构", "X是怎么设计的", '
+    '"介绍一下X的整体设计"). Asking to describe the overall design or '
+    "architecture of something is explain.\n"
     "- summarize: asks for a summary of a document or topic.\n"
     "- enumerate: asks to list items described INSIDE the documents (a "
     "content-level listing, e.g. list every forbidden command mentioned).\n"
     "- lookup: anything else - a specific factual question answered from file "
-    "contents."
+    "contents (requirements, parameters, values, settings, dates, or other "
+    "concrete facts)."
 )
 
 

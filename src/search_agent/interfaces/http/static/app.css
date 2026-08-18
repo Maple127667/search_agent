@@ -506,17 +506,6 @@ code {
   line-height: 1.55;
 }
 
-.citation-chip {
-  display: inline-block;
-  margin-left: 6px;
-  padding: 1px 6px;
-  border: 1px solid #31594d;
-  border-radius: 99px;
-  color: var(--accent);
-  font-family: ui-monospace, monospace;
-  font-size: 9px;
-}
-
 .timing-strip {
   display: flex;
   flex-wrap: wrap;

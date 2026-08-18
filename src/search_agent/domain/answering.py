@@ -1,4 +1,4 @@
-"""Claims, citations, and the evidence gate applied before an answer is released."""
+"""Citations and the evidence gate applied before an answer is released."""
 
 from __future__ import annotations
 
@@ -16,14 +16,17 @@ class GateStatus(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class Citation:
-    citation_id: str
+    """One inline ``[marker]`` reference inside an answer draft."""
+
+    marker: int
     evidence_id: str
     quote: str | None = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(
-            self, "citation_id", require_non_blank(self.citation_id, "citation_id")
-        )
+        if not isinstance(self.marker, int) or isinstance(self.marker, bool):
+            raise ValueError("marker must be an integer")
+        if self.marker < 1:
+            raise ValueError("marker must be a positive integer")
         object.__setattr__(
             self, "evidence_id", require_non_blank(self.evidence_id, "evidence_id")
         )
@@ -32,44 +35,22 @@ class Citation:
 
 
 @dataclass(frozen=True, slots=True)
-class Claim:
-    claim_id: str
+class AnswerDraft:
+    """A synthesized answer whose inline markers are backed by citations."""
+
     text: str
-    citations: tuple[Citation, ...] = field(default_factory=tuple)
-    requires_citation: bool = True
+    citations: tuple[Citation, ...]
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "claim_id", require_non_blank(self.claim_id, "claim_id"))
         object.__setattr__(self, "text", require_non_blank(self.text, "text"))
         object.__setattr__(self, "citations", tuple(self.citations))
-        citation_ids = [citation.citation_id for citation in self.citations]
-        if len(citation_ids) != len(set(citation_ids)):
-            raise ValueError("claim citations must have unique identifiers")
+        markers = [citation.marker for citation in self.citations]
+        if len(markers) != len(set(markers)):
+            raise ValueError("answer citations must have unique markers")
 
     @property
-    def is_supported(self) -> bool:
-        return not self.requires_citation or bool(self.citations)
-
-
-@dataclass(frozen=True, slots=True)
-class AnswerDraft:
-    text: str
-    claims: tuple[Claim, ...]
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "text", require_non_blank(self.text, "text"))
-        object.__setattr__(self, "claims", tuple(self.claims))
-        claim_ids = [claim.claim_id for claim in self.claims]
-        if len(claim_ids) != len(set(claim_ids)):
-            raise ValueError("answer claims must have unique identifiers")
-
-    @property
-    def citation_coverage(self) -> float:
-        citation_required = [claim for claim in self.claims if claim.requires_citation]
-        if not citation_required:
-            return 1.0
-        supported = sum(claim.is_supported for claim in citation_required)
-        return supported / len(citation_required)
+    def cited_evidence_ids(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(citation.evidence_id for citation in self.citations))
 
 
 @dataclass(frozen=True, slots=True)

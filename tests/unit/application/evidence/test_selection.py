@@ -3,6 +3,8 @@ from search_agent.application.evidence import (
     EvidenceSelector,
     ScoredCandidate,
 )
+from search_agent.application.retrieval import FusedCandidate
+from search_agent.domain import EvidenceView, Locator, RetrievalRoute
 
 from .fakes import fused
 
@@ -40,4 +42,65 @@ def test_selector_enforces_per_source_cap_and_rewards_source_diversity() -> None
 
     assert {item.fused.view.node_id for item in result.selected} == {"a1", "b1"}
     assert result.source_limited == 1
+
+
+def _titled(node_id: str, title: str, text: str, score: float) -> ScoredCandidate:
+    return ScoredCandidate(
+        FusedCandidate(
+            EvidenceView(
+                node_id,
+                text,
+                Locator("source-a", "revision-a", "file:///a.md"),
+                title=title,
+            ),
+            score,
+            (RetrievalRoute.LEXICAL,),
+            ((RetrievalRoute.LEXICAL, 1),),
+        ),
+        score,
+    )
+
+
+def test_selector_drops_title_only_nodes_by_default() -> None:
+    selector = EvidenceSelector()
+    result = selector.select(
+        (
+            _titled("heading", "Recovery Drill", "Recovery Drill", 0.95),
+            scored("body", "Run the recovery drill quarterly and log the outcome.", 0.5, "a"),
+        ),
+        5,
+    )
+
+    assert [item.fused.view.node_id for item in result.selected] == ["body"]
+    assert result.below_threshold == 1
+
+
+def test_selector_keeps_title_only_nodes_when_disabled() -> None:
+    selector = EvidenceSelector(EvidencePolicy(drop_title_only=False))
+    result = selector.select(
+        (
+            _titled("heading", "Recovery Drill", "Recovery Drill", 0.95),
+            scored("body", "Run the recovery drill quarterly and log the outcome.", 0.5, "a"),
+        ),
+        5,
+    )
+
+    assert {item.fused.view.node_id for item in result.selected} == {"heading", "body"}
+
+
+def test_selector_keeps_node_whose_text_merely_contains_title() -> None:
+    selector = EvidenceSelector()
+    result = selector.select(
+        (
+            _titled(
+                "section",
+                "Recovery Drill",
+                "Recovery Drill must run quarterly with a logged outcome.",
+                0.9,
+            ),
+        ),
+        5,
+    )
+
+    assert [item.fused.view.node_id for item in result.selected] == ["section"]
 

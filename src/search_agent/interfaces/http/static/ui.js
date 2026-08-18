@@ -77,19 +77,16 @@ export function renderQueryResult(result) {
   status.textContent = statusLabel(answer.status);
   status.className = `status-badge ${answered ? "is-passed" : "is-refused"}`;
   document.querySelector("#answer-text").textContent = answer.text || "没有返回回答文本。";
-  renderClaims(answer.draft?.claims || []);
+  renderCitations(answer.draft);
   renderTimings(result.timing || {});
   renderEvidence(result.prepared?.evidence || []);
 }
 
-function renderClaims(claims) {
+function renderCitations(draft) {
   const container = document.querySelector("#answer-claims");
   container.replaceChildren();
-  for (const claim of claims) {
-    const row = element("div", "claim-row", claim.text);
-    for (const citation of claim.citations || []) {
-      row.append(element("span", "citation-chip", shortId(citation.evidence_id)));
-    }
+  for (const citation of draft?.citations || []) {
+    const row = element("div", "claim-row", `[${citation.marker}] ${shortId(citation.evidence_id)}`);
     container.append(row);
   }
 }

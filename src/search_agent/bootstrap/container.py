@@ -40,6 +40,7 @@ from search_agent.adapters.sqlite import (
 from search_agent.application.answering import (
     AnsweringService,
     AnswerParser,
+    AnswerPolicy,
     AnswerPromptBuilder,
     ClaimGate,
 )
@@ -262,11 +263,31 @@ def build_container(settings: AppSettings) -> ApplicationContainer:
     )
     answering = AnsweringService(
         answer_model,
-        AnswerPromptBuilder(),
+        AnswerPromptBuilder(max_output_tokens=settings.models.answer_max_output_tokens),
         AnswerParser(),
-        ClaimGate(),
+        ClaimGate(
+            AnswerPolicy(max_repair_attempts=settings.models.answer_max_repair_attempts)
+        ),
     )
-    querying = QueryWorkflow(retrieval, evidence, answering, timer)
+    document_reader = None
+    if settings.retrieval.document_reading:
+        from search_agent.application.evidence import (
+            DocumentReadingPolicy,
+            DocumentReadingService,
+        )
+
+        document_reader = DocumentReadingService(
+            catalog,
+            answer_model,
+            DocumentReadingPolicy(
+                token_budget=settings.retrieval.document_token_budget,
+                max_documents=settings.retrieval.document_max_documents,
+            ),
+            judge_timeout_ms=settings.retrieval.document_judge_timeout_ms,
+        )
+    querying = QueryWorkflow(
+        retrieval, evidence, answering, timer, documents=document_reader
+    )
     evaluation = EvaluationRunner(timer, MetricCalculator(), ReportBuilder())
     evaluation_target = QueryWorkflowTarget(
         f"answer={settings.models.answer_model};rerank={settings.models.rerank_model}",
