@@ -126,3 +126,121 @@ def test_defaults_evidence_limit_to_retrieval_plan() -> None:
     asyncio.run(workflow.ask(AskQuery(Query("q1", "question"))))
 
     assert evidence.commands[0].limit == retrieved.plan.final_limit
+
+
+def document_ready() -> PreparedEvidence:
+    from search_agent.domain import Evidence, EvidenceView, Locator, RetrievalRoute
+
+    view = EvidenceView(
+        "document:source-1",
+        "Whole document text for integrative answers.",
+        Locator("source-1", "revision-1", "file:///examples/recovery.md"),
+        title="recovery.md",
+    )
+    return PreparedEvidence(
+        EvidenceReadiness.READY,
+        (Evidence("evidence-1", view, 0.9, (RetrievalRoute.LEXICAL,)),),
+        EvidenceDiagnostics(1),
+        1,
+    )
+
+
+class DocumentStub:
+    def __init__(
+        self,
+        result: PreparedEvidence | None = None,
+        error: Exception | None = None,
+    ) -> None:
+        self.result = result
+        self.error = error
+        self.commands = []
+
+    async def read(self, command):
+        self.commands.append(command)
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+
+def test_document_intent_uses_document_reader_instead_of_node_evidence() -> None:
+    retrieved = retrieval_result()  # COMPARE intent
+    evidence = EvidenceStub()
+    documents = DocumentStub(document_ready())
+    workflow = QueryWorkflow(
+        RetrievalStub(retrieved),
+        evidence,
+        AnswerStub(),
+        SequenceTimer(1.0, 1.01, 1.02, 1.03),
+        documents=documents,
+    )
+
+    result = asyncio.run(workflow.ask(AskQuery(Query("q1", "compare recovery policies"))))
+
+    assert len(documents.commands) == 1
+    assert documents.commands[0].candidates is retrieved.candidates
+    assert evidence.commands == []
+    assert result.prepared.evidence[0].view.node_id == "document:source-1"
+
+
+def test_document_read_failure_falls_back_to_node_evidence() -> None:
+    retrieved = retrieval_result()  # COMPARE intent
+    evidence = EvidenceStub()
+    documents = DocumentStub(error=RuntimeError("catalog offline"))
+    workflow = QueryWorkflow(
+        RetrievalStub(retrieved),
+        evidence,
+        AnswerStub(),
+        SequenceTimer(1.0, 1.01, 1.02, 1.03),
+        documents=documents,
+    )
+
+    asyncio.run(workflow.ask(AskQuery(Query("q1", "compare recovery policies"))))
+
+    assert len(documents.commands) == 1
+    assert len(evidence.commands) == 1
+
+
+def test_insufficient_document_evidence_falls_back_to_nodes() -> None:
+    retrieved = retrieval_result()  # COMPARE intent
+    evidence = EvidenceStub()
+    documents = DocumentStub(
+        PreparedEvidence(
+            EvidenceReadiness.INSUFFICIENT, (), EvidenceDiagnostics(1), 0
+        )
+    )
+    workflow = QueryWorkflow(
+        RetrievalStub(retrieved),
+        evidence,
+        AnswerStub(),
+        SequenceTimer(1.0, 1.01, 1.02, 1.03),
+        documents=documents,
+    )
+
+    asyncio.run(workflow.ask(AskQuery(Query("q1", "compare recovery policies"))))
+
+    assert len(evidence.commands) == 1
+
+
+def test_lookup_intent_stays_on_node_evidence() -> None:
+    retrieved = retrieval_result()
+    lookup = RetrievalResult(
+        Query("q1", "how often is the drill", QueryIntent.LOOKUP),
+        retrieved.plan,
+        "snapshot-1",
+        retrieved.candidates,
+        total_duration_ms=5,
+    )
+    evidence = EvidenceStub()
+    documents = DocumentStub(document_ready())
+    workflow = QueryWorkflow(
+        RetrievalStub(lookup),
+        evidence,
+        AnswerStub(),
+        SequenceTimer(1.0, 1.01, 1.02, 1.03),
+        documents=documents,
+    )
+
+    asyncio.run(workflow.ask(AskQuery(Query("q1", "how often is the drill"))))
+
+    assert documents.commands == []
+    assert len(evidence.commands) == 1

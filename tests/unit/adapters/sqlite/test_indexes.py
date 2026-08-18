@@ -1,6 +1,7 @@
 import asyncio
 from datetime import UTC, datetime
 
+from search_agent.adapters.segmentation import JiebaSegmenter
 from search_agent.adapters.sqlite import (
     SqliteCatalog,
     SqliteDatabase,
@@ -65,7 +66,7 @@ def _cjk_fixture() -> tuple[Source, SourceRevision, tuple[KnowledgeNode, ...]]:
 def test_fts5_search_ranks_content_and_honors_filters() -> None:
     with SqliteDatabase() as database:
         catalog = SqliteCatalog(database)
-        lexical = SqliteLexicalIndex(database)
+        lexical = SqliteLexicalIndex(database, JiebaSegmenter())
         item_source = source()
         item_revision = revision(item_source)
         item_nodes = nodes(item_source, item_revision)
@@ -86,7 +87,7 @@ def test_fts5_search_ranks_content_and_honors_filters() -> None:
 def test_structural_search_prefers_titles_and_honors_time_filter() -> None:
     with SqliteDatabase() as database:
         catalog = SqliteCatalog(database)
-        structural = SqliteStructuralIndex(database)
+        structural = SqliteStructuralIndex(database, JiebaSegmenter())
         item_source = source()
         item_revision = revision(item_source)
         item_nodes = nodes(item_source, item_revision)
@@ -107,11 +108,11 @@ def test_structural_search_prefers_titles_and_honors_time_filter() -> None:
         asyncio.run(structural.drop_snapshot("snapshot-1"))
 
 
-def test_fts5_trigram_matches_long_cjk_substring() -> None:
-    """Bug 2 regression: trigram tokenizer must match 3+ char CJK queries."""
+def test_fts5_matches_cjk_query() -> None:
+    """jieba segmentation regression: word-level segmented CJK query must match via FTS5."""
     with SqliteDatabase() as database:
         catalog = SqliteCatalog(database)
-        lexical = SqliteLexicalIndex(database)
+        lexical = SqliteLexicalIndex(database, JiebaSegmenter())
         cjk_source, cjk_revision, cjk_nodes = _cjk_fixture()
         asyncio.run(catalog.commit_ingestion(cjk_source, cjk_revision, cjk_nodes))
         asyncio.run(lexical.build_snapshot("snapshot-cn", cjk_nodes))
@@ -123,11 +124,11 @@ def test_fts5_trigram_matches_long_cjk_substring() -> None:
         assert result[0].route is RetrievalRoute.LEXICAL
 
 
-def test_fts5_like_fallback_matches_short_cjk() -> None:
-    """Bug 2 regression: 2-char CJK queries must fall back to LIKE."""
+def test_fts5_matches_short_cjk() -> None:
+    """jieba segmentation regression: 2-char CJK query matches via FTS5 MATCH as a single term."""
     with SqliteDatabase() as database:
         catalog = SqliteCatalog(database)
-        lexical = SqliteLexicalIndex(database)
+        lexical = SqliteLexicalIndex(database, JiebaSegmenter())
         cjk_source, cjk_revision, cjk_nodes = _cjk_fixture()
         asyncio.run(catalog.commit_ingestion(cjk_source, cjk_revision, cjk_nodes))
         asyncio.run(lexical.build_snapshot("snapshot-cn", cjk_nodes))
@@ -142,7 +143,7 @@ def test_fts5_like_fallback_matches_short_cjk() -> None:
 def test_fts5_preserves_short_identifiers_and_bounds_long_cjk_queries() -> None:
     with SqliteDatabase() as database:
         catalog = SqliteCatalog(database)
-        lexical = SqliteLexicalIndex(database)
+        lexical = SqliteLexicalIndex(database, JiebaSegmenter())
         item_source = source()
         item_revision = revision(item_source)
         item_nodes = (
@@ -183,10 +184,12 @@ def test_fts5_preserves_short_identifiers_and_bounds_long_cjk_queries() -> None:
         )
 
 
-def test_fts5_like_fallback_has_stable_node_id_tie_breaker() -> None:
+def test_fts5_like_fallback_has_stable_ranking_across_repeated_queries() -> None:
+    """Word segmentation routes 2-char CJK through the BM25 exact table, so ordering
+    is relevance-based; the contract is that repeated queries stay deterministic."""
     with SqliteDatabase() as database:
         catalog = SqliteCatalog(database)
-        lexical = SqliteLexicalIndex(database)
+        lexical = SqliteLexicalIndex(database, JiebaSegmenter())
         cjk_source, cjk_revision, _ = _cjk_fixture()
         cjk_nodes = tuple(
             KnowledgeNode(
@@ -206,5 +209,7 @@ def test_fts5_like_fallback_has_stable_node_id_tie_breaker() -> None:
         first = asyncio.run(lexical.search("snapshot-cn", Query("q1", "演练"), 5))
         second = asyncio.run(lexical.search("snapshot-cn", Query("q2", "演练"), 5))
 
-        assert [candidate.view.node_id for candidate in first] == ["node-a", "node-b"]
-        assert [candidate.view.node_id for candidate in second] == ["node-a", "node-b"]
+        assert {candidate.view.node_id for candidate in first} == {"node-a", "node-b"}
+        assert [candidate.view.node_id for candidate in first] == [
+            candidate.view.node_id for candidate in second
+        ]

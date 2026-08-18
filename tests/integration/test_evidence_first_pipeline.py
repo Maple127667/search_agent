@@ -6,6 +6,7 @@ from pathlib import Path
 
 from search_agent.adapters.extraction import MarkdownExtractor, PlainTextExtractor
 from search_agent.adapters.runtime import SystemClock, SystemTimer
+from search_agent.adapters.segmentation import JiebaSegmenter
 from search_agent.adapters.sqlite import (
     SqliteCatalog,
     SqliteDatabase,
@@ -71,17 +72,14 @@ class CitingAnswerModel:
             (item for item in evidence if "month" in item["text"].casefold()), evidence[0]
         )
         output = {
-            "claims": [
+            "answer": "Restore tests should run every month. [1]",
+            "citations": [
                 {
-                    "text": "Restore tests should run every month.",
-                    "citations": [
-                        {
-                            "evidence_id": selected["evidence_id"],
-                            "quote": "Test restoration every month.",
-                        }
-                    ],
+                    "marker": 1,
+                    "evidence_id": selected["evidence_id"],
+                    "quote": "Test restoration every month.",
                 }
-            ]
+            ],
         }
         return ModelResponse(json.dumps(output), self.model_id, TokenUsage(20, 12))
 
@@ -100,8 +98,8 @@ def test_full_pipeline_is_cited_stable_and_retains_incremental_sources(tmp_path:
     with SqliteDatabase(tmp_path / "e2e.sqlite") as database:
         catalog = SqliteCatalog(database)
         publication = SqliteSnapshotPublication(database)
-        lexical = SqliteLexicalIndex(database)
-        structural = SqliteStructuralIndex(database)
+        lexical = SqliteLexicalIndex(database, JiebaSegmenter())
+        structural = SqliteStructuralIndex(database, JiebaSegmenter())
         vector = SqliteVectorIndex(database)
         clock = SystemClock()
         timer = SystemTimer()
@@ -211,7 +209,7 @@ def test_full_pipeline_is_cited_stable_and_retains_incremental_sources(tmp_path:
     assert len(candidate_orders) == 1
     draft = results[0].answer.draft
     assert draft is not None
-    cited_id = draft.claims[0].citations[0].evidence_id
+    cited_id = draft.citations[0].evidence_id
     cited = next(item for item in results[0].prepared.evidence if item.evidence_id == cited_id)
     assert cited.view.locator.uri == "file:///examples/recovery.md"
     assert cited.view.locator.line_start == 3

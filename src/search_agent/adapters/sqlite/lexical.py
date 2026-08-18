@@ -1,4 +1,4 @@
-"""SQLite FTS5 BM25 lexical index."""
+"""SQLite FTS5 BM25 lexical index with segmented exact tokens and CJK trigram recall."""
 
 from __future__ import annotations
 
@@ -7,27 +7,46 @@ import sqlite3
 from collections.abc import Sequence
 
 from search_agent.domain import Candidate, KnowledgeNode, Query, RetrievalRoute
+from search_agent.ports.segmentation import SegmentationPort
 
 from .database import SqliteDatabase
 from .search_support import CandidateHydrator
 
-_TERM = re.compile(r"[\w]+", re.UNICODE)
 _CJK = re.compile(r"[\u4e00-\u9fff]+")
 _MAX_QUERY_TERMS = 32
 _MAX_SHORT_CJK_PATTERNS = 8
 
 
 class SqliteLexicalIndex:
-    def __init__(self, database: SqliteDatabase) -> None:
+    def __init__(self, database: SqliteDatabase, segmenter: SegmentationPort) -> None:
         self._database = database
         self._hydrator = CandidateHydrator(database)
+        self._segmenter = segmenter
 
     async def build_snapshot(self, snapshot_id: str, nodes: Sequence[KnowledgeNode]) -> None:
+        """Index segmented words for BM25 exact recall and raw text for trigram recall.
+
+        The exact table stores segmenter output so word-level (especially CJK)
+        queries rank meaningfully under bm25; the trigram table stores the raw
+        text so substring recall keeps working for any character run.
+        """
         with self._database.transaction() as connection:
-            values = [
+            exact_values = [
+                (
+                    snapshot_id,
+                    node.node_id,
+                    self._segmenter.segment_for_fts(node.title or ""),
+                    self._segmenter.segment_for_fts(node.text),
+                )
+                for node in nodes
+            ]
+            raw_values = [
                 (snapshot_id, node.node_id, node.title or "", node.text) for node in nodes
             ]
-            for table in ("lexical_documents", "lexical_trigrams"):
+            for table, values in (
+                ("lexical_documents", exact_values),
+                ("lexical_trigrams", raw_values),
+            ):
                 connection.execute(f"DELETE FROM {table} WHERE snapshot_id = ?", (snapshot_id,))
                 connection.executemany(f"INSERT INTO {table} VALUES (?, ?, ?, ?)", values)
 
@@ -64,18 +83,15 @@ class SqliteLexicalIndex:
             for table in ("lexical_documents", "lexical_trigrams"):
                 connection.execute(f"DELETE FROM {table} WHERE snapshot_id = ?", (snapshot_id,))
 
-    @staticmethod
-    def _exact_expression(text: str) -> str:
-        """Keep the unicode token route as the exact identifier baseline."""
+    def _exact_expression(self, text: str) -> str:
+        """Use segmented terms (words) as the exact identifier baseline."""
 
         terms: list[str] = []
-        for token in _TERM.findall(text):
-            residual = _CJK.sub(" ", token.casefold())
-            for term in residual.split():
-                if term not in terms:
-                    terms.append(term)
-                if len(terms) == _MAX_QUERY_TERMS:
-                    return _quoted_or(terms)
+        for term in self._segmenter.segment_terms(text):
+            if term not in terms:
+                terms.append(term)
+            if len(terms) == _MAX_QUERY_TERMS:
+                break
         return _quoted_or(terms)
 
     @staticmethod
@@ -139,6 +155,8 @@ class SqliteLexicalIndex:
         patterns: Sequence[str],
         limit: int,
     ) -> tuple[str, ...]:
+        """LIKE runs against the raw-text trigram table, which preserves originals."""
+
         if not patterns:
             return ()
         clauses = " OR ".join(
@@ -147,7 +165,7 @@ class SqliteLexicalIndex:
         parameters = [value for pattern in patterns for value in (pattern, pattern)]
         rows = connection.execute(
             f"""SELECT DISTINCT node_id
-                  FROM lexical_documents
+                  FROM lexical_trigrams
                  WHERE snapshot_id = ? AND ({clauses})
                  ORDER BY node_id
                  LIMIT ?""",

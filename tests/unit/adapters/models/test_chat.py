@@ -9,9 +9,15 @@ from search_agent.adapters.models import (
     OpenAICompatibleChatModel,
     StructuredOutputMode,
 )
-from search_agent.ports import LanguageModelPort, ModelMessage, ModelRequest, ModelRole
+from search_agent.ports import (
+    LanguageModelPort,
+    ModelMessage,
+    ModelRequest,
+    ModelRole,
+    ModelTransportError,
+)
 
-from .fakes import FakeTransport
+from .fakes import FakeTransport, FlakyFormatTransport
 
 
 def request(schema: str | None = None) -> ModelRequest:
@@ -102,4 +108,57 @@ def test_rejects_invalid_schema_before_transport() -> None:
         asyncio.run(model.complete(request("{")))
     with pytest.raises(ValueError, match="JSON object"):
         asyncio.run(model.complete(request(json.dumps([]))))
+
+
+def test_empty_content_reports_length_finish_reason() -> None:
+    transport = FakeTransport(
+        {"choices": [{"message": {"content": ""}, "finish_reason": "length"}]}
+    )
+    model = OpenAICompatibleChatModel(transport, ChatModelConfig("reasoner"))
+
+    with pytest.raises(ModelProtocolError, match=r"finish_reason=length.*token budget"):
+        asyncio.run(model.complete(request()))
+
+
+def test_empty_content_without_length_reports_plain_reason() -> None:
+    transport = FakeTransport(
+        {"choices": [{"message": {"content": "   "}, "finish_reason": "stop"}]}
+    )
+    model = OpenAICompatibleChatModel(transport, ChatModelConfig("reasoner"))
+
+    with pytest.raises(ModelProtocolError, match=r"finish_reason=stop.*empty message"):
+        asyncio.run(model.complete(request()))
+
+
+def test_retries_without_response_format_when_gateway_rejects_it() -> None:
+    transport = FlakyFormatTransport(
+        {
+            "choices": [{"message": {"content": '{"claims":[]}'}, "finish_reason": "stop"}]
+        }
+    )
+    model = OpenAICompatibleChatModel(
+        transport, ChatModelConfig("chat-fast", StructuredOutputMode.JSON_OBJECT)
+    )
+
+    response = asyncio.run(model.complete(request('{"type":"object"}')))
+
+    assert response.text == '{"claims":[]}'
+    assert len(transport.calls) == 2
+    assert "response_format" in transport.calls[0][1]
+    assert "response_format" not in transport.calls[1][1]
+
+
+def test_surfaces_unrelated_400_without_retry() -> None:
+    class StrictTransport(FlakyFormatTransport):
+        async def post(self, path, payload):
+            self.calls.append((path, dict(payload)))
+            raise ModelTransportError("model endpoint HTTP 400: bad api key", status_code=400)
+
+    transport = StrictTransport({"choices": []})
+    model = OpenAICompatibleChatModel(
+        transport, ChatModelConfig("chat-fast", StructuredOutputMode.JSON_OBJECT)
+    )
+    with pytest.raises(ModelTransportError):
+        asyncio.run(model.complete(request('{"type":"object"}')))
+    assert len(transport.calls) == 1
 

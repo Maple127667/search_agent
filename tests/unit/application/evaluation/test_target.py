@@ -12,7 +12,6 @@ from search_agent.application.retrieval import FusedCandidate, RetrievalResult
 from search_agent.domain import (
     AnswerDraft,
     Citation,
-    Claim,
     Evidence,
     EvidenceView,
     GateDecision,
@@ -62,8 +61,8 @@ def query_result() -> QueryResult:
         1,
     )
     draft = AnswerDraft(
-        "Keep two verified backups.",
-        (Claim("claim-1", "Keep two verified backups.", (Citation("c1", "evidence-1"),)),),
+        "Keep two verified backups. [1]",
+        (Citation(1, "evidence-1"),),
     )
     answer = AnswerResult(
         AnswerStatus.ANSWERED,

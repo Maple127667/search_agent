@@ -16,6 +16,7 @@ class QueryIntent(StrEnum):
     SUMMARIZE = "summarize"
     COMPARE = "compare"
     ENUMERATE = "enumerate"
+    CATALOG = "catalog"
 
 
 class RetrievalRoute(StrEnum):
@@ -64,6 +65,7 @@ class Query:
     intent: QueryIntent = QueryIntent.LOOKUP
     filters: QueryFilter = field(default_factory=QueryFilter)
     conversation_turns: tuple[str, ...] = field(default_factory=tuple)
+    original_text: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "query_id", require_non_blank(self.query_id, "query_id"))

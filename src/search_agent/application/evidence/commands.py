@@ -25,3 +25,19 @@ class PrepareEvidence:
         object.__setattr__(self, "snapshot_id", snapshot_id)
         object.__setattr__(self, "candidates", tuple(self.candidates))
 
+
+@dataclass(frozen=True, slots=True)
+class ReadDocuments:
+    """Input command for document-level evidence reading."""
+
+    query: Query
+    snapshot_id: str
+    candidates: tuple[FusedCandidate, ...]
+
+    def __post_init__(self) -> None:
+        snapshot_id = self.snapshot_id.strip()
+        if not snapshot_id:
+            raise ValueError("snapshot_id must not be blank")
+        object.__setattr__(self, "snapshot_id", snapshot_id)
+        object.__setattr__(self, "candidates", tuple(self.candidates))
+

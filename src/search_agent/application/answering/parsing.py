@@ -1,63 +1,57 @@
-"""Strict conversion of model JSON into domain claims and citations."""
+"""Strict conversion of model JSON into a synthesized answer with citations."""
 
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping
 
-from search_agent.domain import AnswerDraft, Citation, Claim, Evidence, stable_id
+from search_agent.domain import AnswerDraft, Citation, Evidence
 
 from .errors import AnswerFormatError
+
+_MARKER = re.compile(r"\[(\d+)\]")
 
 
 class AnswerParser:
     def parse(self, raw: str, evidence: tuple[Evidence, ...]) -> AnswerDraft:
         payload = self._load_json(raw)
-        claims_value = payload.get("claims")
-        if not isinstance(claims_value, list) or not claims_value:
-            raise AnswerFormatError("claims must be a non-empty array")
+        answer = payload.get("answer")
+        if not isinstance(answer, str) or not answer.strip():
+            raise AnswerFormatError("answer must be a non-empty string")
+        citations_value = payload.get("citations")
+        if not isinstance(citations_value, list) or not citations_value:
+            raise AnswerFormatError("citations must be a non-empty array")
         allowed = {item.evidence_id for item in evidence}
-        claims: list[Claim] = []
-        for claim_index, value in enumerate(claims_value):
+        citations: list[Citation] = []
+        markers: list[int] = []
+        for value in citations_value:
             if not isinstance(value, Mapping):
-                raise AnswerFormatError("each claim must be an object")
-            text = value.get("text")
-            if not isinstance(text, str) or not text.strip():
-                raise AnswerFormatError("claim text must be non-empty")
-            citations_value = value.get("citations")
-            if not isinstance(citations_value, list):
-                raise AnswerFormatError("claim citations must be an array")
-            citations: list[Citation] = []
-            for citation_index, citation_value in enumerate(citations_value):
-                if not isinstance(citation_value, Mapping):
-                    raise AnswerFormatError("each citation must be an object")
-                evidence_id = citation_value.get("evidence_id")
-                if not isinstance(evidence_id, str) or evidence_id not in allowed:
-                    raise AnswerFormatError("citation references unknown evidence")
-                quote = citation_value.get("quote")
-                if quote is not None and not isinstance(quote, str):
-                    raise AnswerFormatError("citation quote must be a string or null")
-                citations.append(
-                    Citation(
-                        citation_id=stable_id(
-                            "citation",
-                            str(claim_index),
-                            str(citation_index),
-                            evidence_id,
-                        ),
-                        evidence_id=evidence_id,
-                        quote=quote,
-                    )
-                )
-            claims.append(
-                Claim(
-                    claim_id=stable_id("claim", str(claim_index), text),
-                    text=text,
-                    citations=tuple(citations),
-                )
+                raise AnswerFormatError("each citation must be an object")
+            marker = value.get("marker")
+            if not isinstance(marker, int) or isinstance(marker, bool) or marker < 1:
+                raise AnswerFormatError("citation marker must be a positive integer")
+            if marker in markers:
+                raise AnswerFormatError("citation markers must be unique")
+            evidence_id = value.get("evidence_id")
+            if not isinstance(evidence_id, str) or evidence_id not in allowed:
+                raise AnswerFormatError("citation references unknown evidence")
+            quote = value.get("quote")
+            if quote is not None and (not isinstance(quote, str) or not quote.strip()):
+                raise AnswerFormatError("citation quote must be a non-empty string or null")
+            markers.append(marker)
+            citations.append(Citation(marker=marker, evidence_id=evidence_id, quote=quote))
+        referenced = {int(value) for value in _MARKER.findall(answer)}
+        defined = set(markers)
+        missing = sorted(referenced - defined)
+        if missing:
+            raise AnswerFormatError(f"answer uses undefined citation markers: {missing}")
+        unused = sorted(defined - referenced)
+        if unused:
+            raise AnswerFormatError(
+                f"citations define markers not used in the answer: {unused}"
             )
-        rendered = self._render(tuple(claims), evidence)
-        return AnswerDraft(rendered, tuple(claims))
+        return AnswerDraft(text=answer.strip(), citations=tuple(citations))
 
     @staticmethod
     def _load_json(raw: str) -> Mapping[str, object]:
@@ -75,14 +69,4 @@ class AnswerParser:
         if not isinstance(payload, Mapping):
             raise AnswerFormatError("model output must be a JSON object")
         return payload
-
-    @staticmethod
-    def _render(claims: tuple[Claim, ...], evidence: tuple[Evidence, ...]) -> str:
-        numbers = {item.evidence_id: index for index, item in enumerate(evidence, start=1)}
-        lines: list[str] = []
-        for claim in claims:
-            citations = sorted({numbers[item.evidence_id] for item in claim.citations})
-            suffix = "" if not citations else " " + "".join(f"[{number}]" for number in citations)
-            lines.append(f"{claim.text.strip()}{suffix}")
-        return "\n\n".join(lines)
 

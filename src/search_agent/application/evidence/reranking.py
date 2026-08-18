@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 
 from search_agent.application.retrieval import FusedCandidate
@@ -15,12 +16,15 @@ from .results import ScoredCandidate
 class RerankPolicy:
     retrieval_weight: float = 0.3
     pool_limit: int = 24
+    timeout_ms: int = 10_000
 
     def __post_init__(self) -> None:
         if not 0.0 <= self.retrieval_weight <= 1.0:
             raise ValueError("retrieval_weight must be between 0 and 1")
         if self.pool_limit < 1:
             raise ValueError("pool_limit must be positive")
+        if self.timeout_ms < 1:
+            raise ValueError("timeout_ms must be positive")
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,7 +64,10 @@ class EvidenceReranker:
             for rank, item in enumerate(pool, start=1)
         )
         try:
-            reranked = await self._reranker.rerank(query, inputs, len(inputs))
+            reranked = await asyncio.wait_for(
+                self._reranker.rerank(query, inputs, len(inputs)),
+                timeout=self._policy.timeout_ms / 1_000,
+            )
             by_id = {item.view.node_id: item for item in pool}
             seen: set[str] = set()
             output: list[ScoredCandidate] = []
@@ -76,6 +83,12 @@ class EvidenceReranker:
                 output.append(ScoredCandidate(by_id[node_id], relevance))
             output.extend(item for item in fallback if item.fused.view.node_id not in seen)
             return RerankOutcome(tuple(output), used=True)
+        except TimeoutError:
+            return RerankOutcome(
+                fallback,
+                used=False,
+                error=f"reranker timed out after {self._policy.timeout_ms}ms",
+            )
         except Exception as error:
             return RerankOutcome(fallback, used=False, error=str(error))
 

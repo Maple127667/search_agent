@@ -3,6 +3,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from search_agent.adapters.segmentation import JiebaSegmenter
 from search_agent.adapters.sqlite import SqliteDatabase, SqliteMemoryStore
 from search_agent.domain import MemoryItem, MemoryKind, MemoryProvenance, Query
 from search_agent.ports import MemoryStorePort
@@ -34,7 +35,7 @@ def item(
 
 def test_upsert_get_search_and_delete_memory() -> None:
     with SqliteDatabase() as database:
-        store = SqliteMemoryStore(database)
+        store = SqliteMemoryStore(database, JiebaSegmenter())
         backup = item("memory-a", "Prefer verified backup copies")
         restore = item("memory-b", "Run monthly restoration drills", kind=MemoryKind.EPISODIC)
 
@@ -52,7 +53,7 @@ def test_upsert_get_search_and_delete_memory() -> None:
 
 def test_upsert_replaces_search_document_and_scan_cursor_survives_deletion() -> None:
     with SqliteDatabase() as database:
-        store = SqliteMemoryStore(database)
+        store = SqliteMemoryStore(database, JiebaSegmenter())
         values = [item(f"memory-{suffix}", f"old term {suffix}") for suffix in "abc"]
         for value in values:
             asyncio.run(store.upsert(value))
@@ -71,7 +72,7 @@ def test_upsert_replaces_search_document_and_scan_cursor_survives_deletion() -> 
 
 def test_scan_validates_limit_and_empty_queries() -> None:
     with SqliteDatabase() as database:
-        store = SqliteMemoryStore(database)
+        store = SqliteMemoryStore(database, JiebaSegmenter())
         assert asyncio.run(store.search(Query("q1", "!!!"), 5)) == ()
         assert asyncio.run(store.search(Query("q2", "anything"), 0)) == ()
         with pytest.raises(ValueError, match="positive"):

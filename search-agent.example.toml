@@ -13,6 +13,15 @@ embedding_send_dimensions = true
 embedding_batch_size = 64
 structured_output = "json_object"
 timeout_seconds = 30
+# Output token cap for the answering stage. Reasoning models spend this budget
+# on their internal chain before emitting visible text; when large evidence
+# sets make the chain exceed the cap, responses come back empty. Raise the cap
+# (and/or shrink retrieval.document_token_budget) on reasoning-model gateways.
+answer_max_output_tokens = 8192
+# Extra repair attempts when the citation gate rejects a draft (non-verbatim
+# quotes, unknown evidence ids). Long synthesis prompts on reasoning models
+# occasionally paraphrase quotes; one extra guided retry recovers most cases.
+answer_max_repair_attempts = 1
 
 [features]
 semantic = true
@@ -25,6 +34,22 @@ rerank = true
 per_route_limit = 24
 final_limit = 10
 max_latency_ms = 2000
+evidence_max_per_source = 3
+query_expansion = false
+intent_classification = false
+intent_timeout_ms = 2000
+rerank_retrieval_weight = 0.3
+rerank_timeout_ms = 10000
+# Document-level evidence for explain/summarize/compare intents: whole files
+# (within document_token_budget) become single evidence items with file-level
+# citations; assembly falls back to hit-node selection when a file overflows.
+document_reading = false
+document_token_budget = 12000
+document_max_documents = 4
+document_judge_timeout_ms = 10000
+
+[segmentation]
+jieba_dict_path = ""
 
 [server]
 host = "127.0.0.1"

@@ -60,7 +60,7 @@ class SemanticRecall:
         self._embedder = embedder
 
     async def recall(self, snapshot_id: str, query: Query, limit: int) -> tuple[Candidate, ...]:
-        embeddings = await self._embedder.embed((query.text,))
+        embeddings = await self._embedder.embed((query.original_text or query.text,))
         if len(embeddings) != 1:
             raise RouteContractError("semantic query embedding must return exactly one vector")
         embedding = embeddings[0]

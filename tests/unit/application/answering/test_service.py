@@ -17,10 +17,10 @@ from search_agent.ports import ModelTransportError
 from .fakes import ModelStub, ProtocolErrorStub, prepared
 
 VALID = """{
-  "claims": [{
-    "text": "A verified snapshot is required.",
-    "citations": [{"evidence_id": "evidence-1", "quote": "verified snapshot"}]
-  }]
+  "answer": "A verified snapshot is required. [1]",
+  "citations": [
+    {"marker": 1, "evidence_id": "evidence-1", "quote": "verified snapshot"}
+  ]
 }"""
 
 
@@ -49,15 +49,19 @@ def test_system_prompt_embeds_json_schema_field_names() -> None:
     asyncio.run(service(model).generate(command))
 
     system_message = model.requests[0].messages[0].content
-    assert '"text"' in system_message
+    assert '"answer"' in system_message
     assert '"citations"' in system_message
+    assert '"marker"' in system_message
     assert '"evidence_id"' in system_message
     assert '"quote"' in system_message
     assert model.requests[0].max_output_tokens == 8_192
 
 
 def test_invalid_first_output_is_repaired_once() -> None:
-    invalid = '{"claims":[{"text":"Claim","citations":[{"evidence_id":"invented"}]}]}'
+    invalid = (
+        '{"answer":"Unsupported. [1]","citations":['
+        '{"marker":1,"evidence_id":"invented"}]}'
+    )
     model = ModelStub((invalid, VALID))
 
     command = GenerateAnswer(Query("q1", "Recovery?"), prepared())

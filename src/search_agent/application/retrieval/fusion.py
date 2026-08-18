@@ -27,6 +27,18 @@ class FusionPolicy:
         if any(weight <= 0 for _, weight in self.route_weights):
             raise ValueError("route weights must be positive")
 
+    @classmethod
+    def with_overrides(cls, rrf_k: int, structural_weight: float) -> FusionPolicy:
+        """Build a policy overriding rrf_k and the structural route weight.
+
+        Other route weights keep their defaults.
+        """
+        weights = tuple(
+            (route, structural_weight if route is RetrievalRoute.STRUCTURAL else weight)
+            for route, weight in cls().route_weights
+        )
+        return cls(rrf_k=rrf_k, route_weights=weights)
+
 
 class ReciprocalRankFusion:
     def __init__(self, policy: FusionPolicy | None = None) -> None:

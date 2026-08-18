@@ -102,3 +102,101 @@ def test_secrets_are_not_exposed_by_configuration_repr(tmp_path: Path) -> None:
 
     assert "model-secret" not in repr(settings)
     assert "http-secret" not in repr(settings)
+
+
+def test_answer_max_output_tokens_default_toml_and_environment(tmp_path: Path) -> None:
+    path = tmp_path / "search-agent.toml"
+    write_config(path)
+    settings = load_settings(path, environ={"EXAMPLE_MODEL_KEY": "secret"})
+    assert settings.models.answer_max_output_tokens == 8_192
+
+    path.write_text(
+        """
+[storage]
+database_path = "data/local.sqlite"
+
+[models]
+base_url = "https://models.example/v1"
+api_key_env = "EXAMPLE_MODEL_KEY"
+answer_max_output_tokens = 16384
+""",
+        encoding="utf-8",
+    )
+    settings = load_settings(path, environ={"EXAMPLE_MODEL_KEY": "secret"})
+    assert settings.models.answer_max_output_tokens == 16_384
+
+    settings = load_settings(
+        path,
+        environ={
+            "EXAMPLE_MODEL_KEY": "secret",
+            "SEARCH_AGENT_ANSWER_MAX_OUTPUT_TOKENS": "32768",
+        },
+    )
+    assert settings.models.answer_max_output_tokens == 32_768
+
+
+def test_answer_max_repair_attempts_default_toml_and_environment(tmp_path: Path) -> None:
+    path = tmp_path / "search-agent.toml"
+    write_config(path)
+    settings = load_settings(path, environ={"EXAMPLE_MODEL_KEY": "secret"})
+    assert settings.models.answer_max_repair_attempts == 1
+
+    path.write_text(
+        """
+[storage]
+database_path = "data/local.sqlite"
+
+[models]
+base_url = "https://models.example/v1"
+api_key_env = "EXAMPLE_MODEL_KEY"
+answer_max_repair_attempts = 2
+""",
+        encoding="utf-8",
+    )
+    settings = load_settings(path, environ={"EXAMPLE_MODEL_KEY": "secret"})
+    assert settings.models.answer_max_repair_attempts == 2
+
+    settings = load_settings(
+        path,
+        environ={
+            "EXAMPLE_MODEL_KEY": "secret",
+            "SEARCH_AGENT_ANSWER_MAX_REPAIR_ATTEMPTS": "3",
+        },
+    )
+    assert settings.models.answer_max_repair_attempts == 3
+
+
+def test_answer_max_repair_attempts_must_be_non_negative(tmp_path: Path) -> None:
+    path = tmp_path / "search-agent.toml"
+    path.write_text(
+        """
+[storage]
+database_path = "data/local.sqlite"
+
+[models]
+base_url = "https://models.example/v1"
+api_key_env = "EXAMPLE_MODEL_KEY"
+answer_max_repair_attempts = -1
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigurationError, match="answer_max_repair_attempts"):
+        load_settings(path, environ={"EXAMPLE_MODEL_KEY": "secret"})
+
+
+def test_answer_max_output_tokens_must_be_positive(tmp_path: Path) -> None:
+    path = tmp_path / "search-agent.toml"
+    path.write_text(
+        """
+[storage]
+database_path = "data/local.sqlite"
+
+[models]
+base_url = "https://models.example/v1"
+api_key_env = "EXAMPLE_MODEL_KEY"
+answer_max_output_tokens = 0
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigurationError, match="answer_max_output_tokens"):
+        load_settings(path, environ={"EXAMPLE_MODEL_KEY": "secret"})

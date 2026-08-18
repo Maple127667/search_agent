@@ -3,22 +3,21 @@
 from __future__ import annotations
 
 import json
-import re
 import sqlite3
 from datetime import datetime
 
 from search_agent.domain import MemoryItem, MemoryKind, MemoryProvenance, Query
 from search_agent.ports import MemoryPage
+from search_agent.ports.segmentation import SegmentationPort
 
 from .codec import dump_pairs, load_pairs
 from .database import SqliteDatabase
 
-_TERM = re.compile(r"[\w]+", re.UNICODE)
-
 
 class SqliteMemoryStore:
-    def __init__(self, database: SqliteDatabase) -> None:
+    def __init__(self, database: SqliteDatabase, segmenter: SegmentationPort) -> None:
         self._database = database
+        self._segmenter = segmenter
 
     async def upsert(self, item: MemoryItem) -> None:
         with self._database.transaction() as connection:
@@ -39,7 +38,8 @@ class SqliteMemoryStore:
                 "DELETE FROM memory_documents WHERE memory_id = ?", (item.memory_id,)
             )
             connection.execute(
-                "INSERT INTO memory_documents VALUES (?, ?)", (item.memory_id, item.content)
+                "INSERT INTO memory_documents VALUES (?, ?)",
+                (item.memory_id, self._segmenter.segment_for_fts(item.content)),
             )
 
     async def get(self, memory_id: str) -> MemoryItem | None:
@@ -121,7 +121,6 @@ class SqliteMemoryStore:
             metadata=load_pairs(row["metadata_json"]),
         )
 
-    @staticmethod
-    def _expression(text: str) -> str:
-        terms = tuple(dict.fromkeys(term.casefold() for term in _TERM.findall(text)))
-        return " OR ".join(f'"{term.replace(chr(34), chr(34) * 2)}"' for term in terms)
+    def _expression(self, text: str) -> str:
+        terms = self._segmenter.segment_terms(text)
+        return " OR ".join(f'"{t.replace(chr(34), chr(34) * 2)}"' for t in terms)

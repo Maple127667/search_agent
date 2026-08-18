@@ -42,6 +42,7 @@ class QueryRouter:
             intent=intent,
             filters=query.filters,
             conversation_turns=query.conversation_turns,
+            original_text=query.original_text,
         )
 
     def plan(self, query: Query) -> RetrievalPlan:
