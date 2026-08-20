@@ -1,0 +1,109 @@
+.drop-zone {
+  display: grid;
+  justify-items: center;
+  margin-top: 22px;
+  padding: 42px 20px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 12px;
+  color: var(--muted);
+  background: #0c1118;
+  text-align: center;
+  transition: 140ms ease;
+}
+
+.drop-zone:hover,
+.drop-zone.is-dragging {
+  border-color: #568779;
+  background: #0e1918;
+}
+
+.drop-zone input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+}
+
+.drop-zone strong {
+  margin: 10px 0 6px;
+  color: var(--text);
+}
+
+.drop-zone span:last-of-type {
+  color: var(--subtle);
+  font-size: 11px;
+}
+
+.drop-icon {
+  display: grid;
+  width: 34px;
+  height: 34px;
+  place-items: center;
+  border: 1px solid #3b5f57;
+  border-radius: 50%;
+  color: var(--accent);
+  background: #10211e;
+}
+
+.selected-files {
+  display: grid;
+  gap: 7px;
+  margin-top: 12px;
+}
+
+.file-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: 10px;
+  align-items: center;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--muted);
+  background: #0d1219;
+  font-size: 11px;
+}
+
+.file-row strong {
+  overflow: hidden;
+  color: var(--text);
+  font-weight: 550;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-remove {
+  border: 0;
+  color: var(--subtle);
+  background: transparent;
+}
+
+.process-list {
+  display: grid;
+  gap: 19px;
+  margin: 24px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.process-list li {
+  display: flex;
+  gap: 13px;
+}
+
+.process-list li > span {
+  color: var(--accent);
+  font-family: ui-monospace, monospace;
+  font-size: 10px;
+}
+
+.process-list strong {
+  font-size: 12px;
+}
+
+.process-list p {
+  margin: 4px 0 0;
+  color: var(--subtle);
+  font-size: 11px;
+  line-height: 1.55;
+}

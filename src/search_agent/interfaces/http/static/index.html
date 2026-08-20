@@ -6,7 +6,17 @@
     <meta name="color-scheme" content="dark">
     <meta name="description" content="Search Agent V4 本地证据检索控制台">
     <title>Search Agent V4</title>
-    <link rel="stylesheet" href="/assets/app.css">
+    <link rel="stylesheet" href="/assets/tokens.css">
+    <link rel="stylesheet" href="/assets/base.css">
+    <link rel="stylesheet" href="/assets/shell.css">
+    <link rel="stylesheet" href="/assets/components.css">
+    <link rel="stylesheet" href="/assets/query.css">
+    <link rel="stylesheet" href="/assets/corpus.css">
+    <link rel="stylesheet" href="/assets/corpus-library.css">
+    <link rel="stylesheet" href="/assets/corpus-sources.css">
+    <link rel="stylesheet" href="/assets/memory.css">
+    <link rel="stylesheet" href="/assets/system.css">
+    <link rel="stylesheet" href="/assets/responsive.css">
   </head>
   <body>
     <div class="app-shell">
@@ -135,13 +145,38 @@
         </section>
 
         <section id="view-corpus" class="view" aria-labelledby="view-title" hidden>
-          <div class="two-column-layout">
-            <form id="corpus-form" class="panel">
+          <div class="corpus-layout">
+            <article id="corpus-library" class="panel corpus-library" aria-labelledby="corpus-library-title">
+              <div class="panel-heading">
+                <div>
+                  <p class="eyebrow">KNOWLEDGE LIBRARY</p>
+                  <h2 id="corpus-library-title">知识库文件</h2>
+                  <p class="panel-description">已提取的来源都会显示；绿色状态表示当前可被检索。</p>
+                </div>
+                <button id="refresh-corpus" class="secondary-button compact-button" type="button">刷新</button>
+              </div>
+              <div class="corpus-stats" aria-label="知识库统计">
+                <div><span>文件</span><strong id="corpus-source-count">—</strong></div>
+                <div><span>知识节点</span><strong id="corpus-node-count">—</strong></div>
+                <div><span>当前快照</span><strong id="corpus-snapshot">—</strong></div>
+              </div>
+              <div id="corpus-list-state" class="corpus-list-state" aria-live="polite">
+                正在读取知识库…
+              </div>
+              <div id="corpus-source-list" class="corpus-source-list"></div>
+              <button id="corpus-load-more" class="secondary-button full-width" type="button" hidden>
+                加载更多文件
+              </button>
+            </article>
+
+            <form id="corpus-form" class="panel corpus-upload">
               <div class="panel-heading">
                 <div>
                   <p class="eyebrow">INGEST &amp; PUBLISH</p>
-                  <h2>添加知识文件</h2>
+                  <h2>导入新文件</h2>
+                  <p class="panel-description">文件先提取并建立索引，全部成功后才进入检索快照。</p>
                 </div>
+                <span id="selected-file-count" class="count-badge">0 待导入</span>
               </div>
               <label id="drop-zone" class="drop-zone" for="source-files">
                 <span class="drop-icon" aria-hidden="true">＋</span>
@@ -160,19 +195,18 @@
                   <span class="button-spinner" aria-hidden="true"></span>
                 </button>
               </div>
-            </form>
-
-            <div class="panel info-panel">
-              <p class="eyebrow">HOW IT WORKS</p>
-              <h2>文件不会被镜像复制</h2>
-              <ol class="process-list">
-                <li><span>01</span><div><strong>计算指纹</strong><p>相同内容保持幂等，新内容形成新版本。</p></div></li>
-                <li><span>02</span><div><strong>保留结构</strong><p>提取标题、PDF 页码、Excel 单元格范围、行号和 JSON 路径。</p></div></li>
-                <li><span>03</span><div><strong>发布快照</strong><p>全部索引成功后才原子切换查询版本。</p></div></li>
-                <li><span>04</span><div><strong>回到原文</strong><p>每条证据保留来源 URI 和精确定位。</p></div></li>
-              </ol>
               <div id="ingest-result" class="operation-result" aria-live="polite"></div>
-            </div>
+            </form>
+          </div>
+
+          <div class="panel corpus-explainer">
+            <p class="eyebrow">FROM FILE TO EVIDENCE</p>
+            <ol class="process-list">
+              <li><span>01</span><div><strong>计算指纹</strong><p>相同内容保持幂等。</p></div></li>
+              <li><span>02</span><div><strong>保留结构</strong><p>提取页码、章节和单元格。</p></div></li>
+              <li><span>03</span><div><strong>原子发布</strong><p>索引全部成功才切换。</p></div></li>
+              <li><span>04</span><div><strong>证据回源</strong><p>保留 URI 与精确位置。</p></div></li>
+            </ol>
           </div>
         </section>
 

@@ -1,0 +1,22 @@
+:root {
+  color-scheme: dark;
+  --background: #0a0d12;
+  --surface: #10151d;
+  --surface-raised: #151b24;
+  --surface-soft: #0d1219;
+  --line: #242c38;
+  --line-strong: #344052;
+  --text: #edf2f8;
+  --muted: #8d99aa;
+  --subtle: #647083;
+  --accent: #73e0c1;
+  --accent-strong: #9af0d8;
+  --accent-ink: #06251d;
+  --warning: #f4c76e;
+  --danger: #ff8585;
+  --success: #7ee2b8;
+  --radius: 14px;
+  --radius-small: 9px;
+  --shadow: 0 24px 70px rgb(0 0 0 / 22%);
+  font-family: Inter, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+}

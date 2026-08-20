@@ -1,0 +1,128 @@
+.answer-text {
+  margin: 24px 0;
+  font-size: 15px;
+  line-height: 1.78;
+  white-space: pre-wrap;
+}
+
+.claims {
+  display: grid;
+  gap: 8px;
+}
+
+.claim-row {
+  padding: 11px 12px;
+  border-left: 2px solid #3f5e58;
+  color: var(--muted);
+  background: #0d131a;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.citation-chip {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border: 1px solid #31594d;
+  border-radius: 99px;
+  color: var(--accent);
+  font-family: ui-monospace, monospace;
+  font-size: 9px;
+}
+
+.timing-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin-top: 20px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+  color: var(--subtle);
+  font-family: ui-monospace, monospace;
+  font-size: 10px;
+}
+
+.evidence-column {
+  min-width: 0;
+}
+
+.evidence-header {
+  padding: 4px 2px 16px;
+}
+
+.empty-state {
+  display: grid;
+  justify-items: center;
+  padding: 58px 24px;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--radius);
+  color: var(--muted);
+  text-align: center;
+}
+
+.empty-state p {
+  max-width: 260px;
+  margin: 8px 0 0;
+  color: var(--subtle);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.empty-symbol {
+  margin-bottom: 12px;
+  color: var(--accent);
+  font-size: 28px;
+}
+
+.evidence-list {
+  display: grid;
+  gap: 10px;
+}
+
+.evidence-card {
+  padding: 15px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: var(--surface);
+}
+
+.evidence-card:hover {
+  border-color: #3a485b;
+}
+
+.evidence-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--subtle);
+  font-family: ui-monospace, monospace;
+  font-size: 9px;
+}
+
+.evidence-card h3 {
+  margin: 11px 0 7px;
+  font-size: 12px;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+
+.evidence-card p {
+  display: -webkit-box;
+  margin: 0;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.58;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 5;
+}
+
+.locator {
+  margin-top: 11px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  color: var(--subtle);
+  font-family: ui-monospace, monospace;
+  font-size: 9px;
+  overflow-wrap: anywhere;
+}

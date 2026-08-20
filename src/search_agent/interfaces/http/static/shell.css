@@ -1,0 +1,199 @@
+.app-shell {
+  display: grid;
+  grid-template-columns: 248px minmax(0, 1fr);
+  min-height: 100vh;
+}
+
+.sidebar {
+  position: sticky;
+  top: 0;
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  padding: 26px 18px 20px;
+  border-right: 1px solid var(--line);
+  background: rgb(10 13 18 / 88%);
+  backdrop-filter: blur(18px);
+}
+
+.brand {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  padding: 0 8px 26px;
+}
+
+.brand-mark {
+  display: grid;
+  width: 38px;
+  height: 38px;
+  place-items: center;
+  border: 1px solid #3c5e56;
+  border-radius: 11px;
+  color: var(--accent-strong);
+  background: #10211e;
+  font-family: ui-monospace, "Cascadia Code", monospace;
+  font-size: 13px;
+  font-weight: 800;
+  letter-spacing: -0.04em;
+}
+
+.brand strong,
+.brand small {
+  display: block;
+}
+
+.brand strong {
+  font-size: 14px;
+  letter-spacing: 0.01em;
+}
+
+.brand small {
+  margin-top: 3px;
+  color: var(--subtle);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.nav {
+  display: grid;
+  gap: 6px;
+}
+
+.nav-item {
+  display: flex;
+  gap: 11px;
+  align-items: center;
+  width: 100%;
+  padding: 11px 12px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  color: var(--muted);
+  background: transparent;
+  font-size: 13px;
+  text-align: left;
+  transition: 140ms ease;
+}
+
+.nav-item span {
+  width: 18px;
+  color: var(--subtle);
+  font-family: ui-monospace, monospace;
+  font-size: 18px;
+  text-align: center;
+}
+
+.nav-item:hover {
+  color: var(--text);
+  background: #111821;
+}
+
+.nav-item.is-active {
+  border-color: #293a3b;
+  color: var(--accent-strong);
+  background: #11201f;
+}
+
+.nav-item.is-active span {
+  color: var(--accent);
+}
+
+.connection-card {
+  margin-top: auto;
+  padding: 13px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: var(--surface-soft);
+}
+
+.connection-heading {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 13px;
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.connection-card label,
+.connection-card small {
+  color: var(--subtle);
+  font-size: 10px;
+}
+
+.connection-card input {
+  min-width: 0;
+  width: 100%;
+  height: 35px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: #090d12;
+  font-size: 11px;
+}
+
+.token-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 35px;
+  gap: 6px;
+  margin: 6px 0;
+}
+
+.workspace {
+  min-width: 0;
+  padding: 0 38px 48px;
+}
+
+.topbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  min-height: 116px;
+  border-bottom: 1px solid var(--line);
+}
+
+.topbar h1 {
+  margin: 5px 0 0;
+  font-size: clamp(24px, 3vw, 34px);
+  font-weight: 630;
+  letter-spacing: -0.035em;
+}
+
+.topbar-actions {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+
+.view {
+  padding-top: 28px;
+}
+
+.query-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.55fr) minmax(300px, 0.78fr);
+  gap: 28px;
+}
+
+.query-column {
+  display: grid;
+  gap: 18px;
+  align-content: start;
+}
+
+.two-column-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(300px, 0.8fr);
+  gap: 20px;
+}
+
+.system-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.system-actions {
+  margin-top: 20px;
+}

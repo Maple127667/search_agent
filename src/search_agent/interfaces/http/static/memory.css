@@ -1,0 +1,33 @@
+.memory-tiers {
+  display: grid;
+  gap: 21px;
+  margin: 26px 0;
+}
+
+.memory-tiers article {
+  display: flex;
+  gap: 13px;
+}
+
+.memory-tiers strong {
+  font-size: 12px;
+}
+
+.memory-tiers p {
+  margin: 4px 0 0;
+  color: var(--subtle);
+  font-size: 11px;
+  line-height: 1.55;
+}
+
+.tier-dot {
+  flex: 0 0 auto;
+  width: 9px;
+  height: 9px;
+  margin-top: 4px;
+  border-radius: 50%;
+}
+
+.tier-dot.hot { background: #f59a78; }
+.tier-dot.warm { background: var(--warning); }
+.tier-dot.cold { background: #79b7ee; }
