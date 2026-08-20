@@ -14,8 +14,9 @@ from search_agent.bootstrap import (
     StorageSettings,
     build_container,
 )
-from search_agent.interfaces.http import ApiController
+from search_agent.interfaces.http import ApiController, HttpControllerPolicy
 from search_agent.interfaces.http.server import handler_class
+from search_agent.interfaces.workers import Worker
 
 
 def test_live_http_adapter_serves_json_and_enforces_body_limit(tmp_path) -> None:
@@ -26,7 +27,16 @@ def test_live_http_adapter_serves_json_and_enforces_body_limit(tmp_path) -> None
         server=ServerSettings(api_token="test-token", max_body_bytes=8),
     )
     with build_container(settings) as container:
-        controller = ApiController(container, settings)
+        controller = ApiController(
+            container.querying,
+            container.corpus,
+            container.memory,
+            Worker(container.jobs, container.maintenance),
+            HttpControllerPolicy(
+                api_token=settings.server.api_token,
+                build_vector_by_default=settings.features.semantic,
+            ),
+        )
         server = ThreadingHTTPServer(
             ("127.0.0.1", 0),
             handler_class(controller, settings.server.max_body_bytes),
@@ -46,7 +56,11 @@ def test_live_http_adapter_serves_json_and_enforces_body_limit(tmp_path) -> None
             with urlopen(f"{base_url}/assets/app.js", timeout=2) as response:
                 assert response.status == 200
                 assert response.headers["X-Content-Type-Options"] == "nosniff"
-                assert b"SearchAgentApi" in response.read()
+                assert b"bindCorpus" in response.read()
+
+            with urlopen(f"{base_url}/assets/source-files.js", timeout=2) as response:
+                assert response.status == 200
+                assert b"sourceFromFile" in response.read()
 
             health = Request(
                 f"{base_url}/health",

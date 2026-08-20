@@ -6,8 +6,6 @@ import asyncio
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from search_agent.bootstrap import ApplicationContainer, AppSettings
-
 from .assets import StaticAsset, StaticAssetStore
 from .controller import ApiController
 from .types import HttpRequest, HttpResponse
@@ -94,10 +92,16 @@ def handler_class(
     return Handler
 
 
-def serve(container: ApplicationContainer, settings: AppSettings) -> None:
-    controller = ApiController(container, settings)
-    handler = handler_class(controller, settings.server.max_body_bytes)
-    server = ThreadingHTTPServer((settings.server.host, settings.server.port), handler)
+def serve(
+    controller: ApiController,
+    *,
+    host: str,
+    port: int,
+    max_body_bytes: int,
+) -> None:
+    """Run the HTTP adapter from explicit, interface-owned dependencies."""
+    handler = handler_class(controller, max_body_bytes)
+    server = ThreadingHTTPServer((host, port), handler)
     try:
         server.serve_forever()
     finally:

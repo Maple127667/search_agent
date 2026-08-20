@@ -14,19 +14,40 @@ from search_agent.application.ingestion import IngestSource
 from search_agent.application.memory import Remember
 from search_agent.application.querying import AskQuery
 from search_agent.application.retrieval import NoActiveSnapshotError
-from search_agent.bootstrap import ApplicationContainer, AppSettings
-from search_agent.domain import MemoryKind, MemoryProvenance, Query, QueryIntent, SourceKind
+from search_agent.domain import (
+    MemoryKind,
+    MemoryProvenance,
+    Query,
+    QueryIntent,
+    SourceKind,
+)
 from search_agent.interfaces.serialization import to_primitive
-from search_agent.interfaces.workers import Worker
 from search_agent.ports import ModelTransportError
 
+from .dependencies import (
+    CorpusUseCase,
+    HttpControllerPolicy,
+    MemoryUseCase,
+    QueryUseCase,
+    WorkerUseCase,
+)
 from .types import HttpRequest, HttpResponse
 
 
 class ApiController:
-    def __init__(self, container: ApplicationContainer, settings: AppSettings) -> None:
-        self._container = container
-        self._settings = settings
+    def __init__(
+        self,
+        querying: QueryUseCase,
+        corpus: CorpusUseCase,
+        memory: MemoryUseCase,
+        worker: WorkerUseCase,
+        policy: HttpControllerPolicy | None = None,
+    ) -> None:
+        self._querying = querying
+        self._corpus_use_case = corpus
+        self._memory = memory
+        self._worker = worker
+        self._policy = policy or HttpControllerPolicy()
 
     async def handle(self, request: HttpRequest) -> HttpResponse:
         if not self._authorized(request):
@@ -35,7 +56,7 @@ class ApiController:
             return HttpResponse(200, {"status": "ok"})
         if request.method == "GET" and request.path == "/v1/corpus/overview":
             try:
-                overview = await self._container.corpus.overview(
+                overview = await self._corpus_use_case.overview(
                     BrowseCorpus(
                         offset=_query_integer(request, "offset", 0),
                         limit=_query_integer(request, "limit", 100),
@@ -57,11 +78,9 @@ class ApiController:
             elif request.path == "/v1/memories":
                 result = await self._remember(payload)
             elif request.path == "/v1/memory/sweep":
-                result = await self._container.memory.sweep()
+                result = await self._memory.sweep()
             elif request.path == "/v1/worker/run-once":
-                result = await Worker(
-                    self._container.jobs, self._container.maintenance
-                ).run_once()
+                result = await self._worker.run_once()
             else:
                 return HttpResponse(404, {"error": "route not found"})
             return HttpResponse(200, to_primitive(result))
@@ -77,7 +96,7 @@ class ApiController:
             return HttpResponse(500, {"error": "internal service error"})
 
     def _authorized(self, request: HttpRequest) -> bool:
-        expected = self._settings.server.api_token
+        expected = self._policy.api_token
         if not expected:
             return True
         headers = {key.casefold(): value for key, value in request.headers}
@@ -106,20 +125,18 @@ class ApiController:
         query = Query(
             f"query-{uuid4().hex}", question, intent, conversation_turns=history
         )
-        return await self._container.querying.ask(
-            AskQuery(query, evidence_limit=evidence_limit)
-        )
+        return await self._querying.ask(AskQuery(query, evidence_limit=evidence_limit))
 
     async def _corpus(self, payload: Mapping[str, object]) -> object:
         raw_sources = payload.get("sources")
         if not isinstance(raw_sources, list):
             raise TypeError("sources must be an array")
         sources = tuple(self._source(item) for item in raw_sources)
-        return await self._container.corpus.update(
+        return await self._corpus_use_case.update(
             UpdateCorpus(
                 sources,
                 build_vector=_optional_bool(
-                    payload, "build_vector", self._settings.features.semantic
+                    payload, "build_vector", self._policy.build_vector_by_default
                 ),
                 activate=_optional_bool(payload, "activate", True),
                 enqueue_graph=_optional_bool(payload, "enqueue_graph", True),
@@ -127,7 +144,7 @@ class ApiController:
         )
 
     async def _remember(self, payload: Mapping[str, object]) -> object:
-        return await self._container.memory.remember(
+        return await self._memory.remember(
             Remember(
                 _required_string(payload, "content"),
                 MemoryKind(_optional_string(payload, "kind", MemoryKind.EPISODIC.value)),

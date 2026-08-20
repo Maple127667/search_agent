@@ -11,7 +11,8 @@ from search_agent.bootstrap import (
     StorageSettings,
     build_container,
 )
-from search_agent.interfaces.http import ApiController, HttpRequest
+from search_agent.interfaces.http import ApiController, HttpControllerPolicy, HttpRequest
+from search_agent.interfaces.workers import Worker
 from search_agent.ports import ModelTransportError
 
 
@@ -36,10 +37,27 @@ def request(
     return HttpRequest(method, path, content, headers)
 
 
+def build_controller(container, app_settings: AppSettings, *, querying=None) -> ApiController:
+    return ApiController(
+        querying or container.querying,
+        container.corpus,
+        container.memory,
+        Worker(container.jobs, container.maintenance),
+        HttpControllerPolicy(
+            api_token=app_settings.server.api_token,
+            build_vector_by_default=app_settings.features.semantic,
+        ),
+    )
+
+
+def test_http_policy_repr_hides_bearer_token() -> None:
+    assert "model-secret" not in repr(HttpControllerPolicy(api_token="model-secret"))
+
+
 def test_auth_health_corpus_and_memory_endpoints(tmp_path: Path) -> None:
     app_settings = settings(tmp_path)
     with build_container(app_settings) as container:
-        controller = ApiController(container, app_settings)
+        controller = build_controller(container, app_settings)
 
         unauthorized = asyncio.run(controller.handle(request("/health", method="GET", token="")))
         health = asyncio.run(controller.handle(request("/health", method="GET")))
@@ -84,7 +102,7 @@ def test_auth_health_corpus_and_memory_endpoints(tmp_path: Path) -> None:
 def test_maps_invalid_requests_and_missing_snapshot(tmp_path: Path) -> None:
     app_settings = settings(tmp_path, token="")
     with build_container(app_settings) as container:
-        controller = ApiController(container, app_settings)
+        controller = build_controller(container, app_settings)
 
         invalid_json = asyncio.run(
             controller.handle(HttpRequest("POST", "/v1/memories", b"{"))
@@ -124,8 +142,7 @@ def test_maps_stable_model_transport_error_without_adapter_dependency(tmp_path: 
 
     app_settings = settings(tmp_path, token="")
     with build_container(app_settings) as container:
-        controller = ApiController(container, app_settings)
-        container.querying = UnavailableQuery()
+        controller = build_controller(container, app_settings, querying=UnavailableQuery())
         response = asyncio.run(
             controller.handle(request("/v1/query", {"question": "anything"}, token=""))
         )
@@ -137,7 +154,7 @@ def test_maps_stable_model_transport_error_without_adapter_dependency(tmp_path: 
 def test_corpus_overview_returns_aggregated_sources(tmp_path: Path) -> None:
     app_settings = settings(tmp_path)
     with build_container(app_settings) as container:
-        controller = ApiController(container, app_settings)
+        controller = build_controller(container, app_settings)
 
         # Seed two sources via the corpus endpoint
         asyncio.run(
@@ -178,6 +195,7 @@ def test_corpus_overview_returns_aggregated_sources(tmp_path: Path) -> None:
     assert body["active_snapshot_id"] is not None
     names = [s["display_name"] for s in body["sources"]]
     assert names == ["Handbook", "Runbook"]
+    assert all(s["is_published"] for s in body["sources"])
 
 
 def test_corpus_overview_preserves_same_display_name_and_supports_pagination(
@@ -186,7 +204,7 @@ def test_corpus_overview_preserves_same_display_name_and_supports_pagination(
     """Distinct source URIs remain visible even when display names collide."""
     app_settings = settings(tmp_path)
     with build_container(app_settings) as container:
-        controller = ApiController(container, app_settings)
+        controller = build_controller(container, app_settings)
         asyncio.run(
             controller.handle(
                 request(
@@ -231,7 +249,7 @@ def test_corpus_overview_preserves_same_display_name_and_supports_pagination(
 def test_corpus_overview_rejects_invalid_pagination(tmp_path: Path) -> None:
     app_settings = settings(tmp_path)
     with build_container(app_settings) as container:
-        controller = ApiController(container, app_settings)
+        controller = build_controller(container, app_settings)
         non_integer = asyncio.run(
             controller.handle(request("/v1/corpus/overview?limit=many", method="GET"))
         )
@@ -250,7 +268,7 @@ def test_corpus_overview_rejects_invalid_pagination(tmp_path: Path) -> None:
 def test_corpus_overview_is_unauthorized_without_token(tmp_path: Path) -> None:
     app_settings = settings(tmp_path)
     with build_container(app_settings) as container:
-        controller = ApiController(container, app_settings)
+        controller = build_controller(container, app_settings)
         response = asyncio.run(
             controller.handle(request("/v1/corpus/overview", method="GET", token=""))
         )
