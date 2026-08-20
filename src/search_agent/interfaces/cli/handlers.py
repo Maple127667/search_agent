@@ -12,7 +12,6 @@ from search_agent.application.corpus import UpdateCorpus
 from search_agent.application.ingestion import IngestSource
 from search_agent.application.memory import Remember
 from search_agent.application.querying import AskQuery
-from search_agent.bootstrap import ApplicationContainer, AppSettings
 from search_agent.domain import (
     MemoryKind,
     MemoryProvenance,
@@ -20,20 +19,18 @@ from search_agent.domain import (
     QueryIntent,
     SourceKind,
 )
-from search_agent.interfaces.http import serve
-from search_agent.interfaces.workers import Worker, WorkerPolicy
 
+from .dependencies import CliDependencies
 from .evaluation import load_evaluation_suite
 
 
 async def dispatch(
     arguments: argparse.Namespace,
-    container: ApplicationContainer,
-    settings: AppSettings,
+    dependencies: CliDependencies,
 ) -> object:
     command = str(arguments.command)
     if command == "ingest":
-        return await _ingest(arguments, container, settings)
+        return await _ingest(arguments, dependencies)
     if command == "ask":
         query = Query(
             f"query-{uuid4().hex}",
@@ -41,11 +38,11 @@ async def dispatch(
             QueryIntent(arguments.intent),
             conversation_turns=tuple(arguments.history),
         )
-        return await container.querying.ask(
+        return await dependencies.querying.ask(
             AskQuery(query, evidence_limit=arguments.evidence_limit)
         )
     if command == "remember":
-        return await container.memory.remember(
+        return await dependencies.memory.remember(
             Remember(
                 arguments.content,
                 MemoryKind(arguments.kind),
@@ -57,43 +54,37 @@ async def dispatch(
             )
         )
     if command == "sweep-memory":
-        return await container.memory.sweep()
+        return await dependencies.memory.sweep()
     if command == "evaluate":
         suite = load_evaluation_suite(arguments.suite)
-        return await container.evaluation.run(suite, container.evaluation_target)
+        return await dependencies.evaluation.run(suite, dependencies.evaluation_target)
     if command == "worker":
-        worker = Worker(
-            container.jobs,
-            container.maintenance,
-            WorkerPolicy(poll_seconds=arguments.poll_seconds),
-        )
         if arguments.once:
-            return await worker.run_once()
+            return await dependencies.worker.run_once()
         stop = asyncio.Event()
-        await worker.run(stop)
+        await dependencies.worker.run(stop)
         return {"status": "stopped"}
     if command == "serve":
-        await asyncio.to_thread(serve, container, settings)
+        await asyncio.to_thread(dependencies.serve_http)
         return {"status": "stopped"}
     raise ValueError(f"unsupported command: {command}")
 
 
 async def _ingest(
     arguments: argparse.Namespace,
-    container: ApplicationContainer,
-    settings: AppSettings,
+    dependencies: CliDependencies,
 ) -> object:
     paths = tuple(dict.fromkeys(Path(value).expanduser().resolve() for value in arguments.paths))
     commands = await asyncio.gather(*(_source_command(path) for path in paths))
     if arguments.skip_index:
         results = await asyncio.gather(
-            *(container.ingestion.ingest(command) for command in commands)
+            *(dependencies.ingestion.ingest(command) for command in commands)
         )
         return {"ingestions": results, "index": None, "graph_job_id": None}
-    return await container.corpus.update(
+    return await dependencies.corpus.update(
         UpdateCorpus(
             tuple(commands),
-            build_vector=settings.features.semantic,
+            build_vector=dependencies.build_vector_by_default,
             enqueue_graph=not arguments.no_graph_job,
         )
     )
