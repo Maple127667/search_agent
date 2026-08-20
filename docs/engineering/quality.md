@@ -80,8 +80,12 @@ Ruff 行宽 100 并启用 E/F/I/UP/B/SIM/RUF。任何一个命令失败都不得
 - 不可回答测试是发布门的一部分，禁止以提高回答率为由放宽未知引用或无引用声明。
 
 评测框架当前默认门：Recall ≥ 0.80、citation precision ≥ 0.95、decision accuracy ≥ 0.95、
-p95 ≤ 3,000 ms、error rate ≤ 1%。框架已经实现，但仓库当前没有真实业务冻结金标集；在宣称
-检索质量达到生产水平前必须补齐，这是 P0 数据债务。
+p95 ≤ 3,000 ms、error rate ≤ 1%。冻结金标基线位于 `tests/golden/`（虚构通用知识语料，
+20 个多格式文档、35 条可答题与 4 条不可答题），经 `run_golden.py` 在真实网关上运行，
+用法与迁移规则见该目录 README。首轮基线（2026-08-20）发现不可答题会被形式化引用放行：
+声明门只校验引用成员关系与 quote 逐字性，不校验语义支撑。回归表征测试
+`tests/unit/application/answering/test_out_of_corpus_gate.py` 以 strict xfail 固化该缺口；
+在其转绿前，不得宣称拒答纪律达到生产水平。
 
 ## 6. 安全与隐私约束
 
