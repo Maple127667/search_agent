@@ -42,12 +42,14 @@ Domain 类型使用 `@dataclass(frozen=True, slots=True)`；构造即验证。�
 | --- | --- |
 | `models.py` | `ExtractorPort`、`EmbedderPort`、`RerankerPort`、`LanguageModelPort`、`EntityExtractorPort` |
 | `errors.py` | 模型 transport 不可用与 success payload 协议错误的稳定跨层语义 |
-| `storage.py` | 来源/快照/知识目录、词法/结构/向量索引、记忆、图、投影和发布端口 |
+| `storage.py` | 按用例拆分的摄取目录、revision 读取、语料浏览，以及快照/索引/记忆/图/发布端口 |
 | `ops.py` | UTC 时钟、单调计时器、领域事件和持久任务队列 |
 | `dtos.py` | 提取块、Embedding、图边、实体投影、模型消息/响应、事件、任务、来源分页 |
 
-应用服务应依赖最窄端口，例如只需读取节点就用 `KnowledgeCatalogPort`，不要为了方便统一依赖
-`CatalogPort`。端口是行为契约，不包含 SQLite SQL、HTTP 状态码或模型品牌。
+应用服务应依赖最窄端口：摄取使用 `IngestionCatalogPort`，索引和图维护只使用
+`RevisionReaderPort`，语料更新/浏览使用 `CorpusCatalogPort`，按 ID 读取节点使用
+`KnowledgeCatalogPort`。`SourceCatalogPort` 和 `CatalogPort` 只作为 adapter 完整契约及兼容
+表面，不得注入 application service。端口不包含 SQLite SQL、HTTP 状态码或模型品牌。
 
 ## 4. Application 用例
 
@@ -121,16 +123,20 @@ SQL 只允许存在于 SQLite adapter；数据库行不能穿过端口边界。
 | 目录/文件 | 当前职责 |
 | --- | --- |
 | `cli/parser.py` | 声明参数，不执行命令 |
+| `cli/dependencies.py` | CLI 可访问的窄用例协议、Worker 和 server runner 投影 |
 | `cli/handlers.py` | 文件读取和 application command 映射 |
 | `cli/evaluation.py` | 评测 JSON 的边界解析 |
-| `http/controller.py` | 鉴权、JSON 校验、状态码映射和用例调用 |
+| `http/dependencies.py` | HTTP controller 的窄用例协议和接口专用 policy |
+| `http/controller.py` | 鉴权、JSON 校验、状态码映射；只接收窄用例和 HTTP policy |
 | `http/server.py` | 标准库 HTTP server、请求体限制和安全响应头 |
 | `http/assets.py` | 包内静态资源路由 |
-| `http/static/` | 无构建步骤的 HTML/CSS/ES modules 控制台 |
+| `http/static/` | 无构建步骤的 HTML、按 tokens/layout/components/views 拆分的 CSS、按功能拆分的 ES modules |
 | `workers/runner.py` | reserve → handle → acknowledge/fail；空队列轮询 |
 | `serialization.py` | dataclass/枚举/时间到 JSON primitive 的统一转换 |
 
-接口层不得直接拼 SQL、构建图边、选择召回算法或解析模型输出。
+接口层不得直接拼 SQL、构建图边、选择召回算法或解析模型输出。CLI 进程入口负责把 bootstrap
+结果投影为 `CliDependencies`；controller、server 和 handler 不得持有 `ApplicationContainer`
+或完整 `AppSettings`。
 
 ## 7. Bootstrap 唯一装配
 

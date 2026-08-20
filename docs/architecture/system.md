@@ -68,6 +68,10 @@ flowchart TD
 - 具体实现只能在 `bootstrap/container.py` 选择；
 - `interfaces` 只做传输转换和生命周期，不把 HTTP/CLI 形状泄露给应用层。
 
+CLI `main` 是进程入口，允许调用 bootstrap 后立即把结果投影成窄 `CliDependencies`；完整
+`ApplicationContainer` 和 `AppSettings` 不得继续传入 HTTP controller、server 或命令 handler。
+HTTP controller 只接收其路由实际需要的用例协议、Worker 用例和 HTTP policy。
+
 模型 transport/protocol 错误由 `ports.errors` 定义稳定语义；adapter 负责产生它们，application
 只对协议/格式错误执行回答修复，interface 只将 transport 不可用映射为 502，不导入具体 adapter。
 

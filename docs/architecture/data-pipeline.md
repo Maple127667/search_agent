@@ -116,6 +116,8 @@ stateDiagram-v2
 派生索引并记录 FAILED。只有 READY 才能发布。
 
 当前没有来源删除/禁用 API。导入过的来源会继续进入后续完整快照，直到实现显式生命周期。
+Corpus overview 始终列出每个来源的最新 revision，并单独标记它是否属于 active snapshot；因此
+索引失败不会让已经提交的来源在控制台中消失，但未发布来源不能被查询链路读取。
 
 ## 6. SQLite 数据布局
 

@@ -155,7 +155,8 @@ update 只自动投递 graph refresh。
 ## 5. Web 控制台
 
 运行 `search-agent serve` 后打开 `http://127.0.0.1:8787/`。页面和 API 同源，不需要 Node.js
-build 或 CORS。支持文件批量导入、带引用查询、显式记忆、记忆清扫和执行一次 Worker。
+build 或 CORS。支持浏览已提取来源及其发布状态、文件批量导入、带引用查询、显式记忆、记忆
+清扫和执行一次 Worker。
 
 HTTP token 只存浏览器 `sessionStorage`，关闭 tab 后消失；模型 API key 不进入浏览器。页面使用
 严格 CSP、`X-Content-Type-Options: nosniff` 并禁止 iframe。服务更新后若页面仍显示旧格式，
@@ -248,15 +249,16 @@ POST /v1/worker/run-once
 
 后两者 body 可为 `{}`。生产运行独立 Worker，不依赖用户请求触发维护。
 
-### 6.5 Corpus overview（内部接口）
+### 6.5 Corpus overview
 
 ```http
 GET /v1/corpus/overview?offset=0&limit=100
 Authorization: Bearer <api_token>
 ```
 
-只读端点，返回当前知识库的聚合清单，供运维和内部工具浏览；**不对 C 端用户暴露**。
-无请求体。响应：
+只读端点，返回所有来源最新 revision 的聚合清单，供 Web 控制台和运维工具浏览。无请求体。
+`is_published` 表示该条最新 revision 是否属于当前 active snapshot；因此索引失败或还没有 active
+snapshot 时，已经提取的来源仍然可见，但必须显示为“未发布/不可检索”。响应：
 
 ```json
 {
@@ -271,18 +273,19 @@ Authorization: Bearer <api_token>
     {
       "display_name": "roadmap.md",
       "uri": "file:///...",
-      "media_type": "text/markdown",
-      "node_count": 125,
-      "latest_observed_at": "2026-08-12T07:05:57.909627+00:00"
+        "media_type": "text/markdown",
+        "node_count": 125,
+        "latest_observed_at": "2026-08-12T07:05:57.909627+00:00",
+        "is_published": true
     }
   ]
 }
 ```
 
-结果只统计 active snapshot 中的 revision，不累计历史版本；同名但 URI 不同的来源保持独立。
-`sources` 按 `display_name`、URI、source ID 稳定排序，每项包含该 snapshot revision 的节点数和
-观测时间。默认每页 100，`limit` 范围 1–500；还有下一页时返回 `next_offset`。空知识库或没有
-active snapshot 时返回 `total_sources: 0`、`next_offset: null` 和 `sources: []`。鉴权与其它端点
+结果每个来源只统计最新 revision，不累计历史版本；同名但 URI 不同的来源保持独立。`sources`
+按 `display_name`、URI、source ID 稳定排序，每项包含节点数、观测时间和发布状态。默认每页 100，
+`limit` 范围 1–500；还有下一页时返回 `next_offset`。只有目录本身为空时才返回
+`total_sources: 0` 和 `sources: []`；没有 active snapshot 不会隐藏已提取来源。鉴权与其它端点
 一致（本机无 token 时可省略 `Authorization`）。
 
 ### 6.6 错误映射

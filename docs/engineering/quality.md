@@ -9,9 +9,8 @@
 python -m pytest --cov
 python -m ruff check .
 python -m mypy src
-node --check src/search_agent/interfaces/http/static/api.js
-node --check src/search_agent/interfaces/http/static/app.js
-node --check src/search_agent/interfaces/http/static/ui.js
+Get-ChildItem src/search_agent/interfaces/http/static -Filter *.js |
+  ForEach-Object { node --check $_.FullName }
 ```
 
 当前 pytest 使用 strict config/markers，branch coverage 最低 85%；mypy 是 Python 3.11 strict，
@@ -30,22 +29,31 @@ Ruff 行宽 100 并启用 E/F/I/UP/B/SIM/RUF。任何一个命令失败都不得
 | ARCH-07 | `bootstrap/container.py` 是唯一组合根；禁止全局 service locator 和模块级可变单例 |
 | ARCH-08 | 跨边界数据使用不可变 domain/DTO，不传 sqlite row、HTTP request、供应商 response |
 
-架构测试扫描 imports 和 Python 文件体积。当前唯一登记例外是 HTTP controller 对
-`ModelTransportError` 的 adapter import；不得扩大，路线图要求迁移到核心错误契约。
+架构测试扫描 imports 和 Python 文件体积。接口层当前没有 adapter 导入例外；只有 CLI 进程
+入口允许调用 bootstrap 完成装配，controller、server 和命令 handler 不得接收整个 container。
 
 ## 3. 模块化和体积约束
 
 - 每个 production Python 文件 **MUST ≤ 500 行**；生成代码必须独立目录并注明生成器；
-- 新函数 **SHOULD ≤ 80 行**。超过 80 行必须说明它为何仍是单一事务/装配，超过 150 行必须拆分；
+- 超过 150 行的文件必须人工评估是否仍只有一个变更理由；150 行是评审触发点，不是拆分硬上限；
+- 新函数 **SHOULD ≤ 80 行**。超过 80 行必须说明它为何仍是单一事务、状态机或声明式装配；
+  不按固定行数机械拆分，但职责混合、分支持续增长或无法独立测试时必须拆分；
 - 一个模块只表达一个变更理由。命令、结果、服务、策略、错误、adapter、transport 不混写；
 - 禁止新增无边界的 `utils.py`/`helpers.py`/`common.py`；共享代码必须按业务概念命名；
 - 禁止把多个格式解析器、多个供应商客户端或多个存储后端堆入同一实现文件；
 - `__init__.py` 只定义稳定公共 API，不执行 I/O 或实例化服务；
+- Web 静态文件同样按变更理由拆分；新增 CSS/JS 超过 150 行时必须人工评估，不能回退到单一
+  bundle 大文件；
 - public symbol 和非显然策略必须有说明“为什么/不变量”的 docstring，禁止逐行复述代码；
 - 不为“以后可能用”提前增加抽象；第二个实现或明确测试接缝出现时再提取端口。
 
-`build_container` 可以超过函数建议值，因为它是声明式装配清单，但不得包含业务分支、I/O 或
-数据变换；当装配分组继续增长时拆为私有 factory，而不是迁移到 service。
+当前 `build_container` 超过 150 行后的评估结论是保留：它仍是声明式装配清单，条件只选择
+可选 adapter，不包含业务状态转换或持久化 I/O。若继续增加独立装配分组、出现嵌套业务分支或
+难以单独验证，则拆为同文件私有 factory，而不是迁移到 service。
+
+当前 Web 超过 150 行的已评估文件只有：`components.css`（跨视图设计系统组件）、`shell.css`
+（应用壳和布局）与 `index.html`（单页无模板静态骨架）。三者变更理由单一；架构测试固定该清单，
+新增或移除大文件都必须重新评估。视图行为和样式不得重新合并回这些文件。
 
 ## 4. 正确性与确定性约束
 
