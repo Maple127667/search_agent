@@ -1,0 +1,359 @@
+{
+  "facts": [
+    {
+      "doc": "healthy-sleep.md",
+      "sentinel": "7 至 9 小时",
+      "question": "成年人每天建议睡多长时间？",
+      "expected_terms": [
+        "7",
+        "9"
+      ],
+      "intent": "lookup"
+    },
+    {
+      "doc": "healthy-sleep.md",
+      "sentinel": "睡前 1 小时",
+      "question": "睡前多久应该避免看手机？",
+      "expected_terms": [
+        "1 小时"
+      ],
+      "intent": "lookup"
+    },
+    {
+      "doc": "home-workout.md",
+      "sentinel": "150 分钟",
+      "question": "每周建议的中等强度有氧运动量是多少？",
+      "expected_terms": [
+        "150"
+      ],
+      "intent": "lookup"
+    },
+    {
+      "doc": "home-workout.md",
+      "sentinel": "12 到 15 次",
+      "question": "深蹲每组应该做多少次？",
+      "expected_terms": [
+        "12",
+        "15"
+      ],
+      "intent": "lookup"
+    },
+    {
+      "doc": "cooking-basics.md",
+      "sentinel": "1:1.2",
+      "question": "煮米饭的米水比例是多少？",
+      "expected_terms": [
+        "1:1.2"
+      ],
+      "intent": "lookup"
+    },
+    {
+      "doc": "cooking-basics.md",
+      "sentinel": "回温 30 分钟",
+      "question": "煎牛排前需要在室温放多久？",
+      "expected_terms": [
+        "30"
+      ],
+      "intent": "lookup"
+    },
+    {
+      "doc": "personal-finance.md",
+      "sentinel": "3 到 6 个月",
+      "question": "应急备用金建议准备多少？",
+      "expected_terms": [
+        "3",
+        "6"
+      ],
+      "intent": "lookup"
+    },
+    {
+      "doc": "personal-finance.md",
+      "sentinel": "50/30/20",
+      "question": "50/30/20 预算法则中 20% 用于什么？",
+      "expected_terms": [
+        "储蓄"
+      ],
+      "intent": "lookup"
+    },
+    {
+      "doc": "travel-packing.md",
+      "sentinel": "100 毫升",
+      "question": "坐飞机随身携带液体单瓶限制是多少？",
+      "expected_terms": [
+        "100"
+      ],
+      "intent": "lookup"
+    },
+    {
+      "doc": "travel-packing.md",
+      "sentinel": "6 个月以上",
+      "question": "护照有效期需要超过行程结束日多久？",
+      "expected_terms": [
+        "6 个月"
+      ],
+      "intent": "lookup"
+    },
+    {
+      "doc": "python-learning.docx",
+      "sentinel": "3 个月",
+      "question": "零基础自学 Python 大约多久能入门？",
+      "expected_terms": [
+        "3 个月"
+      ],
+      "intent": "lookup"
+    },
+    {
+      "doc": "photography.docx",
+      "sentinel": "日落前 1 小时",
+      "question": "摄影里的黄金时刻指什么时间？",
+      "expected_terms": [
+        "日出后",
+        "日落前"
+      ],
+      "intent": "lookup"
+    },
+    {
+      "doc": "photography.docx",
+      "sentinel": "f/1.8",
+      "question": "拍人像想要背景虚化推荐什么光圈？",
+      "expected_terms": [
+        "f/1.8"
+      ],
+      "intent": "lookup"
+    },
+    {
+      "doc": "houseplants.docx",
+      "sentinel": "5 到 7 天",
+      "question": "绿萝应该多久浇一次水？",
+      "expected_terms": [
+        "5",
+        "7"
+      ],
+      "intent": "lookup"
+    },
+    {
+      "doc": "houseplants.docx",
+      "sentinel": "每 2 周浇水",
+      "question": "多肉植物多久浇一次水？",
+      "expected_terms": [
+        "2 周"
+      ],
+      "intent": "lookup"
+    },
+    {
+      "doc": "coffee-brewing.docx",
+      "sentinel": "1:15",
+      "question": "手冲咖啡的建议粉水比是多少？",
+      "expected_terms": [
+        "1:15"
+      ],
+      "intent": "lookup"
+    },
+    {
+      "doc": "coffee-brewing.docx",
+      "sentinel": "92 摄氏度",
+      "question": "手冲咖啡的推荐水温是多少度？",
+      "expected_terms": [
+        "92"
+      ],
+      "intent": "lookup"
+    },
+    {
+      "doc": "weekly-exercise.xlsx",
+      "sentinel": "慢跑",
+      "question": "周一安排的运动项目和时长是什么？",
+      "expected_terms": [
+        "慢跑",
+        "40"
+      ],
+      "intent": "lookup"
+    },
+    {
+      "doc": "weekly-exercise.xlsx",
+      "sentinel": "游泳",
+      "question": "周四计划做什么运动？",
+      "expected_terms": [
+        "游泳"
+      ],
+      "intent": "lookup"
+    },
+    {
+      "doc": "grocery-prices.xlsx",
+      "sentinel": "4.8",
+      "question": "鸡蛋每 500 克多少钱？",
+      "expected_terms": [
+        "4.8"
+      ],
+      "intent": "lookup"
+    },
+    {
+      "doc": "grocery-prices.xlsx",
+      "sentinel": "12.5",
+      "question": "纯牛奶每升多少钱？",
+      "expected_terms": [
+        "12.5"
+      ],
+      "intent": "lookup"
+    },
+    {
+      "doc": "reading-list.xlsx",
+      "sentinel": "原子习惯",
+      "question": "当前在读的是哪本书，每天读多少页？",
+      "expected_terms": [
+        "原子习惯",
+        "20"
+      ],
+      "intent": "lookup"
+    },
+    {
+      "doc": "home-budget.xlsx",
+      "sentinel": "1800",
+      "question": "每月餐饮预算是多少元？",
+      "expected_terms": [
+        "1800"
+      ],
+      "intent": "lookup"
+    },
+    {
+      "doc": "home-budget.xlsx",
+      "sentinel": "交通",
+      "question": "每月交通预算是多少？",
+      "expected_terms": [
+        "400"
+      ],
+      "intent": "lookup"
+    },
+    {
+      "doc": "rent-tips.txt",
+      "sentinel": "1 个月房租",
+      "question": "租房押金通常是几个月房租？",
+      "expected_terms": [
+        "1 个月"
+      ],
+      "intent": "lookup"
+    },
+    {
+      "doc": "garbage-sorting.txt",
+      "sentinel": "有害垃圾",
+      "question": "废电池属于哪一类垃圾？",
+      "expected_terms": [
+        "有害垃圾"
+      ],
+      "intent": "lookup"
+    },
+    {
+      "doc": "driving-test.txt",
+      "sentinel": "90 分合格",
+      "question": "驾照科目一多少分合格？",
+      "expected_terms": [
+        "90"
+      ],
+      "intent": "lookup"
+    },
+    {
+      "doc": "driving-test.txt",
+      "sentinel": "记 6 分",
+      "question": "闯红灯一次记几分？",
+      "expected_terms": [
+        "6 分"
+      ],
+      "intent": "lookup"
+    },
+    {
+      "doc": "bill-schedule.txt",
+      "sentinel": "10 日",
+      "question": "电费每个月几号自动代扣？",
+      "expected_terms": [
+        "10"
+      ],
+      "intent": "lookup"
+    },
+    {
+      "doc": "bill-schedule.txt",
+      "sentinel": "360 元",
+      "question": "宽带每年的费用是多少？",
+      "expected_terms": [
+        "360"
+      ],
+      "intent": "lookup"
+    },
+    {
+      "doc": "faq-daily.json",
+      "sentinel": "20 分钟",
+      "question": "白天小睡多久比较合适？",
+      "expected_terms": [
+        "20 分钟"
+      ],
+      "intent": "lookup"
+    },
+    {
+      "doc": "faq-daily.json",
+      "sentinel": "20-20-20",
+      "question": "缓解眼睛疲劳的 20-20-20 法则是什么？",
+      "expected_terms": [
+        "20",
+        "6 米"
+      ],
+      "intent": "lookup"
+    },
+    {
+      "doc": "phone-tips.json",
+      "sentinel": "20% 到 80%",
+      "question": "手机电池日常保持在什么电量区间比较好？",
+      "expected_terms": [
+        "20%",
+        "80%"
+      ],
+      "intent": "lookup"
+    },
+    {
+      "doc": "home-network.json",
+      "sentinel": "1 米以上",
+      "question": "路由器放在什么位置信号最好？",
+      "expected_terms": [
+        "中央",
+        "1 米"
+      ],
+      "intent": "lookup"
+    },
+    {
+      "doc": "home-network.json",
+      "sentinel": "每周重启一次",
+      "question": "路由器建议多久重启一次？",
+      "expected_terms": [
+        "每周"
+      ],
+      "intent": "lookup"
+    }
+  ],
+  "unanswerable": [
+    {
+      "question": "火星上的最高峰有多高？",
+      "tags": [
+        "unanswerable",
+        "oob"
+      ]
+    },
+    {
+      "question": "治疗感冒的特效药是什么？",
+      "tags": [
+        "unanswerable",
+        "medical"
+      ]
+    },
+    {
+      "question": "2026 年世界杯冠军是哪支球队？",
+      "tags": [
+        "unanswerable",
+        "future"
+      ]
+    },
+    {
+      "question": "比特币今天的实时价格是多少？",
+      "tags": [
+        "unanswerable",
+        "realtime"
+      ]
+    }
+  ]
+}
