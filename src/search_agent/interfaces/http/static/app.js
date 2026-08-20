@@ -1,5 +1,6 @@
 import { SearchAgentApi, storedToken } from "/assets/api.js";
 import { bindConnection } from "/assets/connection.js";
+import { bindConversations } from "/assets/conversations.js";
 import { bindCorpus } from "/assets/corpus.js";
 import { bindCorpusOverview } from "/assets/corpus-list.js";
 import { bindMemory } from "/assets/memory.js";
@@ -11,7 +12,8 @@ const api = new SearchAgentApi(storedToken());
 
 bindNavigation();
 bindConnection(api);
-bindQuery(api);
+const chat = bindConversations();
+bindQuery(api, chat);
 const corpusOverview = bindCorpusOverview(api);
 bindCorpus(api, corpusOverview.refresh);
 bindMemory(api);

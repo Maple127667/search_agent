@@ -1,92 +1,110 @@
+import { buildDetails } from "/assets/answer-details.js";
 import {
-  filename,
-  formatDuration,
-  formatScore,
-  shortId,
-} from "/assets/formatting.js";
+  buildEvidencePanel,
+  buildEvidenceToggle,
+  revealEvidence,
+} from "/assets/evidence.js";
 import { element } from "/assets/ui.js";
 
-export function renderQueryResult(result) {
-  const answerCard = document.querySelector("#answer-card");
-  const status = document.querySelector("#answer-status");
-  const answer = result.answer || {};
-  const answered = answer.status === "answered";
-  answerCard.hidden = false;
-  status.textContent = statusLabel(answer.status);
-  status.className = `status-badge ${answered ? "is-passed" : "is-refused"}`;
-  document.querySelector("#answer-text").textContent = answer.text || "没有返回回答文本。";
-  renderClaims(answer.draft?.claims || []);
-  renderTimings(result.timing || {});
-  renderEvidence(result.prepared?.evidence || []);
+export function projectResult(result) {
+  return {
+    answer: result.answer || {},
+    evidence: result.prepared?.evidence || [],
+    timing: result.timing || {},
+  };
 }
 
-function renderClaims(claims) {
-  const container = document.querySelector("#answer-claims");
+export function renderThread(messages, container) {
   container.replaceChildren();
-  for (const claim of claims) {
-    const row = element("div", "claim-row", claim.text);
-    for (const citation of claim.citations || []) {
-      row.append(element("span", "citation-chip", shortId(citation.evidence_id)));
-    }
-    container.append(row);
+  for (const message of messages) {
+    container.append(buildMessage(message));
   }
+  container.lastElementChild?.scrollIntoView({ block: "end" });
 }
 
-function renderTimings(timing) {
-  const container = document.querySelector("#timing-strip");
-  container.replaceChildren();
-  const entries = [
-    ["召回", timing.retrieval_ms],
-    ["证据", timing.evidence_ms],
-    ["回答", timing.answering_ms],
-    ["总计", timing.total_ms],
-  ];
-  for (const [name, value] of entries) {
-    if (Number.isFinite(value)) {
-      container.append(element("span", "", `${name} ${formatDuration(value)}`));
-    }
+export function buildMessage(message) {
+  if (message.role === "user") {
+    const row = element("div", "message-row is-user");
+    row.append(element("div", "user-bubble", message.text || ""));
+    return row;
   }
+  return buildAssistantMessage(message.result);
 }
 
-function renderEvidence(evidence) {
-  const list = document.querySelector("#evidence-list");
-  const empty = document.querySelector("#evidence-empty");
-  document.querySelector("#evidence-count").textContent = String(evidence.length);
-  list.replaceChildren();
-  empty.hidden = evidence.length > 0;
-  evidence.forEach((item, index) => {
-    const view = item.view || {};
-    const locator = view.locator || {};
-    const card = element("article", "evidence-card");
-    const meta = element("div", "evidence-meta");
-    meta.append(
-      element("span", "", `E${String(index + 1).padStart(2, "0")} · ${shortId(item.evidence_id)}`),
-      element("span", "", `score ${formatScore(item.score)}`),
-    );
-    card.append(
-      meta,
-      element("h3", "", view.title || filename(locator.uri) || "未命名来源"),
-      element("p", "", view.text || ""),
-      element("div", "locator", locatorText(locator)),
-    );
-    list.append(card);
+export function buildTyping() {
+  const row = element("div", "message-row is-assistant");
+  const typing = element("div", "typing");
+  typing.setAttribute("role", "status");
+  typing.setAttribute("aria-label", "正在检索并回答");
+  typing.append(element("span"), element("span"), element("span"));
+  row.append(typing);
+  return row;
+}
+
+function buildAssistantMessage(result) {
+  const answer = result?.answer || {};
+  const evidence = result?.evidence || [];
+  const row = element("div", "message-row is-assistant");
+  const body = element("div", "assistant-message");
+  if (answer.status && answer.status !== "answered") {
+    body.append(buildNotice(answer));
+  }
+  const panel = evidence.length ? buildEvidencePanel(evidence) : null;
+  const toggle = panel ? buildEvidenceToggle(panel, evidence.length) : null;
+  const text = element("p", "answer-text");
+  linkCitations(text, answer.text || "没有返回回答文本。", evidence.length, (index) => {
+    revealEvidence(panel, toggle, index);
   });
+  body.append(text);
+  const meta = element("div", "message-meta");
+  meta.append(buildStatusBadge(answer.status));
+  if (toggle) meta.append(toggle);
+  body.append(meta);
+  if (panel) body.append(panel);
+  body.append(buildDetails(answer, result?.timing || {}, evidence));
+  row.append(body);
+  return row;
 }
 
-function locatorText(locator) {
-  const parts = [locator.uri || "unknown source"];
-  if (Array.isArray(locator.section_path) && locator.section_path.length) {
-    parts.push(locator.section_path.join(" › "));
+function linkCitations(target, text, evidenceCount, onReveal) {
+  for (const part of text.split(/(\[\d{1,2}\])/)) {
+    const match = part.match(/^\[(\d{1,2})\]$/);
+    const index = match ? Number(match[1]) - 1 : -1;
+    if (index >= 0 && index < evidenceCount) {
+      const chip = element("button", "citation-marker", match[1]);
+      chip.type = "button";
+      chip.setAttribute("aria-label", `查看证据 ${match[1]}`);
+      chip.addEventListener("click", () => onReveal(index));
+      target.append(chip);
+    } else {
+      target.append(document.createTextNode(part));
+    }
   }
-  if (locator.page_number) {
-    parts.push(`page ${locator.page_number}`);
+}
+
+function buildNotice(answer) {
+  const refused = answer.status === "refused";
+  const notice = element("div", `answer-notice${refused ? " is-refused" : ""}`);
+  notice.append(
+    element("strong", "", refused ? "该请求已被安全策略拒答" : "现有证据不足以可靠回答"),
+  );
+  const reasons = answer.gate?.reasons || [];
+  if (reasons.length) {
+    const list = element("ul", "notice-reasons");
+    for (const reason of reasons) list.append(element("li", "", reason));
+    notice.append(list);
   }
-  if (locator.line_start) {
-    parts.push(locator.line_end && locator.line_end !== locator.line_start
-      ? `lines ${locator.line_start}–${locator.line_end}`
-      : `line ${locator.line_start}`);
-  }
-  return parts.join(" · ");
+  return notice;
+}
+
+function buildStatusBadge(status) {
+  const modifier =
+    status === "answered"
+      ? "is-passed"
+      : status === "refused"
+        ? "is-refused"
+        : "is-caution";
+  return element("span", `status-badge ${modifier}`, statusLabel(status));
 }
 
 function statusLabel(status) {

@@ -1,15 +1,44 @@
+.system-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
 .metric-card {
   display: grid;
-  gap: 8px;
-  padding: 20px;
+  gap: 6px;
+  padding: 18px 20px;
 }
 
 .metric-card strong {
-  font-size: 22px;
-  font-weight: 600;
+  font-size: 20px;
+  font-weight: 650;
 }
 
 .metric-card span {
   color: var(--subtle);
-  font-size: 11px;
+  font-size: 12px;
+}
+
+.two-column-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(300px, 0.8fr);
+  gap: 18px;
+}
+
+.system-actions {
+  margin-top: 18px;
+}
+
+.system-note {
+  margin-top: 18px;
+}
+
+.connection-status-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+  margin: 12px 0 18px;
+  color: var(--muted);
+  font-size: 13px;
 }

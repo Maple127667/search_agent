@@ -1,22 +1,32 @@
 :root {
-  color-scheme: dark;
-  --background: #0a0d12;
-  --surface: #10151d;
-  --surface-raised: #151b24;
-  --surface-soft: #0d1219;
-  --line: #242c38;
-  --line-strong: #344052;
-  --text: #edf2f8;
-  --muted: #8d99aa;
-  --subtle: #647083;
-  --accent: #73e0c1;
-  --accent-strong: #9af0d8;
-  --accent-ink: #06251d;
-  --warning: #f4c76e;
-  --danger: #ff8585;
-  --success: #7ee2b8;
+  color-scheme: light;
+  --background: #ffffff;
+  --surface: #ffffff;
+  --surface-soft: #f7f8fa;
+  --sidebar: #f7f8fa;
+  --line: #e9ebf0;
+  --line-strong: #dcdfe7;
+  --text: #26282e;
+  --muted: #5c6470;
+  --subtle: #8b93a3;
+  --accent: #4d6bfe;
+  --accent-strong: #3f5cf0;
+  --accent-soft: #eef1ff;
+  --accent-line: #ccd5fe;
+  --bubble-user: #eff2fb;
+  --success: #1f9d55;
+  --success-soft: #e9f7ef;
+  --warning: #9a6200;
+  --warning-soft: #fff7e8;
+  --warning-line: #f0dfba;
+  --danger: #d64545;
+  --danger-soft: #fdf0f0;
+  --danger-line: #f3d3d3;
   --radius: 14px;
-  --radius-small: 9px;
-  --shadow: 0 24px 70px rgb(0 0 0 / 22%);
-  font-family: Inter, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --radius-small: 10px;
+  --shadow-soft: 0 2px 14px rgb(31 35 41 / 8%);
+  --shadow-pop: 0 10px 32px rgb(31 35 41 / 10%);
+  font-family:
+    -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", "Helvetica Neue", Arial, sans-serif;
 }

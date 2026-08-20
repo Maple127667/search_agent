@@ -1,20 +1,20 @@
 .drop-zone {
   display: grid;
   justify-items: center;
-  margin-top: 22px;
-  padding: 42px 20px;
+  margin-top: 20px;
+  padding: 40px 20px;
   border: 1px dashed var(--line-strong);
   border-radius: 12px;
   color: var(--muted);
-  background: #0c1118;
+  background: var(--surface-soft);
   text-align: center;
   transition: 140ms ease;
 }
 
 .drop-zone:hover,
 .drop-zone.is-dragging {
-  border-color: #568779;
-  background: #0e1918;
+  border-color: var(--accent);
+  background: var(--accent-soft);
 }
 
 .drop-zone input {
@@ -31,23 +31,23 @@
 
 .drop-zone span:last-of-type {
   color: var(--subtle);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .drop-icon {
   display: grid;
-  width: 34px;
-  height: 34px;
+  width: 36px;
+  height: 36px;
   place-items: center;
-  border: 1px solid #3b5f57;
   border-radius: 50%;
   color: var(--accent);
-  background: #10211e;
+  background: var(--accent-soft);
+  font-size: 18px;
 }
 
 .selected-files {
   display: grid;
-  gap: 7px;
+  gap: 8px;
   margin-top: 12px;
 }
 
@@ -56,12 +56,12 @@
   grid-template-columns: minmax(0, 1fr) auto auto;
   gap: 10px;
   align-items: center;
-  padding: 9px 11px;
+  padding: 9px 12px;
   border: 1px solid var(--line);
-  border-radius: 8px;
-  color: var(--muted);
-  background: #0d1219;
-  font-size: 11px;
+  border-radius: 9px;
+  color: var(--subtle);
+  background: var(--surface-soft);
+  font-size: 12px;
 }
 
 .file-row strong {
@@ -76,34 +76,40 @@
   border: 0;
   color: var(--subtle);
   background: transparent;
+  font-size: 14px;
+}
+
+.file-remove:hover {
+  color: var(--danger);
 }
 
 .process-list {
   display: grid;
-  gap: 19px;
-  margin: 24px 0 0;
+  gap: 18px;
+  margin: 22px 0 0;
   padding: 0;
   list-style: none;
 }
 
 .process-list li {
   display: flex;
-  gap: 13px;
+  gap: 12px;
 }
 
 .process-list li > span {
   color: var(--accent);
-  font-family: ui-monospace, monospace;
-  font-size: 10px;
+  font-family: ui-monospace, "Cascadia Code", monospace;
+  font-size: 11px;
+  font-weight: 700;
 }
 
 .process-list strong {
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .process-list p {
   margin: 4px 0 0;
   color: var(--subtle);
-  font-size: 11px;
-  line-height: 1.55;
+  font-size: 12px;
+  line-height: 1.6;
 }

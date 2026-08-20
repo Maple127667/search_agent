@@ -155,8 +155,10 @@ update 只自动投递 graph refresh。
 ## 5. Web 控制台
 
 运行 `search-agent serve` 后打开 `http://127.0.0.1:8787/`。页面和 API 同源，不需要 Node.js
-build 或 CORS。支持浏览已提取来源及其发布状态、文件批量导入、带引用查询、显式记忆、记忆
-清扫和执行一次 Worker。
+build 或 CORS。控制台是对话优先的聊天界面：首页为对话视图，左侧栏管理历史对话（保存在浏览器
+`localStorage`），回答中的 `[n]` 引用标记可展开对应证据卡片（来源 URI、页/行/章节定位和原文）。
+侧栏底部的知识库、记忆、系统是次要视图，仍支持浏览已提取来源及其发布状态、文件批量导入、
+显式记忆、记忆清扫和执行一次 Worker。
 
 HTTP token 只存浏览器 `sessionStorage`，关闭 tab 后消失；模型 API key 不进入浏览器。页面使用
 严格 CSP、`X-Content-Type-Options: nosniff` 并禁止 iframe。服务更新后若页面仍显示旧格式，

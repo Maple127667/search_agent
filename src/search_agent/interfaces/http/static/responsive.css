@@ -1,11 +1,7 @@
 @media (max-width: 1080px) {
-  .query-layout,
-  .two-column-layout {
+  .two-column-layout,
+  .system-grid {
     grid-template-columns: 1fr;
-  }
-
-  .evidence-column {
-    padding-top: 10px;
   }
 }
 
@@ -16,56 +12,93 @@
 
   .sidebar {
     position: static;
-    width: 100%;
     height: auto;
-    padding: 16px;
+    padding: 12px 12px 10px;
     border-right: 0;
     border-bottom: 1px solid var(--line);
   }
 
   .brand {
-    padding-bottom: 14px;
+    padding-bottom: 10px;
+  }
+
+  .new-chat-button {
+    margin-bottom: 10px;
+  }
+
+  .conversation-list {
+    display: flex;
+    gap: 6px;
+    padding-bottom: 4px;
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+
+  .conversation-list:empty::after {
+    padding: 4px 10px;
+  }
+
+  .conversation-item {
+    flex: 0 0 auto;
+    max-width: 200px;
+    margin-bottom: 0;
+  }
+
+  .sidebar-footer {
+    margin-top: 8px;
   }
 
   .nav {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 
   .nav-item {
     justify-content: center;
-    padding: 9px 6px;
-    font-size: 10px;
-  }
-
-  .nav-item span {
-    display: none;
-  }
-
-  .connection-card {
-    margin-top: 14px;
+    padding: 8px 6px;
   }
 
   .workspace {
-    padding: 0 16px 32px;
+    height: auto;
+    overflow: visible;
   }
 
-  .topbar {
-    min-height: 96px;
+  .view-chat {
+    height: auto;
+    overflow: visible;
   }
 
-  .snapshot-chip,
-  .keyboard-hint {
+  .chat-scroll {
+    overflow: visible;
+  }
+
+  .chat-column {
+    min-height: 52vh;
+    padding: 20px 14px 28px;
+  }
+
+  .composer-wrap {
+    position: sticky;
+    bottom: 0;
+    padding: 8px 12px 12px;
+  }
+
+  .composer-hint {
     display: none;
   }
 
-  .three-columns,
-  .two-columns,
-  .system-grid {
+  .user-bubble {
+    max-width: 88%;
+  }
+
+  .secondary-column {
+    padding: 24px 14px 48px;
+  }
+
+  .two-columns {
     grid-template-columns: 1fr;
   }
 
-  .query-panel,
-  .answer-card,
+  .panel-padded,
   .two-column-layout > .panel,
   .system-actions > .panel {
     padding: 18px;

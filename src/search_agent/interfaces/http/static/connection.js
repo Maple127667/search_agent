@@ -5,13 +5,21 @@ import { setConnection } from "/assets/ui.js";
 export function bindConnection(api) {
   const tokenInput = document.querySelector("#api-token");
   tokenInput.value = storedToken();
+  updateTokenStatus();
   document.querySelector("#save-token").addEventListener("click", () => {
     saveToken(tokenInput.value);
     api.setToken(tokenInput.value);
+    updateTokenStatus();
     checkHealth(api);
   });
   document.querySelector("#check-health").addEventListener("click", () => checkHealth(api));
   checkHealth(api);
+}
+
+function updateTokenStatus() {
+  document.querySelector("#token-status").textContent = storedToken()
+    ? "已配置"
+    : "未配置";
 }
 
 async function checkHealth(api) {

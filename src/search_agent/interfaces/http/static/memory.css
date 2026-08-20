@@ -1,33 +1,33 @@
 .memory-tiers {
   display: grid;
-  gap: 21px;
-  margin: 26px 0;
+  gap: 18px;
+  margin: 22px 0;
 }
 
 .memory-tiers article {
   display: flex;
-  gap: 13px;
+  gap: 12px;
 }
 
 .memory-tiers strong {
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .memory-tiers p {
   margin: 4px 0 0;
   color: var(--subtle);
-  font-size: 11px;
-  line-height: 1.55;
+  font-size: 12px;
+  line-height: 1.6;
 }
 
 .tier-dot {
   flex: 0 0 auto;
   width: 9px;
   height: 9px;
-  margin-top: 4px;
+  margin-top: 5px;
   border-radius: 50%;
 }
 
 .tier-dot.hot { background: #f59a78; }
-.tier-dot.warm { background: var(--warning); }
+.tier-dot.warm { background: #f4c76e; }
 .tier-dot.cold { background: #79b7ee; }

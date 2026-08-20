@@ -3,14 +3,18 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="color-scheme" content="dark">
-    <meta name="description" content="Search Agent V4 本地证据检索控制台">
+    <meta name="color-scheme" content="light">
+    <meta name="description" content="Search Agent V4 本地证据检索助手">
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%234d6bfe'/%3E%3Ccircle cx='15' cy='15' r='7' fill='none' stroke='white' stroke-width='2.5'/%3E%3Cpath d='M20.5 20.5 26 26' stroke='white' stroke-width='2.5' stroke-linecap='round'/%3E%3C/svg%3E">
     <title>Search Agent V4</title>
     <link rel="stylesheet" href="/assets/tokens.css">
     <link rel="stylesheet" href="/assets/base.css">
     <link rel="stylesheet" href="/assets/shell.css">
     <link rel="stylesheet" href="/assets/components.css">
+    <link rel="stylesheet" href="/assets/chat.css">
+    <link rel="stylesheet" href="/assets/composer.css">
     <link rel="stylesheet" href="/assets/query.css">
+    <link rel="stylesheet" href="/assets/evidence.css">
     <link rel="stylesheet" href="/assets/corpus.css">
     <link rel="stylesheet" href="/assets/corpus-library.css">
     <link rel="stylesheet" href="/assets/corpus-sources.css">
@@ -20,281 +24,282 @@
   </head>
   <body>
     <div class="app-shell">
-      <aside class="sidebar">
+      <aside class="sidebar" aria-label="对话与视图导航">
         <div class="brand">
           <span class="brand-mark" aria-hidden="true">S4</span>
-          <span>
+          <span class="brand-text">
             <strong>Search Agent</strong>
-            <small>Evidence console</small>
+            <small>本地证据检索助手</small>
           </span>
         </div>
-
-        <nav class="nav" aria-label="主导航">
-          <button class="nav-item is-active" type="button" data-view="query">
-            <span aria-hidden="true">⌕</span> 检索问答
-          </button>
-          <button class="nav-item" type="button" data-view="corpus">
-            <span aria-hidden="true">◇</span> 知识数据
-          </button>
-          <button class="nav-item" type="button" data-view="memory">
-            <span aria-hidden="true">◌</span> 助手记忆
-          </button>
-          <button class="nav-item" type="button" data-view="system">
-            <span aria-hidden="true">⚙</span> 系统状态
-          </button>
-        </nav>
-
-        <div class="connection-card">
-          <div class="connection-heading">
+        <button id="new-chat" class="new-chat-button" type="button">
+          <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+          </svg>
+          新对话
+        </button>
+        <p class="sidebar-caption" id="conversation-caption">对话历史</p>
+        <ul id="conversation-list" class="conversation-list" aria-labelledby="conversation-caption"></ul>
+        <div class="sidebar-footer">
+          <nav class="nav" aria-label="辅助视图">
+            <button class="nav-item" type="button" data-view="corpus">
+              <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M3 2.5h7a2 2 0 0 1 2 2v9H5a2 2 0 0 1-2-2v-9Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
+                <path d="M12 4.5h1a1 1 0 0 1 1 1v8h-7" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
+              </svg>
+              知识库
+            </button>
+            <button class="nav-item" type="button" data-view="memory">
+              <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.3" />
+                <path d="M8 5v3l2 1.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+              </svg>
+              记忆
+            </button>
+            <button class="nav-item" type="button" data-view="system">
+              <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <circle cx="8" cy="8" r="2" stroke="currentColor" stroke-width="1.3" />
+                <path d="M8 1.8v1.7M8 12.5v1.7M1.8 8h1.7M12.5 8h1.7M3.6 3.6l1.2 1.2M11.2 11.2l1.2 1.2M12.4 3.6l-1.2 1.2M4.8 11.2l-1.2 1.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+              </svg>
+              系统
+            </button>
+          </nav>
+          <div class="connection-strip">
             <span id="connection-dot" class="status-dot is-pending"></span>
             <span id="connection-label">正在连接</span>
           </div>
-          <label for="api-token">HTTP Token</label>
-          <div class="token-row">
-            <input id="api-token" type="password" autocomplete="off" placeholder="本机无鉴权可留空">
-            <button id="save-token" class="icon-button" type="button" aria-label="保存并重连">↻</button>
-          </div>
-          <small>仅保存在当前浏览器会话中</small>
         </div>
       </aside>
 
       <main class="workspace">
-        <header class="topbar">
-          <div>
-            <p class="eyebrow" id="view-eyebrow">EVIDENCE-FIRST QUERY</p>
-            <h1 id="view-title">检索问答</h1>
-          </div>
-          <div class="topbar-actions">
-            <span class="snapshot-chip">LOCAL V4</span>
-            <button id="check-health" class="secondary-button" type="button">检查连接</button>
-          </div>
-        </header>
-
-        <section id="view-query" class="view is-visible" aria-labelledby="view-title">
-          <div class="query-layout">
-            <div class="query-column">
-              <form id="query-form" class="panel query-panel">
-                <label class="field-label" for="question">你想从知识库中确认什么？</label>
-                <textarea id="question" rows="5" required placeholder="例如：设备进入过热保护后，第一步应该检查什么？"></textarea>
-
-                <div class="form-grid three-columns">
-                  <label>
-                    <span>查询意图</span>
-                    <select id="query-intent">
-                      <option value="lookup">精确查找</option>
-                      <option value="explain">解释说明</option>
-                      <option value="compare">多来源比较</option>
-                      <option value="summarize">归纳总结</option>
-                      <option value="enumerate">列举信息</option>
-                    </select>
-                  </label>
-                  <label>
-                    <span>证据上限</span>
-                    <input id="evidence-limit" type="number" min="1" max="20" value="8">
-                  </label>
-                  <label>
-                    <span>会话历史</span>
-                    <button id="toggle-history" class="field-button" type="button">添加上下文</button>
-                  </label>
+        <section id="view-chat" class="view view-chat is-visible" aria-label="对话">
+          <div id="chat-scroll" class="chat-scroll">
+            <div class="chat-column">
+              <div id="chat-empty" class="chat-empty">
+                <h1>向知识库提一个问题</h1>
+                <p>回答基于本地快照中的证据生成；点击回答中的 [n] 标记，可回查来源与原文位置。</p>
+                <div class="suggestions">
+                  <button class="suggestion-chip" type="button" data-question="设备进入过热保护后，第一步应该检查什么？">设备进入过热保护后，第一步应该检查什么？</button>
+                  <button class="suggestion-chip" type="button" data-question="恢复演练多久执行一次？">恢复演练多久执行一次？</button>
+                  <button class="suggestion-chip" type="button" data-question="库存盘点差异的处理流程是什么？">库存盘点差异的处理流程是什么？</button>
                 </div>
-
-                <label id="history-field" class="history-field" for="query-history" hidden>
-                  <span>每行作为一条历史消息</span>
-                  <textarea id="query-history" rows="3" placeholder="用户正在比较基础版和专业版"></textarea>
+              </div>
+              <div id="message-list" class="message-list" aria-live="polite"></div>
+            </div>
+          </div>
+          <div class="composer-wrap">
+            <form id="query-form" class="composer">
+              <label class="visually-hidden" for="question">输入问题</label>
+              <textarea id="question" rows="2" required placeholder="输入问题，Enter 发送，Shift + Enter 换行"></textarea>
+              <div class="composer-bar">
+                <label class="composer-field">
+                  <span>意图</span>
+                  <select id="query-intent" aria-label="查询意图">
+                    <option value="lookup">精确查找</option>
+                    <option value="explain">解释说明</option>
+                    <option value="compare">多来源比较</option>
+                    <option value="summarize">归纳总结</option>
+                    <option value="enumerate">列举信息</option>
+                  </select>
                 </label>
+                <label class="composer-field">
+                  <span>证据上限</span>
+                  <input id="evidence-limit" type="number" min="1" max="20" value="8" aria-label="证据上限">
+                </label>
+                <button id="ask-button" class="send-button" type="submit" aria-label="发送">
+                  <span class="button-label">
+                    <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <path d="M2.5 8h10M9 3.5 13.5 8 9 12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                  </span>
+                  <span class="button-spinner" aria-hidden="true"></span>
+                </button>
+              </div>
+            </form>
+            <p class="composer-hint">回答只引用当前快照中的证据，证据不足时会明确说明。</p>
+          </div>
+        </section>
 
+        <section id="view-corpus" class="view" aria-label="知识库" hidden>
+          <div class="secondary-column">
+            <header class="view-header">
+              <h1>知识库</h1>
+              <p>浏览已提取的来源与发布状态，或导入新文件并发布为可检索快照。</p>
+            </header>
+            <div class="corpus-layout">
+              <article id="corpus-library" class="panel corpus-library" aria-labelledby="corpus-library-title">
+                <div class="panel-heading">
+                  <div>
+                    <h2 id="corpus-library-title">知识库文件</h2>
+                    <p class="panel-description">已提取的来源都会显示；绿色状态表示当前可被检索。</p>
+                  </div>
+                  <button id="refresh-corpus" class="secondary-button compact-button" type="button">刷新</button>
+                </div>
+                <div class="corpus-stats" aria-label="知识库统计">
+                  <div><span>文件</span><strong id="corpus-source-count">—</strong></div>
+                  <div><span>知识节点</span><strong id="corpus-node-count">—</strong></div>
+                  <div><span>当前快照</span><strong id="corpus-snapshot">—</strong></div>
+                </div>
+                <div id="corpus-list-state" class="corpus-list-state" aria-live="polite">
+                  正在读取知识库…
+                </div>
+                <div id="corpus-source-list" class="corpus-source-list"></div>
+                <button id="corpus-load-more" class="secondary-button full-width" type="button" hidden>
+                  加载更多文件
+                </button>
+              </article>
+
+              <form id="corpus-form" class="panel corpus-upload">
+                <div class="panel-heading">
+                  <div>
+                    <h2>导入新文件</h2>
+                    <p class="panel-description">文件先提取并建立索引，全部成功后才进入检索快照。</p>
+                  </div>
+                  <span id="selected-file-count" class="count-badge">0 待导入</span>
+                </div>
+                <label id="drop-zone" class="drop-zone" for="source-files">
+                  <span class="drop-icon" aria-hidden="true">＋</span>
+                  <strong>选择或拖入文件</strong>
+                  <span>支持 DOCX、PDF、XLSX/XLSM、Markdown、纯文本和 JSON</span>
+                  <input id="source-files" type="file" multiple accept=".docx,.docm,.pdf,.xlsx,.xlsm,.xltx,.xltm,.md,.markdown,.txt,.json,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/pdf,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/plain,text/markdown,application/json">
+                </label>
+                <div id="selected-files" class="selected-files"></div>
                 <div class="form-actions">
-                  <p class="keyboard-hint"><kbd>Ctrl</kbd> + <kbd>Enter</kbd> 提交</p>
-                  <button id="ask-button" class="primary-button" type="submit">
-                    <span class="button-label">检索并回答</span>
+                  <label class="check-row">
+                    <input id="enqueue-graph" type="checkbox" checked>
+                    <span>发布后刷新冷层图谱</span>
+                  </label>
+                  <button id="ingest-button" class="primary-button" type="submit" disabled>
+                    <span class="button-label">导入并发布快照</span>
                     <span class="button-spinner" aria-hidden="true"></span>
                   </button>
                 </div>
+                <div id="ingest-result" class="operation-result" aria-live="polite"></div>
               </form>
+            </div>
 
-              <article id="answer-card" class="panel answer-card" hidden>
+            <div class="panel corpus-explainer">
+              <p class="eyebrow">从文件到证据</p>
+              <ol class="process-list">
+                <li><span>01</span><div><strong>计算指纹</strong><p>相同内容保持幂等。</p></div></li>
+                <li><span>02</span><div><strong>保留结构</strong><p>提取页码、章节和单元格。</p></div></li>
+                <li><span>03</span><div><strong>原子发布</strong><p>索引全部成功才切换。</p></div></li>
+                <li><span>04</span><div><strong>证据回源</strong><p>保留 URI 与精确位置。</p></div></li>
+              </ol>
+            </div>
+          </div>
+        </section>
+
+        <section id="view-memory" class="view" aria-label="记忆" hidden>
+          <div class="secondary-column">
+            <header class="view-header">
+              <h1>记忆</h1>
+              <p>显式写入助手记忆，按温度分层保留；也可以立即执行一次记忆清扫。</p>
+            </header>
+            <div class="two-column-layout">
+              <form id="memory-form" class="panel">
                 <div class="panel-heading">
                   <div>
-                    <p class="eyebrow">VERIFIED ANSWER</p>
-                    <h2>回答</h2>
+                    <h2>写入助手记忆</h2>
                   </div>
-                  <span id="answer-status" class="status-badge"></span>
                 </div>
-                <p id="answer-text" class="answer-text"></p>
-                <div id="answer-claims" class="claims"></div>
-                <div id="timing-strip" class="timing-strip"></div>
+                <label>
+                  <span>记忆内容</span>
+                  <textarea id="memory-content" rows="5" required placeholder="例如：用户偏好使用摄氏度，并希望回答保持简洁。"></textarea>
+                </label>
+                <div class="form-grid two-columns">
+                  <label>
+                    <span>记忆层</span>
+                    <select id="memory-kind">
+                      <option value="working">Working · 当前任务</option>
+                      <option value="episodic" selected>Episodic · 近期交互</option>
+                      <option value="semantic">Semantic · 长期事实</option>
+                    </select>
+                  </label>
+                  <label>
+                    <span>置信度 <output id="confidence-output">0.80</output></span>
+                    <input id="memory-confidence" type="range" min="0" max="1" step="0.05" value="0.8">
+                  </label>
+                  <label>
+                    <span>显著性 <output id="salience-output">0.70</output></span>
+                    <input id="memory-salience" type="range" min="0" max="1" step="0.05" value="0.7">
+                  </label>
+                  <label class="check-row align-end">
+                    <input id="memory-pinned" type="checkbox">
+                    <span>固定，不参与自动遗忘</span>
+                  </label>
+                </div>
+                <div class="form-actions">
+                  <span class="muted">来源将记录为 user_asserted</span>
+                  <button id="remember-button" class="primary-button" type="submit">
+                    <span class="button-label">保存记忆</span>
+                    <span class="button-spinner" aria-hidden="true"></span>
+                  </button>
+                </div>
+                <div id="memory-result" class="operation-result" aria-live="polite"></div>
+              </form>
+
+              <div class="panel info-panel">
+                <p class="eyebrow">保留策略</p>
+                <h2>记忆温度</h2>
+                <div class="memory-tiers">
+                  <article><span class="tier-dot hot"></span><div><strong>Working</strong><p>4 小时 TTL，适合当前任务的短期上下文。</p></div></article>
+                  <article><span class="tier-dot warm"></span><div><strong>Episodic</strong><p>30 天半衰期，适合近期交互与偏好。</p></div></article>
+                  <article><span class="tier-dot cold"></span><div><strong>Semantic</strong><p>180 天半衰期，适合经过确认的长期信息。</p></div></article>
+                </div>
+                <button id="sweep-memory" class="secondary-button full-width" type="button">立即执行记忆清扫</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section id="view-system" class="view" aria-label="系统" hidden>
+          <div class="secondary-column">
+            <header class="view-header">
+              <h1>系统</h1>
+              <p>连接状态、Token 配置与后台维护任务。</p>
+            </header>
+            <div class="system-grid">
+              <article class="panel metric-card">
+                <p class="eyebrow">API</p>
+                <strong id="system-api-status">检测中</strong>
+                <span>同源 JSON API</span>
+              </article>
+              <article class="panel metric-card">
+                <p class="eyebrow">RETRIEVAL</p>
+                <strong>Hybrid</strong>
+                <span>词法 · 语义 · 结构 · 记忆</span>
+              </article>
+              <article class="panel metric-card">
+                <p class="eyebrow">GRAPH</p>
+                <strong>Cold layer</strong>
+                <span>通过后台任务增量刷新</span>
               </article>
             </div>
-
-            <aside class="evidence-column">
-              <div class="evidence-header">
-                <div>
-                  <p class="eyebrow">SOURCE TRACE</p>
-                  <h2>证据</h2>
+            <div class="two-column-layout system-actions">
+              <div class="panel">
+                <p class="eyebrow">CONNECTION</p>
+                <h2>连接与 Token</h2>
+                <p class="connection-status-line">
+                  <span>Token：<strong id="token-status">未配置</strong></span>
+                  <span>仅保存在当前浏览器会话（sessionStorage），关闭标签页后失效。</span>
+                </p>
+                <label for="api-token">HTTP Token</label>
+                <div class="token-row">
+                  <input id="api-token" type="password" autocomplete="off" placeholder="本机无鉴权可留空">
+                  <button id="save-token" class="secondary-button" type="button">保存并重连</button>
                 </div>
-                <span id="evidence-count" class="count-badge">0</span>
+                <button id="check-health" class="secondary-button full-width" type="button">检查连接</button>
               </div>
-              <div id="evidence-empty" class="empty-state">
-                <span class="empty-symbol" aria-hidden="true">⌁</span>
-                <strong>等待一次查询</strong>
-                <p>命中的原文、来源路径和精确位置会显示在这里。</p>
+              <div class="panel">
+                <p class="eyebrow">MAINTENANCE</p>
+                <h2>后台任务</h2>
+                <p class="muted paragraph">领取并执行一个已排队的图谱刷新或记忆维护任务。</p>
+                <button id="run-worker" class="primary-button" type="button">运行一次 Worker</button>
+                <div id="worker-result" class="operation-result" aria-live="polite"></div>
               </div>
-              <div id="evidence-list" class="evidence-list"></div>
-            </aside>
-          </div>
-        </section>
-
-        <section id="view-corpus" class="view" aria-labelledby="view-title" hidden>
-          <div class="corpus-layout">
-            <article id="corpus-library" class="panel corpus-library" aria-labelledby="corpus-library-title">
-              <div class="panel-heading">
-                <div>
-                  <p class="eyebrow">KNOWLEDGE LIBRARY</p>
-                  <h2 id="corpus-library-title">知识库文件</h2>
-                  <p class="panel-description">已提取的来源都会显示；绿色状态表示当前可被检索。</p>
-                </div>
-                <button id="refresh-corpus" class="secondary-button compact-button" type="button">刷新</button>
-              </div>
-              <div class="corpus-stats" aria-label="知识库统计">
-                <div><span>文件</span><strong id="corpus-source-count">—</strong></div>
-                <div><span>知识节点</span><strong id="corpus-node-count">—</strong></div>
-                <div><span>当前快照</span><strong id="corpus-snapshot">—</strong></div>
-              </div>
-              <div id="corpus-list-state" class="corpus-list-state" aria-live="polite">
-                正在读取知识库…
-              </div>
-              <div id="corpus-source-list" class="corpus-source-list"></div>
-              <button id="corpus-load-more" class="secondary-button full-width" type="button" hidden>
-                加载更多文件
-              </button>
-            </article>
-
-            <form id="corpus-form" class="panel corpus-upload">
-              <div class="panel-heading">
-                <div>
-                  <p class="eyebrow">INGEST &amp; PUBLISH</p>
-                  <h2>导入新文件</h2>
-                  <p class="panel-description">文件先提取并建立索引，全部成功后才进入检索快照。</p>
-                </div>
-                <span id="selected-file-count" class="count-badge">0 待导入</span>
-              </div>
-              <label id="drop-zone" class="drop-zone" for="source-files">
-                <span class="drop-icon" aria-hidden="true">＋</span>
-                <strong>选择或拖入文件</strong>
-                <span>支持 DOCX、PDF、XLSX/XLSM、Markdown、纯文本和 JSON</span>
-                <input id="source-files" type="file" multiple accept=".docx,.docm,.pdf,.xlsx,.xlsm,.xltx,.xltm,.md,.markdown,.txt,.json,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/pdf,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/plain,text/markdown,application/json">
-              </label>
-              <div id="selected-files" class="selected-files"></div>
-              <div class="form-actions">
-                <label class="check-row">
-                  <input id="enqueue-graph" type="checkbox" checked>
-                  <span>发布后刷新冷层图谱</span>
-                </label>
-                <button id="ingest-button" class="primary-button" type="submit" disabled>
-                  <span class="button-label">导入并发布快照</span>
-                  <span class="button-spinner" aria-hidden="true"></span>
-                </button>
-              </div>
-              <div id="ingest-result" class="operation-result" aria-live="polite"></div>
-            </form>
-          </div>
-
-          <div class="panel corpus-explainer">
-            <p class="eyebrow">FROM FILE TO EVIDENCE</p>
-            <ol class="process-list">
-              <li><span>01</span><div><strong>计算指纹</strong><p>相同内容保持幂等。</p></div></li>
-              <li><span>02</span><div><strong>保留结构</strong><p>提取页码、章节和单元格。</p></div></li>
-              <li><span>03</span><div><strong>原子发布</strong><p>索引全部成功才切换。</p></div></li>
-              <li><span>04</span><div><strong>证据回源</strong><p>保留 URI 与精确位置。</p></div></li>
-            </ol>
-          </div>
-        </section>
-
-        <section id="view-memory" class="view" aria-labelledby="view-title" hidden>
-          <div class="two-column-layout">
-            <form id="memory-form" class="panel">
-              <div class="panel-heading">
-                <div>
-                  <p class="eyebrow">EXPLICIT MEMORY</p>
-                  <h2>写入助手记忆</h2>
-                </div>
-              </div>
-              <label>
-                <span>记忆内容</span>
-                <textarea id="memory-content" rows="5" required placeholder="例如：用户偏好使用摄氏度，并希望回答保持简洁。"></textarea>
-              </label>
-              <div class="form-grid two-columns">
-                <label>
-                  <span>记忆层</span>
-                  <select id="memory-kind">
-                    <option value="working">Working · 当前任务</option>
-                    <option value="episodic" selected>Episodic · 近期交互</option>
-                    <option value="semantic">Semantic · 长期事实</option>
-                  </select>
-                </label>
-                <label>
-                  <span>置信度 <output id="confidence-output">0.80</output></span>
-                  <input id="memory-confidence" type="range" min="0" max="1" step="0.05" value="0.8">
-                </label>
-                <label>
-                  <span>显著性 <output id="salience-output">0.70</output></span>
-                  <input id="memory-salience" type="range" min="0" max="1" step="0.05" value="0.7">
-                </label>
-                <label class="check-row align-end">
-                  <input id="memory-pinned" type="checkbox">
-                  <span>固定，不参与自动遗忘</span>
-                </label>
-              </div>
-              <div class="form-actions">
-                <span class="muted">来源将记录为 user_asserted</span>
-                <button id="remember-button" class="primary-button" type="submit">
-                  <span class="button-label">保存记忆</span>
-                  <span class="button-spinner" aria-hidden="true"></span>
-                </button>
-              </div>
-              <div id="memory-result" class="operation-result" aria-live="polite"></div>
-            </form>
-
-            <div class="panel info-panel">
-              <p class="eyebrow">RETENTION POLICY</p>
-              <h2>记忆温度</h2>
-              <div class="memory-tiers">
-                <article><span class="tier-dot hot"></span><div><strong>Working</strong><p>4 小时 TTL，适合当前任务的短期上下文。</p></div></article>
-                <article><span class="tier-dot warm"></span><div><strong>Episodic</strong><p>30 天半衰期，适合近期交互与偏好。</p></div></article>
-                <article><span class="tier-dot cold"></span><div><strong>Semantic</strong><p>180 天半衰期，适合经过确认的长期信息。</p></div></article>
-              </div>
-              <button id="sweep-memory" class="secondary-button full-width" type="button">立即执行记忆清扫</button>
             </div>
-          </div>
-        </section>
-
-        <section id="view-system" class="view" aria-labelledby="view-title" hidden>
-          <div class="system-grid">
-            <article class="panel metric-card">
-              <p class="eyebrow">API</p>
-              <strong id="system-api-status">检测中</strong>
-              <span>同源 JSON API</span>
-            </article>
-            <article class="panel metric-card">
-              <p class="eyebrow">RETRIEVAL</p>
-              <strong>Hybrid</strong>
-              <span>词法 · 语义 · 结构 · 记忆</span>
-            </article>
-            <article class="panel metric-card">
-              <p class="eyebrow">GRAPH</p>
-              <strong>Cold layer</strong>
-              <span>通过后台任务增量刷新</span>
-            </article>
-          </div>
-          <div class="two-column-layout system-actions">
-            <div class="panel">
-              <p class="eyebrow">MAINTENANCE</p>
-              <h2>后台任务</h2>
-              <p class="muted paragraph">领取并执行一个已排队的图谱刷新或记忆维护任务。</p>
-              <button id="run-worker" class="primary-button" type="button">运行一次 Worker</button>
-              <div id="worker-result" class="operation-result" aria-live="polite"></div>
-            </div>
-            <div class="panel">
+            <div class="panel panel-padded system-note">
               <p class="eyebrow">RUNTIME NOTE</p>
               <h2>模型由服务端配置</h2>
               <p class="muted paragraph">回答、重排、Embedding 和图谱抽取模型均从 <code>search-agent.toml</code> 与环境变量读取。浏览器不会接触模型 API Key。</p>

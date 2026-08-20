@@ -1,28 +1,22 @@
 import { formatBytes } from "/assets/formatting.js";
 
-const viewNames = {
-  query: ["EVIDENCE-FIRST QUERY", "检索问答"],
-  corpus: ["NORMALIZED KNOWLEDGE", "知识数据"],
-  memory: ["TIERED RETENTION", "助手记忆"],
-  system: ["RUNTIME & MAINTENANCE", "系统状态"],
-};
+const VIEW_IDS = ["chat", "corpus", "memory", "system"];
 
 export function bindNavigation() {
-  const buttons = [...document.querySelectorAll("[data-view]")];
-  for (const button of buttons) {
-    button.addEventListener("click", () => {
-      const name = button.dataset.view;
-      for (const item of buttons) {
-        item.classList.toggle("is-active", item === button);
-      }
-      for (const view of document.querySelectorAll(".view")) {
-        const visible = view.id === `view-${name}`;
-        view.hidden = !visible;
-        view.classList.toggle("is-visible", visible);
-      }
-      document.querySelector("#view-eyebrow").textContent = viewNames[name][0];
-      document.querySelector("#view-title").textContent = viewNames[name][1];
-    });
+  for (const button of document.querySelectorAll("[data-view]")) {
+    button.addEventListener("click", () => showView(button.dataset.view));
+  }
+}
+
+export function showView(name) {
+  if (!VIEW_IDS.includes(name)) return;
+  for (const view of document.querySelectorAll(".view")) {
+    const visible = view.id === `view-${name}`;
+    view.hidden = !visible;
+    view.classList.toggle("is-visible", visible);
+  }
+  for (const button of document.querySelectorAll("[data-view]")) {
+    button.classList.toggle("is-active", button.dataset.view === name);
   }
 }
 
@@ -30,7 +24,7 @@ export function setConnection(online, label) {
   const dot = document.querySelector("#connection-dot");
   dot.className = `status-dot ${online ? "is-online" : "is-offline"}`;
   document.querySelector("#connection-label").textContent = label;
-  document.querySelector("#system-api-status").textContent = online ? "Online" : "Offline";
+  document.querySelector("#system-api-status").textContent = label;
 }
 
 export function setLoading(button, loading) {
