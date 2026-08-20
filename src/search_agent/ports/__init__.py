@@ -30,11 +30,14 @@ from .models import (
 from .ops import ClockPort, EventBusPort, JobQueuePort, TimerPort
 from .storage import (
     CatalogPort,
+    CorpusCatalogPort,
     EntityProjectionStorePort,
     GraphStorePort,
+    IngestionCatalogPort,
     KnowledgeCatalogPort,
     LexicalIndexPort,
     MemoryStorePort,
+    RevisionReaderPort,
     SnapshotCatalogPort,
     SnapshotPublicationPort,
     SourceCatalogPort,
@@ -45,6 +48,7 @@ from .storage import (
 __all__ = [
     "CatalogPort",
     "ClockPort",
+    "CorpusCatalogPort",
     "DomainEvent",
     "EmbeddedNode",
     "EmbedderPort",
@@ -59,6 +63,7 @@ __all__ = [
     "ExtractorPort",
     "GraphEdge",
     "GraphStorePort",
+    "IngestionCatalogPort",
     "Job",
     "JobQueuePort",
     "KnowledgeCatalogPort",
@@ -73,6 +78,7 @@ __all__ = [
     "ModelRole",
     "ModelTransportError",
     "RerankerPort",
+    "RevisionReaderPort",
     "SnapshotCatalogPort",
     "SnapshotPublicationPort",
     "SourceCatalogPort",

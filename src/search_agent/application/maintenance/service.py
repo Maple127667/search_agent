@@ -8,7 +8,7 @@ from typing import Protocol
 from search_agent.application.graph import BuildGraph, GraphBuildResult
 from search_agent.application.memory import Sweep, SweepResult
 from search_agent.domain import SnapshotState
-from search_agent.ports import Job, SnapshotCatalogPort, SourceCatalogPort
+from search_agent.ports import Job, RevisionReaderPort, SnapshotCatalogPort
 
 from .errors import MaintenanceError, UnsupportedJobError
 
@@ -28,7 +28,7 @@ class MaintenanceService:
     def __init__(
         self,
         snapshots: SnapshotCatalogPort,
-        sources: SourceCatalogPort,
+        sources: RevisionReaderPort,
         memory: MemorySweepUseCase,
         graph: GraphBuildUseCase | None,
     ) -> None:

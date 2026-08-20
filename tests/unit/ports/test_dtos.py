@@ -83,13 +83,20 @@ def test_ops_dtos_freeze_payload_and_require_aware_time() -> None:
 
 def test_source_summary_page_validates_utc_and_whole_snapshot_totals() -> None:
     observed_at = datetime(2026, 1, 1, tzinfo=UTC)
-    item = SourceSummary("Guide", "file:///examples/guide.md", "text/markdown", 2, observed_at)
+    item = SourceSummary(
+        "Guide", "file:///examples/guide.md", "text/markdown", 2, observed_at, True
+    )
     page = SourceSummaryPage((item,), total_sources=3, total_nodes=7)
 
     assert page.items == (item,)
     with pytest.raises(ValueError, match="timezone-aware"):
         SourceSummary(
-            "Guide", "file:///examples/guide.md", "text/markdown", 2, datetime(2026, 1, 1)
+            "Guide",
+            "file:///examples/guide.md",
+            "text/markdown",
+            2,
+            datetime(2026, 1, 1),
+            True,
         )
     with pytest.raises(ValueError, match="total_sources"):
         SourceSummaryPage((item,), total_sources=0, total_nodes=2)

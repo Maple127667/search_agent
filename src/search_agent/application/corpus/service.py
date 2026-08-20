@@ -8,7 +8,7 @@ from typing import Protocol
 from search_agent.application.indexing import BuildIndex, IndexBuildResult
 from search_agent.application.ingestion import IngestionResult, IngestSource
 from search_agent.domain import stable_id
-from search_agent.ports import Job, JobQueuePort, SnapshotPublicationPort, SourceCatalogPort
+from search_agent.ports import CorpusCatalogPort, Job, JobQueuePort, SnapshotPublicationPort
 
 from .commands import BrowseCorpus, UpdateCorpus
 from .results import CorpusOverviewResult, CorpusUpdateResult
@@ -26,7 +26,7 @@ class CorpusService:
     def __init__(
         self,
         ingestion: IngestionUseCase,
-        catalog: SourceCatalogPort,
+        catalog: CorpusCatalogPort,
         indexing: IndexBuildUseCase,
         jobs: JobQueuePort,
         publication: SnapshotPublicationPort,
@@ -67,16 +67,12 @@ class CorpusService:
         return CorpusUpdateResult(tuple(ingestions), indexed, graph_job_id)
 
     async def overview(self, command: BrowseCorpus) -> CorpusOverviewResult:
-        """Return a read-only corpus listing for internal/ops browsing.
+        """Return latest ingested sources with active-snapshot publication state.
 
-        Pagination is anchored to the active immutable snapshot, so totals and
-        entries cannot mix historical revisions.
+        Catalog entries remain visible when indexing fails or no snapshot is active;
+        each summary states whether that exact revision is queryable now.
         """
         active_snapshot_id = await self._publication.active_snapshot_id()
-        if active_snapshot_id is None:
-            return CorpusOverviewResult(
-                None, 0, 0, command.offset, command.limit, 0, None, ()
-            )
         page = await self._catalog.source_summaries(
             active_snapshot_id, command.offset, command.limit
         )

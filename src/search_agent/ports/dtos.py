@@ -279,13 +279,14 @@ class MemoryPage:
 
 @dataclass(frozen=True, slots=True)
 class SourceSummary:
-    """Aggregated view of one source for corpus overview listings."""
+    """Latest-revision view of one source and its active publication status."""
 
     display_name: str
     uri: str
     media_type: str
     node_count: int
     latest_observed_at: datetime
+    is_published: bool
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "display_name", _non_blank(self.display_name, "display_name"))
@@ -298,6 +299,8 @@ class SourceSummary:
         )
         if self.node_count < 0:
             raise ValueError("node_count must be non-negative")
+        if not isinstance(self.is_published, bool):
+            raise TypeError("is_published must be a boolean")
 
 
 @dataclass(frozen=True, slots=True)

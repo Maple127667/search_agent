@@ -59,7 +59,7 @@ class CatalogStub:
         return self.revisions
 
     async def source_summaries(
-        self, snapshot_id: str, offset: int, limit: int
+        self, snapshot_id: str | None, offset: int, limit: int
     ) -> SourceSummaryPage:
         items = self._sources[offset : offset + limit]
         return SourceSummaryPage(
@@ -165,13 +165,14 @@ def test_validates_batch_and_catalog_contract() -> None:
         asyncio.run(service.update(UpdateCorpus((command,))))
 
 
-def _summary(name: str, nodes: int = 5) -> SourceSummary:
+def _summary(name: str, nodes: int = 5, *, is_published: bool = True) -> SourceSummary:
     return SourceSummary(
         display_name=name,
         uri=f"file:///examples/{name}",
         media_type="text/markdown",
         node_count=nodes,
         latest_observed_at=datetime(2026, 1, 2, tzinfo=UTC),
+        is_published=is_published,
     )
 
 
@@ -196,25 +197,27 @@ def test_overview_returns_aggregated_counts_and_active_snapshot() -> None:
     assert [s.display_name for s in result.sources] == ["handbook.md"]
 
 
-def test_overview_handles_empty_corpus_and_no_active_snapshot() -> None:
+def test_overview_lists_ingested_sources_without_an_active_snapshot() -> None:
+    sources = (_summary("pending.md", 4, is_published=False),)
     service = CorpusService(
         IngestionStub(),
-        CatalogStub(),
+        CatalogStub(sources=sources),
         IndexingStub(),
         QueueStub(),
         PublicationStub(active_snapshot_id=None),
         graph_enabled=False,
     )
 
-    result = asyncio.run(service.overview(BrowseCorpus(offset=10, limit=20)))
+    result = asyncio.run(service.overview(BrowseCorpus(offset=0, limit=20)))
 
     assert result.active_snapshot_id is None
-    assert result.total_sources == 0
-    assert result.total_nodes == 0
-    assert result.offset == 10
+    assert result.total_sources == 1
+    assert result.total_nodes == 4
+    assert result.offset == 0
     assert result.limit == 20
     assert result.next_offset is None
-    assert result.sources == ()
+    assert result.sources == sources
+    assert result.sources[0].is_published is False
 
 
 def test_browse_corpus_validates_pagination_bounds() -> None:

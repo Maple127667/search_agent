@@ -113,24 +113,36 @@ class SqliteCatalog:
         return tuple(revision_from_row(row) for row in rows)
 
     async def source_summaries(
-        self, snapshot_id: str, offset: int, limit: int
+        self, snapshot_id: str | None, offset: int, limit: int
     ) -> SourceSummaryPage:
-        """Page immutable sources from exactly one published snapshot."""
+        """Page every latest source revision and mark active-snapshot membership."""
 
         if offset < 0 or limit < 1:
             raise ValueError("source summary page requires non-negative offset and positive limit")
-        current_sources = """WITH current_sources AS (
+        current_sources = """WITH latest_revisions AS (
+            SELECT current.* FROM revisions AS current
+             WHERE NOT EXISTS (
+               SELECT 1 FROM revisions AS newer
+                WHERE newer.source_id = current.source_id AND (
+                  newer.observed_at > current.observed_at OR (
+                    newer.observed_at = current.observed_at
+                    AND newer.revision_id > current.revision_id
+                  )
+                )
+             )
+        ), current_sources AS (
             SELECT s.source_id AS source_id,
                    s.display_name AS display_name,
                    s.uri AS uri,
                    s.media_type AS media_type,
                    r.observed_at AS latest_observed_at,
-                   COUNT(k.node_id) AS node_count
-              FROM snapshot_revisions AS sr
-              JOIN revisions AS r ON r.revision_id = sr.revision_id
+                   COUNT(k.node_id) AS node_count,
+                   CASE WHEN sr.revision_id IS NULL THEN 0 ELSE 1 END AS is_published
+              FROM latest_revisions AS r
               JOIN sources AS s ON s.source_id = r.source_id
               LEFT JOIN knowledge_nodes AS k ON k.revision_id = r.revision_id
-             WHERE sr.snapshot_id = ?
+              LEFT JOIN snapshot_revisions AS sr
+                ON sr.snapshot_id = ? AND sr.revision_id = r.revision_id
              GROUP BY s.source_id, r.revision_id
         )"""
         with self._database.read() as connection:
@@ -144,7 +156,7 @@ class SqliteCatalog:
             rows = connection.execute(
                 current_sources
                 + """ SELECT display_name, uri, media_type, node_count,
-                              latest_observed_at
+                              latest_observed_at, is_published
                          FROM current_sources
                         ORDER BY display_name, uri, source_id
                         LIMIT ? OFFSET ?""",
@@ -157,6 +169,7 @@ class SqliteCatalog:
                 media_type=row["media_type"],
                 node_count=int(row["node_count"]),
                 latest_observed_at=datetime.fromisoformat(row["latest_observed_at"]),
+                is_published=bool(row["is_published"]),
             )
             for row in rows
         )

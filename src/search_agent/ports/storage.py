@@ -26,7 +26,16 @@ from .dtos import (
 
 
 @runtime_checkable
-class SourceCatalogPort(Protocol):
+class RevisionReaderPort(Protocol):
+    """Read normalized nodes for an already selected source revision."""
+
+    async def nodes_by_revision(self, revision_id: str) -> tuple[KnowledgeNode, ...]: ...
+
+
+@runtime_checkable
+class IngestionCatalogPort(RevisionReaderPort, Protocol):
+    """Read and commit only the source state needed by ingestion."""
+
     async def commit_ingestion(
         self, source: Source, revision: SourceRevision, nodes: Sequence[KnowledgeNode]
     ) -> None: ...
@@ -37,13 +46,21 @@ class SourceCatalogPort(Protocol):
         self, source_id: str, algorithm: str, digest: str
     ) -> SourceRevision | None: ...
 
-    async def nodes_by_revision(self, revision_id: str) -> tuple[KnowledgeNode, ...]: ...
+
+@runtime_checkable
+class CorpusCatalogPort(Protocol):
+    """Read latest revisions and publication-aware source summaries."""
 
     async def latest_revisions(self) -> tuple[SourceRevision, ...]: ...
 
     async def source_summaries(
-        self, snapshot_id: str, offset: int, limit: int
+        self, snapshot_id: str | None, offset: int, limit: int
     ) -> SourceSummaryPage: ...
+
+
+@runtime_checkable
+class SourceCatalogPort(IngestionCatalogPort, CorpusCatalogPort, Protocol):
+    """Aggregate adapter contract; application services use the narrower protocols above."""
 
 
 @runtime_checkable

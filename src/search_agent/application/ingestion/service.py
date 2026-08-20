@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from search_agent.domain import ContentFingerprint, Source, SourceRevision, stable_id
-from search_agent.ports import ClockPort, SourceCatalogPort
+from search_agent.ports import ClockPort, IngestionCatalogPort
 
 from .commands import IngestionResult, IngestionStatus, IngestSource
 from .errors import InvalidExtractionError
@@ -14,7 +14,7 @@ from .registry import ExtractorRegistry
 class IngestionService:
     def __init__(
         self,
-        catalog: SourceCatalogPort,
+        catalog: IngestionCatalogPort,
         clock: ClockPort,
         extractors: ExtractorRegistry,
         normalizer: KnowledgeNormalizer,

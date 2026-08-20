@@ -10,9 +10,9 @@ from search_agent.ports import (
     ClockPort,
     EmbeddedNode,
     LexicalIndexPort,
+    RevisionReaderPort,
     SnapshotCatalogPort,
     SnapshotPublicationPort,
-    SourceCatalogPort,
     StructuralIndexPort,
     VectorIndexPort,
 )
@@ -25,7 +25,7 @@ from .vectorizer import NodeVectorizer
 class IndexingService:
     def __init__(
         self,
-        sources: SourceCatalogPort,
+        sources: RevisionReaderPort,
         snapshots: SnapshotCatalogPort,
         publication: SnapshotPublicationPort,
         lexical: LexicalIndexPort,

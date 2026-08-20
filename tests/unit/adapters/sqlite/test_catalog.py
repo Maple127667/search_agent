@@ -6,7 +6,12 @@ import pytest
 
 from search_agent.adapters.sqlite import SqliteCatalog, SqliteDatabase
 from search_agent.domain import ContentFingerprint, Snapshot, SnapshotState, SourceRevision
-from search_agent.ports import CatalogPort
+from search_agent.ports import (
+    CatalogPort,
+    CorpusCatalogPort,
+    IngestionCatalogPort,
+    RevisionReaderPort,
+)
 
 from .conftest import nodes, revision, source
 
@@ -21,6 +26,9 @@ def test_round_trips_source_revision_nodes_and_preserves_requested_order() -> No
         asyncio.run(catalog.commit_ingestion(item_source, item_revision, item_nodes))
 
         assert isinstance(catalog, CatalogPort)
+        assert isinstance(catalog, IngestionCatalogPort)
+        assert isinstance(catalog, CorpusCatalogPort)
+        assert isinstance(catalog, RevisionReaderPort)
         assert asyncio.run(catalog.source_by_uri(item_source.uri)) == item_source
         assert (
             asyncio.run(
@@ -167,3 +175,19 @@ def test_source_summaries_are_empty_for_unknown_snapshot() -> None:
         assert page.items == ()
         assert page.total_sources == 0
         assert page.total_nodes == 0
+
+
+def test_source_summaries_include_unpublished_latest_revisions() -> None:
+    with SqliteDatabase() as database:
+        catalog = SqliteCatalog(database)
+        item_source = source()
+        item_revision = revision(item_source)
+        item_nodes = nodes(item_source, item_revision)
+        asyncio.run(catalog.commit_ingestion(item_source, item_revision, item_nodes))
+
+        page = asyncio.run(catalog.source_summaries(None, 0, 100))
+
+    assert page.total_sources == 1
+    assert page.total_nodes == len(item_nodes)
+    assert page.items[0].display_name == item_source.display_name
+    assert page.items[0].is_published is False
