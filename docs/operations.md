@@ -20,6 +20,10 @@ Dev extra 包含 pytest/coverage、Ruff、strict mypy 和 openpyxl stubs。
 
 TOML 不保存秘密。完整模板为根目录 `search-agent.example.toml`。
 
+模板中的 `https://models.example/v1` 是故意不可用的占位地址，不是可运行模型服务。首次运行前
+必须复制为未跟踪的 `search-agent.toml` 并配置真实网关，或通过环境变量覆盖；不要为了让示例
+启动而把真实密钥写回模板。
+
 | Section.key | 默认/模板值 | 语义 |
 | --- | --- | --- |
 | `storage.database_path` | `data/search-agent.sqlite` | SQLite 文件 |
@@ -330,7 +334,8 @@ version。回滚到版本 0 代码时，额外的 `lexical_trigrams` 表可保�
 | --- | --- |
 | 启动提示 api key | 环境变量或 `api_key_env` 指向值是否存在 |
 | 页面 `Failed to fetch` | 8787 listener、`/health`、进程配置和浏览器刷新 |
-| 无 active snapshot | 运行一次不带 `--skip-index` 的 ingest |
+| 无 active snapshot | 先看最新 snapshot 是否 `FAILED`；确认模型网关后再运行不带 `--skip-index` 的 ingest |
+| 来源已提取但全部“未发布” | semantic 开启时先生成全部 Embedding；占位/不可达网关会在本地 FTS 写入前使快照失败。配置真实网关，或明确关闭 semantic 发布词法+结构快照 |
 | 422 unsupported source | MIME/suffix、格式矩阵、是否扫描/损坏/加密 |
 | PDF 无文本 | 先 OCR；基础 adapter 不做 OCR |
 | Embedding dimension mismatch | 配置与响应维度一致后重建 snapshot |
